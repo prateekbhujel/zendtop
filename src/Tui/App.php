@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace ZendTop\Tui;
 
 use ZendTop\Export\HtmlFlamegraphExporter;
+use ZendTop\Profile\Diagnostic;
+use ZendTop\Profile\FunctionStat;
 use ZendTop\Profile\Profile;
 use ZendTop\Profile\ProfileDiff;
 use ZendTop\Terminal\TerminalDriver;
@@ -92,12 +94,12 @@ final class App
         }
 
         if ('1' === $key) {
-            $state->tab = AppState::TAB_FLAME;
+            $state->tab = AppState::TAB_OVERVIEW;
 
             return true;
         }
         if ('2' === $key) {
-            $state->tab = AppState::TAB_HOTSPOTS;
+            $state->tab = AppState::TAB_FLAME;
 
             return true;
         }
@@ -118,13 +120,13 @@ final class App
             return true;
         }
 
-        if ('m' === $key) {
+        if ('m' === $key && AppState::TAB_FLAME === $state->tab) {
             $state->toggleMetricMode();
 
             return true;
         }
 
-        if ('s' === $key) {
+        if ('s' === $key && AppState::TAB_OVERVIEW === $state->tab) {
             $state->cycleSort();
 
             return true;
@@ -133,71 +135,17 @@ final class App
         if ('e' === $key) {
             $outPath = getcwd().'/zendtop-flamegraph.html';
             file_put_contents($outPath, HtmlFlamegraphExporter::export($state->profile));
-            $state->flashMessage = 'Exported interactive HTML flamegraph -> '.$outPath;
+            $state->flashMessage = 'Exported HTML flamegraph -> '.$outPath;
 
             return true;
+        }
+
+        if (AppState::TAB_OVERVIEW === $state->tab) {
+            return $this->handleOverviewKey($state, $key);
         }
 
         if (AppState::TAB_FLAME === $state->tab) {
-            $chartHeight = max(4, $rows - 9);
-            $layout = FlamegraphLayout::build($state->activeRoots(), $state->metricMode, max(20, $cols - 2), $chartHeight);
-
-            if ('down' === $key || 'j' === $key) {
-                if (isset($layout[$state->flameDepth + 1])) {
-                    $state->flameDepth++;
-                    $state->flameIndex = min($state->flameIndex, \count($layout[$state->flameDepth]) - 1);
-                }
-            } elseif ('up' === $key || 'k' === $key) {
-                if ($state->flameDepth > 0) {
-                    $state->flameDepth--;
-                    $state->flameIndex = min($state->flameIndex, max(0, \count($layout[$state->flameDepth] ?? []) - 1));
-                }
-            } elseif ('right' === $key || 'l' === $key) {
-                $rowCount = \count($layout[$state->flameDepth] ?? []);
-                if ($state->flameIndex + 1 < $rowCount) {
-                    $state->flameIndex++;
-                }
-            } elseif ('left' === $key || 'h' === $key) {
-                if ($state->flameIndex > 0) {
-                    $state->flameIndex--;
-                }
-            } elseif ('enter' === $key) {
-                $span = $layout[$state->flameDepth][$state->flameIndex] ?? null;
-                if (null !== $span) {
-                    $state->zoomStack[] = $span->node;
-                    $state->flameDepth = 0;
-                    $state->flameIndex = 0;
-                }
-            } elseif ('backspace' === $key) {
-                if ([] !== $state->zoomStack) {
-                    array_pop($state->zoomStack);
-                    $state->flameDepth = 0;
-                    $state->flameIndex = 0;
-                }
-            } elseif ('escape' === $key) {
-                $state->zoomStack = [];
-                $state->searchQuery = '';
-                $state->flameDepth = 0;
-                $state->flameIndex = 0;
-            }
-
-            return true;
-        }
-
-        if (AppState::TAB_HOTSPOTS === $state->tab) {
-            if ('down' === $key || 'j' === $key) {
-                $state->hotspotCursor++;
-            } elseif ('up' === $key || 'k' === $key) {
-                $state->hotspotCursor = max(0, $state->hotspotCursor - 1);
-            } elseif ('pagedown' === $key) {
-                $state->hotspotCursor += 10;
-            } elseif ('pageup' === $key) {
-                $state->hotspotCursor = max(0, $state->hotspotCursor - 10);
-            } elseif ('escape' === $key) {
-                $state->searchQuery = '';
-            }
-
-            return true;
+            return $this->handleFlameKey($state, $key, $cols, $rows);
         }
 
         if (AppState::TAB_SQL === $state->tab) {
@@ -217,7 +165,123 @@ final class App
                 $state->diffCursor++;
             } elseif ('up' === $key || 'k' === $key) {
                 $state->diffCursor = max(0, $state->diffCursor - 1);
+            } elseif ('escape' === $key) {
+                $state->searchQuery = '';
             }
+        }
+
+        return true;
+    }
+
+    private function handleOverviewKey(AppState $state, string $key): bool
+    {
+        if ('down' === $key || 'j' === $key) {
+            $state->overviewCursor++;
+        } elseif ('up' === $key || 'k' === $key) {
+            $state->overviewCursor = max(0, $state->overviewCursor - 1);
+        } elseif ('pagedown' === $key) {
+            $state->overviewCursor += 8;
+        } elseif ('pageup' === $key) {
+            $state->overviewCursor = max(0, $state->overviewCursor - 8);
+        } elseif ('escape' === $key) {
+            $state->searchQuery = '';
+        } elseif ('enter' === $key) {
+            $p = $state->profile;
+            $query = strtolower($state->searchQuery);
+            $diags = '' === $query ? $p->diagnostics() : [];
+            $diagCount = \count($diags);
+
+            if ($state->overviewCursor < $diagCount) {
+                $d = $diags[$state->overviewCursor];
+                if (null !== $d->sqlGroupIndex) {
+                    $state->tab = AppState::TAB_SQL;
+                    $state->sqlCursor = $d->sqlGroupIndex;
+                    $state->sqlScroll = 0;
+
+                    return true;
+                }
+                if (null !== $d->funcId) {
+                    $node = $p->hottestNodeForFunc($d->funcId);
+                    if (null !== $node) {
+                        $state->zoomStack = [$node];
+                        $state->flameDepth = 0;
+                        $state->flameIndex = 0;
+                    }
+                    if (Diagnostic::KIND_MEMORY === $d->kind) {
+                        $state->metricMode = 'memory';
+                    }
+                    $state->tab = AppState::TAB_FLAME;
+
+                    return true;
+                }
+            } else {
+                $funcs = $p->sortedFuncs($state->sortBy);
+                if ('' !== $query) {
+                    $funcs = array_values(array_filter(
+                        $funcs,
+                        static fn (FunctionStat $f): bool => str_contains(strtolower($f->name), $query) || str_contains(strtolower($f->file), $query),
+                    ));
+                }
+                $func = $funcs[$state->overviewCursor - $diagCount] ?? null;
+                if (null !== $func) {
+                    $node = $p->hottestNodeForFunc($func->id);
+                    if (null !== $node) {
+                        $state->zoomStack = [$node];
+                        $state->flameDepth = 0;
+                        $state->flameIndex = 0;
+                    }
+                    $state->tab = AppState::TAB_FLAME;
+                }
+            }
+        }
+
+        return true;
+    }
+
+    private function handleFlameKey(AppState $state, string $key, int $cols, int $rows): bool
+    {
+        $innerCols = max(78, $cols - 2);
+        $bodyHeight = max(20, $rows - 2);
+        $maxCapTopH = max(10, (int) round($bodyHeight * 0.56));
+        $layout = FlamegraphLayout::build($state->activeRoots(), $state->metricMode, max(20, $innerCols - 4), max(4, $maxCapTopH - 5));
+
+        if ('down' === $key || 'j' === $key) {
+            if (isset($layout[$state->flameDepth + 1])) {
+                $state->flameDepth++;
+                $state->flameIndex = min($state->flameIndex, \count($layout[$state->flameDepth]) - 1);
+            }
+        } elseif ('up' === $key || 'k' === $key) {
+            if ($state->flameDepth > 0) {
+                $state->flameDepth--;
+                $state->flameIndex = min($state->flameIndex, max(0, \count($layout[$state->flameDepth] ?? []) - 1));
+            }
+        } elseif ('right' === $key || 'l' === $key) {
+            $rowCount = \count($layout[$state->flameDepth] ?? []);
+            if ($state->flameIndex + 1 < $rowCount) {
+                $state->flameIndex++;
+            }
+        } elseif ('left' === $key || 'h' === $key) {
+            if ($state->flameIndex > 0) {
+                $state->flameIndex--;
+            }
+        } elseif ('enter' === $key) {
+            $span = $layout[$state->flameDepth][$state->flameIndex] ?? null;
+            if (null !== $span) {
+                $state->zoomStack[] = $span->node;
+                $state->flameDepth = 0;
+                $state->flameIndex = 0;
+            }
+        } elseif ('backspace' === $key) {
+            if ([] !== $state->zoomStack) {
+                array_pop($state->zoomStack);
+                $state->flameDepth = 0;
+                $state->flameIndex = 0;
+            }
+        } elseif ('escape' === $key) {
+            $state->zoomStack = [];
+            $state->searchQuery = '';
+            $state->flameDepth = 0;
+            $state->flameIndex = 0;
         }
 
         return true;

@@ -3,11 +3,11 @@
 Drives the real `bin/zendtop` interactive TUI inside a real macOS PTY
 (exercising ext-terminal / Io\Terminal natively), parses every emitted
 24-bit TrueColor ANSI escape sequence, and renders:
-  - demo/screen-1-flamegraph.png
-  - demo/screen-2-memory.png
-  - demo/screen-3-sql-n1.png
+  - demo/screen-1-overview.png
+  - demo/screen-2-flamegraph.png
+  - demo/screen-3-sql.png
   - demo/screen-4-diff.png
-  - demo/zendtop-demo.mp4  (crisp 1080p-grade 30fps H.264 video)
+  - demo/zendtop-demo.mp4  (crisp 30fps H.264 video)
   - demo/zendtop-demo.gif  (palette-optimized GitHub/X GIF)
 """
 
@@ -16,7 +16,6 @@ from __future__ import annotations
 import fcntl
 import os
 import pty
-import re
 import select
 import shutil
 import struct
@@ -31,7 +30,7 @@ DEMO_DIR = os.path.join(ROOT, "demo")
 BIN = os.path.join(ROOT, "bin", "zendtop")
 
 COLS = 128
-ROWS = 32
+ROWS = 34
 
 DEFAULT_FG = (230, 237, 243)
 DEFAULT_BG = (13, 17, 23)
@@ -59,7 +58,6 @@ class AnsiScreen:
             ch = text[i]
             if ch == "\x1b":
                 if i + 1 < n and text[i + 1] == "[":
-                    # CSI sequence
                     j = i + 2
                     while j < n and not ("@" <= text[j] <= "~"):
                         j += 1
@@ -68,7 +66,6 @@ class AnsiScreen:
                         i = j + 1
                         continue
                 elif i + 1 < n and text[i + 1] == "]":
-                    # OSC sequence (title)
                     j = i + 2
                     while j < n and text[j] != "\x07" and not (text[j] == "\x1b" and j + 1 < n and text[j + 1] == "\\"):
                         j += 1
@@ -139,16 +136,16 @@ def load_fonts():
     ]
     reg = next(p for p in reg_candidates if os.path.exists(p))
     bold = next(p for p in bold_candidates if os.path.exists(p))
-    return ImageFont.truetype(reg, 17), ImageFont.truetype(bold, 17), ImageFont.truetype(bold, 14)
+    return ImageFont.truetype(reg, 16), ImageFont.truetype(bold, 16), ImageFont.truetype(bold, 13)
 
 
 FONT_REG, FONT_BOLD, FONT_UI = load_fonts()
 CELL_W = 10
 CELL_H = 22
-PAD_X = 16
-PAD_Y = 14
-TITLEBAR_H = 40
-OUTER_PAD = 28
+PAD_X = 14
+PAD_Y = 12
+TITLEBAR_H = 38
+OUTER_PAD = 24
 
 WIN_W = COLS * CELL_W + PAD_X * 2
 WIN_H = TITLEBAR_H + ROWS * CELL_H + PAD_Y * 2
@@ -159,32 +156,75 @@ IMG_H = (WIN_H + OUTER_PAD * 2 + 1) & ~1
 def build_backdrop() -> Image.Image:
     bg = Image.new("RGB", (IMG_W, IMG_H), (9, 12, 18))
     draw = ImageDraw.Draw(bg)
-    # Subtle radial vignette gradient
     for y in range(IMG_H):
         t = y / max(1, IMG_H - 1)
-        r = int(16 + (8 - 16) * t)
-        g = int(20 + (11 - 20) * t)
-        b = int(32 + (17 - 32) * t)
+        r = int(15 + (8 - 15) * t)
+        g = int(19 + (11 - 19) * t)
+        b = int(30 + (17 - 30) * t)
         draw.line([(0, y), (IMG_W, y)], fill=(r, g, b))
 
-    # Window frame + subtle border
     x0, y0 = OUTER_PAD, OUTER_PAD
     x1, y1 = x0 + WIN_W, y0 + WIN_H
-    draw.rounded_rectangle([x0 - 2, y0 - 2, x1 + 2, y1 + 2], radius=14, fill=(48, 54, 61))
+    draw.rounded_rectangle([x0 - 1, y0 - 1, x1 + 1, y1 + 1], radius=13, fill=(45, 56, 72))
     draw.rounded_rectangle([x0, y0, x1, y1], radius=12, fill=DEFAULT_BG)
     # Title bar
-    draw.rounded_rectangle([x0, y0, x1, y0 + TITLEBAR_H + 10], radius=12, fill=(22, 27, 34))
+    draw.rounded_rectangle([x0, y0, x1, y0 + TITLEBAR_H + 10], radius=12, fill=(22, 27, 36))
     draw.rectangle([x0, y0 + TITLEBAR_H - 1, x1, y0 + TITLEBAR_H + 10], fill=DEFAULT_BG)
-    draw.line([(x0, y0 + TITLEBAR_H - 1), (x1, y0 + TITLEBAR_H - 1)], fill=(48, 54, 61))
-    # macOS traffic lights
+    draw.line([(x0, y0 + TITLEBAR_H - 1), (x1, y0 + TITLEBAR_H - 1)], fill=(38, 48, 64))
     cy = y0 + TITLEBAR_H // 2
     for idx, col in enumerate([(255, 95, 86), (255, 189, 46), (39, 201, 63)]):
-        cx = x0 + 22 + idx * 22
-        draw.ellipse([cx - 6, cy - 6, cx + 6, cy + 6], fill=col)
+        cx = x0 + 20 + idx * 20
+        draw.ellipse([cx - 5, cy - 5, cx + 5, cy + 5], fill=col)
     return bg
 
 
 BACKDROP = build_backdrop()
+
+VECTOR_GLYPHS = {"█", "░", "▏", "▌", "─", "│", "╭", "╮", "╰", "╯", "┃", "━", "└", "■"}
+
+
+def draw_vector_glyph(draw: ImageDraw.ImageDraw, ch: str, x: int, y: int, fg: tuple[int, int, int]):
+    mx = x + CELL_W // 2
+    my = y + CELL_H // 2
+    r = 4  # corner arc radius
+
+    if ch == "─":
+        draw.line([(x, my), (x + CELL_W, my)], fill=fg, width=1)
+    elif ch == "━":
+        draw.rectangle([x, my - 1, x + CELL_W, my + 1], fill=fg)
+    elif ch == "│":
+        draw.line([(mx, y), (mx, y + CELL_H)], fill=fg, width=1)
+    elif ch == "┃":
+        draw.rectangle([x + 1, y, x + 3, y + CELL_H], fill=fg)
+    elif ch == "╭":
+        draw.arc([mx, my, mx + r * 2, my + r * 2], 180, 270, fill=fg, width=1)
+        draw.line([(mx + r, my), (x + CELL_W, my)], fill=fg, width=1)
+        draw.line([(mx, my + r), (mx, y + CELL_H)], fill=fg, width=1)
+    elif ch == "╮":
+        draw.arc([mx - r * 2, my, mx, my + r * 2], 270, 360, fill=fg, width=1)
+        draw.line([(x, my), (mx - r, my)], fill=fg, width=1)
+        draw.line([(mx, my + r), (mx, y + CELL_H)], fill=fg, width=1)
+    elif ch == "╰":
+        draw.arc([mx, my - r * 2, mx + r * 2, my], 90, 180, fill=fg, width=1)
+        draw.line([(mx + r, my), (x + CELL_W, my)], fill=fg, width=1)
+        draw.line([(mx, y), (mx, my - r)], fill=fg, width=1)
+    elif ch == "╯":
+        draw.arc([mx - r * 2, my - r * 2, mx, my], 0, 90, fill=fg, width=1)
+        draw.line([(x, my), (mx - r, my)], fill=fg, width=1)
+        draw.line([(mx, y), (mx, my - r)], fill=fg, width=1)
+    elif ch == "└":
+        draw.line([(mx, y), (mx, my)], fill=fg, width=1)
+        draw.line([(mx, my), (x + CELL_W, my)], fill=fg, width=1)
+    elif ch == "■":
+        draw.rounded_rectangle([x + 1, my - 4, x + CELL_W - 1, my + 4], radius=2, fill=fg)
+    elif ch == "█":
+        draw.rectangle([x, y + 3, x + CELL_W, y + CELL_H - 3], fill=fg)
+    elif ch == "░":
+        draw.rectangle([x, y + 3, x + CELL_W, y + CELL_H - 3], fill=(38, 45, 58))
+    elif ch == "▏":
+        draw.rectangle([x, y + 1, x + 2, y + CELL_H - 1], fill=fg)
+    elif ch == "▌":
+        draw.rectangle([x, y + 2, x + CELL_W // 2, y + CELL_H - 2], fill=fg)
 
 
 def render_image(screen: AnsiScreen, caption: str | None = None) -> Image.Image:
@@ -202,7 +242,6 @@ def render_image(screen: AnsiScreen, caption: str | None = None) -> Image.Image:
     for r in range(screen.rows):
         y = oy + r * CELL_H
         row = screen.grid[r]
-        # Draw background runs fast
         c = 0
         while c < screen.cols:
             bg = row[c][2]
@@ -213,28 +252,14 @@ def render_image(screen: AnsiScreen, caption: str | None = None) -> Image.Image:
                 draw.rectangle([ox + c * CELL_W, y, ox + end * CELL_W, y + CELL_H], fill=bg)
             c = end
 
-        # Draw text runs fast (group same fg+bold)
         c = 0
         while c < screen.cols:
             ch, fg, _, bold = row[c]
             if ch == " ":
                 c += 1
                 continue
-            if ch in ("█", "░", "▏", "▌", "─", "│"):
-                # Crisp vector primitives for block/bar/rule characters
-                x = ox + c * CELL_W
-                if ch == "█":
-                    draw.rectangle([x, y + 3, x + CELL_W, y + CELL_H - 3], fill=fg)
-                elif ch == "░":
-                    draw.rectangle([x, y + 3, x + CELL_W, y + CELL_H - 3], fill=(38, 45, 58))
-                elif ch == "▏":
-                    draw.rectangle([x, y + 1, x + 2, y + CELL_H - 1], fill=fg)
-                elif ch == "▌":
-                    draw.rectangle([x, y + 2, x + CELL_W // 2, y + CELL_H - 2], fill=fg)
-                elif ch == "─":
-                    draw.line([(x, y + CELL_H // 2), (x + CELL_W, y + CELL_H // 2)], fill=fg, width=1)
-                elif ch == "│":
-                    draw.line([(x + CELL_W // 2, y), (x + CELL_W // 2, y + CELL_H)], fill=fg, width=1)
+            if ch in VECTOR_GLYPHS:
+                draw_vector_glyph(draw, ch, ox + c * CELL_W, y, fg)
                 c += 1
                 continue
 
@@ -243,23 +268,18 @@ def render_image(screen: AnsiScreen, caption: str | None = None) -> Image.Image:
             c += 1
 
     if caption:
-        # Subtle pill caption at bottom-right outside terminal content
         cb = draw.textbbox((0, 0), caption, font=FONT_UI)
-        cw = cb[2] - cb[0] + 24
-        ch_h = 26
+        cw = cb[2] - cb[0] + 22
+        ch_h = 24
         cx0 = OUTER_PAD + WIN_W - cw - 12
         cy0 = OUTER_PAD + 7
-        draw.rounded_rectangle([cx0, cy0, cx0 + cw, cy0 + ch_h], radius=13, fill=(31, 111, 235))
-        draw.text((cx0 + 12, cy0 + 4), caption, font=FONT_UI, fill=(255, 255, 255))
+        draw.rounded_rectangle([cx0, cy0, cx0 + cw, cy0 + ch_h], radius=12, fill=(29, 43, 66), outline=(56, 82, 118))
+        draw.text((cx0 + 11, cy0 + 4), caption, font=FONT_UI, fill=(165, 206, 255))
 
     return img
 
 
 def run_pty_session(argv: list[str], script: list[tuple[bytes | None, float, str | None, str | None]], frames: list[tuple[Image.Image, float]]):
-    """
-    Runs argv inside a real PTY with COLS x ROWS so ext-terminal (Io\Terminal) activates natively.
-    Each step is (key_bytes_or_None, hold_seconds, caption, optional_screenshot_name).
-    """
     master_fd, slave_fd = pty.openpty()
     winsize = struct.pack("HHHH", ROWS, COLS, 0, 0)
     fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, winsize)
@@ -320,21 +340,21 @@ def run_pty_session(argv: list[str], script: list[tuple[bytes | None, float, str
         os.close(master_fd)
 
 
-def build_typing_intro(command: str, frames: list[tuple[Image.Image, float]]):
+def build_typing_intro(command: str, output_lines: list[str], frames: list[tuple[Image.Image, float]]):
     screen = AnsiScreen(COLS, ROWS)
-    screen.title = "zsh — zendtop"
-    prompt = "\x1b[38;2;52;211;153m➜\x1b[0m \x1b[38;2;121;192;255mzendtop\x1b[0m $ "
+    screen.title = "zsh - zendtop"
+    prompt = "\x1b[38;2;63;185;80m›\x1b[0m \x1b[38;2;88;166;255mzendtop\x1b[0m $ "
     for idx in range(0, len(command) + 1, 2):
         screen.reset()
-        screen.title = "zsh — zendtop"
-        screen.feed("\x1b[2;2H" + prompt + command[:idx] + "▌")
-        frames.append((render_image(screen, "Zero-config Zend Observer"), 0.07))
+        screen.title = "zsh - zendtop"
+        screen.feed("\x1b[3;3H" + prompt + command[:idx] + "▌")
+        frames.append((render_image(screen, "Zero-config Zend Observer"), 0.06))
     screen.reset()
-    screen.title = "zsh — zendtop"
-    screen.feed("\x1b[2;2H" + prompt + command)
-    screen.feed("\x1b[4;2H\x1b[38;2;139;148;158mRendered 300 orders (79963 bytes)\x1b[0m")
-    screen.feed("\x1b[5;2H\x1b[38;2;52;211;153mCaptured 8,752 calls + 2,144 PDO SQL queries in 28.25ms (ext-terminal active)\x1b[0m")
-    frames.append((render_image(screen, "Zero-config Zend Observer"), 1.2))
+    screen.title = "zsh - zendtop"
+    screen.feed("\x1b[3;3H" + prompt + command)
+    for idx, line in enumerate(output_lines):
+        screen.feed(f"\x1b[{5 + idx};3H" + line)
+    frames.append((render_image(screen, "Zero-config Zend Observer"), 1.0))
 
 
 def main():
@@ -345,44 +365,52 @@ def main():
     frames: list[tuple[Image.Image, float]] = []
 
     # Scene 1: CLI intro
-    build_typing_intro("zendtop run -- php examples/demo_slow.php", frames)
+    build_typing_intro(
+        "zendtop run -- php examples/demo_slow.php",
+        [
+            "\x1b[38;2;139;148;158mRendered 300 orders (79964 bytes)\x1b[0m",
+            "\x1b[38;2;63;185;80mCaptured 7,215 calls + 607 PDO SQL queries in 28.3ms (ext-terminal active)\x1b[0m",
+        ],
+        frames,
+    )
 
-    # Scene 2-4: Live PTY session on slow.ztp (Flamegraph -> Zoom -> Memory -> Hotspots -> SQL N+1)
+    # Scene 2-4: Live PTY session (Overview -> Findings + Live Source -> Flamegraph -> Memory -> SQL)
     run_pty_session(
         [BIN, "view", slow_ztp],
         [
-            (None, 1.4, "1/4 Interactive Flamegraph", "screen-1-flamegraph.png"),
-            (b"\x1b[B", 0.5, "1/4 Navigate Call Tree", None),
-            (b"\r", 1.1, "1/4 Zoom Into OrderDashboardService", None),
-            (b"m", 1.7, "1/4 Memory Allocation Flamegraph", "screen-2-memory.png"),
-            (b"m", 0.4, "1/4 Back to Time Mode", None),
-            (b"\x1b", 0.5, "1/4 Reset Zoom", None),
-            (b"2", 1.2, "2/4 Hotspots (Self Time)", None),
-            (b"\x1b[B", 0.4, "2/4 Hotspots", None),
-            (b"s", 0.6, "2/4 Sort by Incl Time", None),
-            (b"s", 1.0, "2/4 Sort by Self Memory", None),
-            (b"3", 1.6, "3/4 Automatic SQL & N+1 Detective", "screen-3-sql-n1.png"),
-            (b"\x1b[B", 0.7, "3/4 Inspect N+1 Callsites", None),
-            (b"\x1b[B", 0.7, "3/4 Inspect N+1 Callsites", None),
-            (b"\x1b[B", 1.1, "3/4 Inspect Customer N+1", None),
+            (None, 2.0, "1/4 Overview · Instant Diagnostics & Source", "screen-1-overview.png"),
+            (b"\x1b[B", 1.1, "1/4 Inspect N+1 #2 (CustomerRepository)", None),
+            (b"\x1b[B", 1.4, "1/4 Inspect Memory Spike (4.06 MB)", None),
+            (b"\x1b[B", 0.9, "1/4 Inspect CPU Hotspot", None),
+            (b"2", 1.1, "2/4 Interactive Call Flamegraph", None),
+            (b"\x1b[B", 0.6, "2/4 Navigate Call Tree", None),
+            (b"\r", 1.8, "2/4 Zoomed Flamegraph + Children + Source", "screen-2-flamegraph.png"),
+            (b"m", 1.8, "2/4 Memory Allocation Flamegraph", None),
+            (b"3", 1.8, "3/4 SQL & N+1 Detective + Callsite Source", "screen-3-sql.png"),
+            (b"\x1b[B", 1.3, "3/4 Inspect Customer N+1 Query", None),
         ],
         frames,
     )
 
     # Scene 5: Live PTY Diff session (slow.ztp vs fast.ztp)
-    build_typing_intro("zendtop diff demo/slow.ztp demo/fast.ztp", frames)
+    build_typing_intro(
+        "zendtop diff demo/slow.ztp demo/fast.ztp",
+        [
+            "\x1b[38;2;63;185;80mComparing demo_slow.php vs demo_fast.php...\x1b[0m",
+        ],
+        frames,
+    )
     run_pty_session(
         [BIN, "diff", slow_ztp, fast_ztp],
         [
-            (None, 2.2, "4/4 Before vs After Diff (7.0x Faster)", "screen-4-diff.png"),
-            (b"\x1b[B", 0.5, "4/4 Function-Level Deltas", None),
-            (b"\x1b[B", 0.5, "4/4 Function-Level Deltas", None),
+            (None, 2.4, "4/4 Before vs After Diff (7.5x Faster)", "screen-4-diff.png"),
+            (b"\x1b[B", 0.6, "4/4 Function-Level Deltas", None),
+            (b"\x1b[B", 0.6, "4/4 Function-Level Deltas", None),
             (b"\x1b[B", 1.4, "4/4 PR-Ready Performance Proof", None),
         ],
         frames,
     )
 
-    # Encode 30fps MP4 + optimized GIF via ffmpeg
     fps = 30
     tmp_frames = tempfile.mkdtemp(prefix="zendtop-frames-")
     try:
@@ -410,7 +438,6 @@ def main():
             stderr=subprocess.DEVNULL,
         )
 
-        # Palette-optimized crisp GIF (15fps, scaled cleanly to 960px wide for fast README/X loading)
         subprocess.run(
             [
                 "ffmpeg", "-y", "-i", mp4_path,

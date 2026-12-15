@@ -18,6 +18,7 @@ use ZendTop\Export\HtmlFlamegraphExporter;
 use ZendTop\Export\MarkdownDiffExporter;
 use ZendTop\Profile\ProfileDiff;
 use ZendTop\Profile\ProfileLoader;
+use ZendTop\Profile\SourceSnippet;
 use ZendTop\Profile\SqlEvent;
 use ZendTop\Profile\SqlGroup;
 use ZendTop\Sql\QueryNormalizer;
@@ -147,8 +148,13 @@ PHP;
     check($slow->nPlusOneCount() >= 2 && 0 === $fast->nPlusOneCount(), sprintf('demo_fast eliminates all N+1 patterns (%d -> %d)', $slow->nPlusOneCount(), $fast->nPlusOneCount()));
     check($fast->wallNs < $slow->wallNs, sprintf('demo_fast is faster than demo_slow (%.2fx)', $slow->wallNs / max(1, $fast->wallNs)));
 
-    // 6. Diff & Markdown exporter
+    // 6. Diff, coalesced {main}, diagnostics, source snippet & Markdown exporter
     $diff = ProfileDiff::compare($slow, $fast);
+    $diffNames = array_map(static fn ($fn): string => $fn->name, $diff->functions);
+    check(\in_array('{main}', $diffNames, true) && !\in_array('{main:demo_slow.php}', $diffNames, true), 'ProfileDiff coalesces {main:script} entrypoints across files');
+    check(\count($slow->diagnostics()) >= 3, 'Profile synthesizes actionable diagnostics (N+1 + memory + CPU)');
+    $snippet = SourceSnippet::read($root.'/examples/demo_slow.php', 61, 2, 2);
+    check(5 === \count($snippet) && true === $snippet[2]['highlight'] && 61 === $snippet[2]['line'], 'SourceSnippet reads and highlights exact PHP callsite line');
     $md = MarkdownDiffExporter::export($diff);
     check(str_contains($md, '### zendtop Performance Diff') && str_contains($md, 'SQL Queries'), 'MarkdownDiffExporter emits PR-ready Markdown table');
 
@@ -159,30 +165,33 @@ PHP;
     $layout = FlamegraphLayout::build($slow->roots, 'time', 120, 14);
     check([] !== $layout && isset($layout[0][0]), 'FlamegraphLayout produces hierarchical spans');
 
-    $state = new AppState($slow, $diff, 'ext-terminal (Io\\Terminal)');
-    foreach ([AppState::TAB_FLAME, AppState::TAB_HOTSPOTS, AppState::TAB_SQL, AppState::TAB_DIFF] as $tab) {
+    $state = new AppState($slow, $diff, 'ext-terminal');
+    foreach ([AppState::TAB_OVERVIEW, AppState::TAB_FLAME, AppState::TAB_SQL, AppState::TAB_DIFF] as $tab) {
         $state->tab = $tab;
-        $frame = DashboardRenderer::renderFrame($state, 120, 34);
+        $frame = DashboardRenderer::renderFrame($state, 128, 32);
         check(str_contains($frame, 'zendtop') && \strlen($frame) > 500, "DashboardRenderer renders tab {$tab} cleanly");
     }
 
-    // Verify key handling (zoom, mode toggle, sort, search, quit)
-    $state->tab = AppState::TAB_FLAME;
+    // Verify key handling (overview jump to SQL, flame zoom, mode toggle, overview sort, quit)
     $dummyDriver = new class implements \ZendTop\Terminal\TerminalDriver {
         public function backendName(): string { return 'test'; }
         public function enter(): void {}
         public function leave(): void {}
-        public function size(): array { return ['cols' => 120, 'rows' => 34]; }
+        public function size(): array { return ['cols' => 128, 'rows' => 32]; }
         public function supportsTrueColor(): bool { return true; }
         public function write(string $data): void {}
         public function setTitle(string $title): void {}
         public function readKey(float $timeoutSec = 0.05): ?string { return 'q'; }
     };
     $app = new App($dummyDriver);
-    check(true === $app->handleKey($state, 'enter', 120, 34) && 1 === \count($state->zoomStack), 'Enter key zooms into selected flame frame');
-    check(true === $app->handleKey($state, 'm', 120, 34) && 'memory' === $state->metricMode, 'm key toggles Time/Memory flamegraph mode');
-    check(true === $app->handleKey($state, 's', 120, 34) && 'incl_ns' === $state->sortBy, 's key cycles Hotspot sort column');
-    check(false === $app->handleKey($state, 'q', 120, 34), 'q key exits cleanly');
+    $state->tab = AppState::TAB_OVERVIEW;
+    $state->overviewCursor = 0;
+    check(true === $app->handleKey($state, 's', 128, 32) && 'incl_ns' === $state->sortBy, 's key cycles Overview Top Functions sort column');
+    check(true === $app->handleKey($state, 'enter', 128, 32) && AppState::TAB_SQL === $state->tab, 'Enter on N+1 finding jumps straight into SQL Detective');
+    $state->tab = AppState::TAB_FLAME;
+    check(true === $app->handleKey($state, 'enter', 128, 32) && 1 === \count($state->zoomStack), 'Enter key zooms into selected flame frame');
+    check(true === $app->handleKey($state, 'm', 128, 32) && 'memory' === $state->metricMode, 'm key toggles Time/Memory flamegraph mode');
+    check(false === $app->handleKey($state, 'q', 128, 32), 'q key exits cleanly');
 
     // 8. HTML exporter directly
     $html = HtmlFlamegraphExporter::export($slow);

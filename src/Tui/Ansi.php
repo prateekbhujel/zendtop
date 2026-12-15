@@ -20,13 +20,34 @@ final class Ansi
         return "\e[48;2;{$r};{$g};{$b}m";
     }
 
+    /** @param array{0: int, 1: int, 2: int} $rgb */
+    public static function fgRgb(array $rgb): string
+    {
+        return "\e[38;2;{$rgb[0]};{$rgb[1]};{$rgb[2]}m";
+    }
+
+    /** @param array{0: int, 1: int, 2: int} $rgb */
+    public static function bgRgb(array $rgb): string
+    {
+        return "\e[48;2;{$rgb[0]};{$rgb[1]};{$rgb[2]}m";
+    }
+
     public static function fgBg(int $fr, int $fg, int $fb, int $br, int $bg, int $bb): string
     {
         return "\e[38;2;{$fr};{$fg};{$fb};48;2;{$br};{$bg};{$bb}m";
     }
 
     /**
-     * Warm flame palette for time mode, violet/cyan palette for memory mode, teal for SQL/PDO frames.
+     * @param array{0: int, 1: int, 2: int} $fg
+     * @param array{0: int, 1: int, 2: int} $bg
+     */
+    public static function style(array $fg, array $bg, bool $bold = false): string
+    {
+        return ($bold ? self::BOLD : '')."\e[38;2;{$fg[0]};{$fg[1]};{$fg[2]};48;2;{$bg[0]};{$bg[1]};{$bg[2]}m";
+    }
+
+    /**
+     * Muted, cohesive flamegraph palette with legible contrast.
      *
      * @return array{0: int, 1: int, 2: int}
      */
@@ -34,12 +55,12 @@ final class Ansi
     {
         $h = abs(crc32($funcName));
 
-        if (str_starts_with($funcName, 'PDO') || str_contains($funcName, 'Query') || str_contains($funcName, 'Repository')) {
+        if (str_starts_with($funcName, 'PDO') || str_contains($funcName, 'Query') || str_contains($funcName, 'Repository') || str_contains($funcName, 'Database')) {
             $palette = [
-                [20, 148, 136],
-                [13, 128, 140],
-                [24, 162, 150],
-                [15, 118, 110],
+                [22, 125, 118],
+                [20, 108, 120],
+                [28, 138, 128],
+                [18, 98, 104],
             ];
 
             return $palette[$h % \count($palette)];
@@ -47,11 +68,11 @@ final class Ansi
 
         if ('memory' === $mode) {
             $palette = [
-                [124, 58, 237],
-                [139, 92, 246],
-                [109, 40, 217],
-                [168, 85, 247],
-                [99, 102, 241],
+                [108, 66, 186],
+                [124, 78, 202],
+                [92, 62, 168],
+                [138, 86, 194],
+                [88, 82, 188],
             ];
 
             return $palette[$h % \count($palette)];
@@ -59,28 +80,41 @@ final class Ansi
 
         if ($isInternal) {
             $palette = [
-                [59, 130, 246],
-                [37, 99, 235],
-                [79, 70, 229],
+                [52, 98, 174],
+                [46, 86, 156],
+                [64, 92, 168],
             ];
 
             return $palette[$h % \count($palette)];
         }
 
         $palette = [
-            [217, 70, 56],
-            [228, 92, 47],
-            [234, 118, 42],
-            [214, 62, 74],
-            [202, 82, 42],
-            [230, 138, 46],
+            [186, 78, 62],
+            [196, 98, 56],
+            [174, 72, 74],
+            [194, 116, 52],
+            [168, 82, 54],
+            [184, 104, 62],
         ];
 
         return $palette[$h % \count($palette)];
     }
 
+    public static function strip(string $s): string
+    {
+        return preg_replace('/\e\[[0-9;]*m/', '', $s) ?? $s;
+    }
+
+    public static function visibleLen(string $s): int
+    {
+        return mb_strlen(self::strip($s));
+    }
+
     public static function pad(string $text, int $width): string
     {
+        if ($width <= 0) {
+            return '';
+        }
         $len = mb_strlen($text);
         if ($len >= $width) {
             return mb_substr($text, 0, $width);
@@ -89,11 +123,155 @@ final class Ansi
         return $text.str_repeat(' ', $width - $len);
     }
 
+    /**
+     * Clips ANSI-formatted text to $maxCols visible cells without cutting escape sequences.
+     */
+    public static function clipAnsi(string $text, int $maxCols): string
+    {
+        if ($maxCols <= 0) {
+            return '';
+        }
+
+        $out = '';
+        $vis = 0;
+        $len = \strlen($text);
+        $i = 0;
+
+        while ($i < $len) {
+            if ("\e" === $text[$i] && $i + 1 < $len && '[' === $text[$i + 1]) {
+                $j = $i + 2;
+                while ($j < $len && 'm' !== $text[$j]) {
+                    $j++;
+                }
+                if ($j < $len) {
+                    $out .= substr($text, $i, $j - $i + 1);
+                    $i = $j + 1;
+                    continue;
+                }
+            }
+
+            if ($vis >= $maxCols) {
+                break;
+            }
+
+            $ord = \ord($text[$i]);
+            $charLen = 1;
+            if (($ord & 0xE0) === 0xC0) {
+                $charLen = 2;
+            } elseif (($ord & 0xF0) === 0xE0) {
+                $charLen = 3;
+            } elseif (($ord & 0xF8) === 0xF0) {
+                $charLen = 4;
+            }
+
+            $out .= substr($text, $i, $charLen);
+            $vis++;
+            $i += $charLen;
+        }
+
+        return $out;
+    }
+
+    /**
+     * Pads or clips an ANSI string to exact $width visible cells using $bg for trailing fill.
+     *
+     * @param array{0: int, 1: int, 2: int} $bg
+     */
+    public static function fitAnsi(string $ansiText, int $width, array $bg = Theme::SURFACE): string
+    {
+        if ($width <= 0) {
+            return '';
+        }
+
+        $vis = self::visibleLen($ansiText);
+        if ($vis > $width) {
+            return self::clipAnsi($ansiText, $width).self::RESET;
+        }
+        if ($vis < $width) {
+            return $ansiText.self::bgRgb($bg).str_repeat(' ', $width - $vis).self::RESET;
+        }
+
+        return $ansiText.self::RESET;
+    }
+
+    /**
+     * Sleek thin horizontal progress bar using `━` filled + `─` track.
+     *
+     * @param array{0: int, 1: int, 2: int} $fillRgb
+     * @param array{0: int, 1: int, 2: int} $bg
+     */
+    public static function slimBar(float $ratio, int $width, array $fillRgb, array $bg = Theme::SURFACE): string
+    {
+        $width = max(1, $width);
+        $ratio = max(0.0, min(1.0, $ratio));
+        $filled = (int) round($ratio * $width);
+        if ($ratio > 0.02 && 0 === $filled) {
+            $filled = 1;
+        }
+        $empty = max(0, $width - $filled);
+
+        $out = '';
+        if ($filled > 0) {
+            $out .= self::style($fillRgb, $bg).str_repeat('━', $filled);
+        }
+        if ($empty > 0) {
+            $out .= self::style(Theme::BORDER, $bg).str_repeat('─', $empty);
+        }
+
+        return $out;
+    }
+
+    /**
+     * Legacy block bar retained for backwards compatibility.
+     */
     public static function bar(float $ratio, int $width): string
     {
         $ratio = max(0.0, min(1.0, $ratio));
         $filled = (int) round($ratio * $width);
 
         return str_repeat('█', $filled).str_repeat('░', max(0, $width - $filled));
+    }
+
+    /**
+     * Subtle dark pill badge (` N+1 `, ` MEM `, ` CPU `, ` OK `).
+     *
+     * @param array{0: int, 1: int, 2: int} $fg
+     * @param array{0: int, 1: int, 2: int} $bg
+     */
+    public static function pill(string $label, array $fg, array $bg): string
+    {
+        return self::style($fg, $bg, true).' '.$label.' '.self::RESET;
+    }
+
+    /** @return list<string> */
+    public static function wrapText(string $text, int $width, int $maxLines = 4): array
+    {
+        if ($width <= 4 || '' === trim($text)) {
+            return [];
+        }
+
+        $words = preg_split('/\s+/', trim($text)) ?: [];
+        $lines = [];
+        $current = '';
+
+        foreach ($words as $w) {
+            if ('' === $current) {
+                $current = mb_strlen($w) > $width ? mb_substr($w, 0, $width - 1).'…' : $w;
+            } elseif (mb_strlen($current) + 1 + mb_strlen($w) <= $width) {
+                $current .= ' '.$w;
+            } else {
+                $lines[] = $current;
+                if (\count($lines) >= $maxLines) {
+                    return $lines;
+                }
+                $current = mb_strlen($w) > $width ? mb_substr($w, 0, $width - 1).'…' : $w;
+            }
+        }
+
+        if ('' !== $current && \count($lines) < $maxLines) {
+            $lines[] = $current;
+        }
+
+        return $lines;
     }
 }

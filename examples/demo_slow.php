@@ -4,8 +4,8 @@ declare(strict_types=1);
 
 /**
  * Realistic unoptimized PHP app: e-commerce order dashboard with:
- *  1) Classic N+1 SQLite/PDO query inside a foreach loop (1 + 120 customer queries + 120 item queries = 241 queries!)
- *  2) Wasteful per-row JSON re-encoding + string concatenation allocations
+ *  1) Classic N+1 SQLite/PDO queries inside a foreach loop (1 + 300 customer + 300 item queries = 601 queries)
+ *  2) Wasteful per-row JSON re-encoding + audit string bloat allocations
  */
 
 final class OrderDatabase
@@ -19,19 +19,23 @@ final class OrderDatabase
         $pdo->exec('CREATE TABLE order_items (id INTEGER PRIMARY KEY, order_id INTEGER, sku TEXT, qty INTEGER, price_cents INTEGER)');
 
         $pdo->beginTransaction();
-        $cStmt = $pdo->prepare('INSERT INTO customers (id, name, tier, country) VALUES (?, ?, ?, ?)');
+        $cRows = [];
         for ($i = 1; $i <= 40; $i++) {
-            $cStmt->execute([$i, "Customer #{$i}", 0 === $i % 5 ? 'enterprise' : 'pro', 0 === $i % 2 ? 'NP' : 'US']);
+            $cRows[] = sprintf("(%d, 'Customer #%d', '%s', '%s')", $i, $i, 0 === $i % 5 ? 'enterprise' : 'pro', 0 === $i % 2 ? 'NP' : 'US');
         }
-        $oStmt = $pdo->prepare('INSERT INTO orders (id, customer_id, total_cents, status) VALUES (?, ?, ?, ?)');
-        $iStmt = $pdo->prepare('INSERT INTO order_items (order_id, sku, qty, price_cents) VALUES (?, ?, ?, ?)');
+        $pdo->exec('INSERT INTO customers (id, name, tier, country) VALUES '.implode(',', $cRows));
+
+        $oRows = [];
+        $iRows = [];
         for ($o = 1; $o <= 300; $o++) {
             $cid = (($o - 1) % 40) + 1;
-            $oStmt->execute([$o, $cid, 2500 + ($o * 137), 0 === $o % 4 ? 'pending' : 'paid']);
+            $oRows[] = sprintf("(%d, %d, %d, '%s')", $o, $cid, 2500 + ($o * 137), 0 === $o % 4 ? 'pending' : 'paid');
             for ($k = 1; $k <= 4; $k++) {
-                $iStmt->execute([$o, sprintf('SKU-%03d-%d', $o, $k), $k, 800 + $k * 150]);
+                $iRows[] = sprintf("(%d, 'SKU-%03d-%d', %d, %d)", $o, $o, $k, $k, 800 + $k * 150);
             }
         }
+        $pdo->exec('INSERT INTO orders (id, customer_id, total_cents, status) VALUES '.implode(',', $oRows));
+        $pdo->exec('INSERT INTO order_items (order_id, sku, qty, price_cents) VALUES '.implode(',', $iRows));
         $pdo->commit();
 
         return $pdo;

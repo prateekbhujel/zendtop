@@ -11,7 +11,7 @@ Powered by PHP's native **`zend_observer`** C API (not Xdebug) and **`ext-termin
 - **Zero accounts, zero cloud, zero framework setup.** Point `zendtop run` at any plain PHP, Laravel, or Symfony CLI command and inspect immediately.
 - **Native `zend_observer` C extension (`ext/zendtop.c`).** Tracks exact wall time, self time, recursion-safe inclusive time, Zend heap memory allocations (`zend_memory_usage`), and Fibers/generators/exceptions cleanly in C. When `ZENDTOP_OUT` is unset, `zendtop_fcall_init` returns `{NULL, NULL}` for zero runtime overhead.
 - **Automatic SQL & N+1 Detective.** Hooks `PDO::query`, `PDO::exec`, and `PDOStatement::execute` directly inside the Zend observer, normalizes SQL literals and `IN (...)` lists, flags `N+1` / `DUP` / `SLOW` patterns, and points at the exact PHP file and line.
-- **Interactive TrueColor TUI (`ext-terminal`).** 4 views: Flamegraph (zoom, search, Time/Memory toggle), sortable Hotspots, SQL & N+1 Detective, and visual Before/After Diff.
+- **Interactive TrueColor TUI (`ext-terminal`).** 4 views built around instant clarity and live PHP source context: Overview (KPI cards, auto-detected N+1/memory/CPU diagnostics, sortable top functions, live source inspector), Interactive Flamegraph (Time & Memory toggle, direct children breakdown, call path, source), SQL & N+1 Detective, and visual Before/After Diff.
 - **PR-ready Diff & Standalone HTML Export.** Paste exact speedup/memory/SQL tables straight into GitHub PRs with `zendtop diff --markdown`, or share a zero-dependency interactive SVG flamegraph with `zendtop html`.
 
 ## Quick Start
@@ -50,12 +50,12 @@ Example output on `examples/demo_slow.php` vs `examples/demo_fast.php` (PHP 8.4.
 
 | Metric | Before | After | Delta |
 | :--- | ---: | ---: | ---: |
-| Wall Time | 28.25ms | 4.03ms | **-85.7% (7.02x faster)** |
+| Wall Time | 28.34ms | 3.80ms | **-86.6% (7.47x faster)** |
 | Peak Memory | 8.02 MB | 1.44 MB | **-82.0%** |
-| Function Calls | 8,752 | 919 | **-89.5%** |
-| SQL Queries | 2,144 | 9 | **-99.6%** |
-| SQL Time | 10.72ms | 1.27ms | **-88.2%** |
-| N+1 Patterns | 5 | 0 | **-5** |
+| Function Calls | 7,215 | 919 | **-87.3%** |
+| SQL Queries | 607 | 9 | **-98.5%** |
+| SQL Time | 10.75ms | 1.21ms | **-88.7%** |
+| N+1 Patterns | 2 | 0 | **-2** |
 
 ### 4. Measure observer overhead yourself
 
@@ -67,24 +67,25 @@ Example output on `examples/demo_slow.php` vs `examples/demo_fast.php` (PHP 8.4.
 
 | Key | Action |
 | :--- | :--- |
-| `1` `2` `3` `4` / `Tab` | Switch tabs (Flamegraph, Hotspots, SQL & N+1, Diff) |
-| `↑` `↓` `←` `→` or `h` `j` `k` `l` | Navigate flamegraph frames or table rows |
-| `Enter` / `Backspace` / `Esc` | Zoom into frame / step out / reset zoom & search |
-| `m` | Toggle Time vs Memory allocation flamegraph |
-| `s` | Cycle Hotspot sort column (Self Time, Incl Time, Self Mem, Incl Mem, Calls) |
-| `/` | Live search filter (highlights matching flamegraph spans in cyan) |
+| `1` `2` `3` `4` / `Tab` | Switch views (Overview, Flamegraph, SQL, Diff) |
+| `↑` `↓` `←` `→` or `h` `j` `k` `l` | Navigate diagnostics, functions, SQL queries, or flamegraph frames |
+| `Enter` | Overview: jump to SQL or zoomed Flamegraph · Flamegraph: zoom into frame |
+| `Backspace` / `Esc` | Step out of zoom / reset zoom & search |
+| `m` | Toggle Time vs Memory flamegraph (Flamegraph view) |
+| `s` | Cycle Top Functions sort (Overview: Self Time, Incl Time, Self Mem, Incl Mem, Calls) |
+| `/` | Live search filter |
 | `e` | Export interactive standalone HTML flamegraph |
 | `q` | Quit |
 
 ## Screenshots
 
-| Interactive Flamegraph | Memory Allocation Flamegraph |
+| Overview (Diagnostics + Source) | Interactive Flamegraph + Children |
 | :---: | :---: |
-| ![Flamegraph](demo/screen-1-flamegraph.png) | ![Memory](demo/screen-2-memory.png) |
+| ![Overview](demo/screen-1-overview.png) | ![Flamegraph](demo/screen-2-flamegraph.png) |
 
-| SQL & N+1 Detective | Before vs After Diff |
+| SQL & N+1 Detective + Callsite Source | Before vs After Diff |
 | :---: | :---: |
-| ![SQL N+1](demo/screen-3-sql-n1.png) | ![Diff](demo/screen-4-diff.png) |
+| ![SQL](demo/screen-3-sql.png) | ![Diff](demo/screen-4-diff.png) |
 
 ## Architecture
 

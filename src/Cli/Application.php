@@ -180,7 +180,7 @@ final class Application
         }
 
         if (null === $path) {
-            fwrite(\STDERR, "Usage: zendtop view <profile.ztp> [--tab=flame|hotspots|sql] [--summary]\n");
+            fwrite(\STDERR, "Usage: zendtop view <profile.ztp> [--tab=overview|flame|sql] [--summary]\n");
 
             return 2;
         }
@@ -386,7 +386,7 @@ Usage:
         --html=<file.html>     Also export a standalone interactive HTML flamegraph
         --summary              Print CLI summary instead of launching TUI
         --all-internals        Observe every internal PHP function (higher overhead)
-        --tab=flame|hotspots|sql
+        --tab=overview|flame|sql|diff
 
   zendtop view <file.ztp> [--tab=...] [--summary]
       Open a saved .ztp profile in the interactive TUI.
@@ -504,10 +504,10 @@ TEXT);
     private function parseTab(string $name): int
     {
         return match (strtolower($name)) {
-            'hotspots', 'top', '2' => AppState::TAB_HOTSPOTS,
+            'flame', 'flamegraph', '2' => AppState::TAB_FLAME,
             'sql', 'n+1', '3' => AppState::TAB_SQL,
             'diff', '4' => AppState::TAB_DIFF,
-            default => AppState::TAB_FLAME,
+            default => AppState::TAB_OVERVIEW,
         };
     }
 

@@ -10,8 +10,8 @@ use ZendTop\Profile\ProfileDiff;
 
 final class AppState
 {
-    public const TAB_FLAME = 1;
-    public const TAB_HOTSPOTS = 2;
+    public const TAB_OVERVIEW = 1;
+    public const TAB_FLAME = 2;
     public const TAB_SQL = 3;
     public const TAB_DIFF = 4;
 
@@ -21,13 +21,13 @@ final class AppState
     public string $metricMode = 'time'; // 'time' | 'memory'
     public string $sortBy = 'self_ns';
 
+    public int $overviewCursor = 0;
+    public int $overviewFuncScroll = 0;
+
     /** @var list<CallNode> */
     public array $zoomStack = [];
     public int $flameDepth = 0;
     public int $flameIndex = 0;
-
-    public int $hotspotCursor = 0;
-    public int $hotspotScroll = 0;
 
     public int $sqlCursor = 0;
     public int $sqlScroll = 0;
@@ -42,10 +42,10 @@ final class AppState
     public function __construct(
         public readonly Profile $profile,
         public readonly ?ProfileDiff $diff = null,
-        public readonly string $backendName = 'ext-terminal (Io\\Terminal)',
+        public readonly string $backendName = 'ext-terminal',
         ?int $initialTab = null,
     ) {
-        $this->tab = $initialTab ?? (null !== $diff ? self::TAB_DIFF : self::TAB_FLAME);
+        $this->tab = $initialTab ?? (null !== $diff ? self::TAB_DIFF : self::TAB_OVERVIEW);
     }
 
     /** @return list<CallNode> */
@@ -58,13 +58,23 @@ final class AppState
         return $this->profile->roots;
     }
 
+    public function sortLabel(): string
+    {
+        return match ($this->sortBy) {
+            'incl_ns' => 'Incl Time',
+            'self_alloc' => 'Self Mem',
+            'incl_alloc' => 'Incl Mem',
+            'calls' => 'Calls',
+            default => 'Self Time',
+        };
+    }
+
     public function cycleSort(): void
     {
         $idx = array_search($this->sortBy, self::SORT_KEYS, true);
         $next = false === $idx ? 0 : ($idx + 1) % \count(self::SORT_KEYS);
         $this->sortBy = self::SORT_KEYS[$next];
-        $this->hotspotCursor = 0;
-        $this->hotspotScroll = 0;
+        $this->overviewFuncScroll = 0;
     }
 
     public function toggleMetricMode(): void

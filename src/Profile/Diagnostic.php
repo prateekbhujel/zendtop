@@ -1,0 +1,42 @@
+<?php
+
+declare(strict_types=1);
+
+namespace ZendTop\Profile;
+
+final readonly class Diagnostic
+{
+    public const KIND_N_PLUS_ONE = 'n+1';
+    public const KIND_SQL_SLOW = 'sql_slow';
+    public const KIND_MEMORY = 'memory';
+    public const KIND_CPU = 'cpu';
+
+    /**
+     * @param array<string, string> $metrics
+     * @param list<string>          $callPath
+     */
+    public function __construct(
+        public string $kind,
+        public string $badge,
+        public string $title,
+        public string $impact,
+        public string $summary,
+        public string $advice,
+        public string $file,
+        public int $line,
+        public array $metrics,
+        public array $callPath,
+        public ?string $sqlQuery = null,
+        public ?int $sqlGroupIndex = null,
+        public ?int $funcId = null,
+    ) {}
+
+    public function shortLocation(): string
+    {
+        if ('' === $this->file) {
+            return '[internal]';
+        }
+
+        return basename($this->file).($this->line > 0 ? ':'.$this->line : '');
+    }
+}
