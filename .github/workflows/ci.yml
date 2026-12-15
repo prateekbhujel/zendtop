@@ -1,0 +1,39 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    name: PHP ${{ matrix.php }} (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            php: '8.2'
+          - os: ubuntu-latest
+            php: '8.3'
+          - os: ubuntu-latest
+            php: '8.4'
+          - os: macos-latest
+            php: '8.4'
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup PHP
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ matrix.php }}
+          extensions: pdo, pdo_sqlite, mbstring
+          tools: none
+
+      - name: Build zendtop C extension
+        run: ./scripts/build-ext.sh
+
+      - name: Run zendtop test suite
+        run: php tests/run_tests.php

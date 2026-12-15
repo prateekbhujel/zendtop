@@ -132,6 +132,13 @@ final class App
             return true;
         }
 
+        if ('v' === $key && AppState::TAB_OVERVIEW === $state->tab) {
+            $state->hideVendor = !$state->hideVendor;
+            $state->overviewFuncScroll = 0;
+
+            return true;
+        }
+
         if ('e' === $key) {
             $outPath = getcwd().'/zendtop-flamegraph.html';
             file_put_contents($outPath, HtmlFlamegraphExporter::export($state->profile));
@@ -216,6 +223,12 @@ final class App
                 }
             } else {
                 $funcs = $p->sortedFuncs($state->sortBy);
+                if ($state->hideVendor) {
+                    $funcs = array_values(array_filter(
+                        $funcs,
+                        static fn (FunctionStat $f): bool => !str_contains($f->file, '/vendor/') && !str_contains($f->file, '\\vendor\\'),
+                    ));
+                }
                 if ('' !== $query) {
                     $funcs = array_values(array_filter(
                         $funcs,

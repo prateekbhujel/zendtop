@@ -35,6 +35,7 @@ final class AppState
     public int $diffCursor = 0;
     public int $diffScroll = 0;
 
+    public bool $hideVendor = false;
     public bool $searching = false;
     public string $searchQuery = '';
     public ?string $flashMessage = null;

@@ -20,6 +20,8 @@
 
 #ifdef __APPLE__
 #include <mach/mach_time.h>
+#elif defined(PHP_WIN32)
+#include <windows.h>
 #endif
 
 /* ---- Timing helper (nanoseconds, monotonic) ---- */
@@ -38,6 +40,19 @@ static inline uint64_t zt_now_ns(void) {
         return t;
     }
     return (uint64_t)((__uint128_t)t * zt_timebase.numer / zt_timebase.denom);
+}
+#elif defined(PHP_WIN32)
+static LARGE_INTEGER zt_qpc_freq;
+static bool zt_qpc_ready = false;
+
+static inline uint64_t zt_now_ns(void) {
+    LARGE_INTEGER now;
+    if (UNEXPECTED(!zt_qpc_ready)) {
+        QueryPerformanceFrequency(&zt_qpc_freq);
+        zt_qpc_ready = true;
+    }
+    QueryPerformanceCounter(&now);
+    return (uint64_t)((double)now.QuadPart * (1000000000.0 / (double)zt_qpc_freq.QuadPart));
 }
 #else
 static inline uint64_t zt_now_ns(void) {

@@ -152,6 +152,12 @@ final class DashboardRenderer
 
         // Build filtered functions list
         $funcs = $p->sortedFuncs($state->sortBy);
+        if ($state->hideVendor) {
+            $funcs = array_values(array_filter(
+                $funcs,
+                static fn (FunctionStat $f): bool => !str_contains($f->file, '/vendor/') && !str_contains($f->file, '\\vendor\\'),
+            ));
+        }
         $query = strtolower($state->searchQuery);
         if ('' !== $query) {
             $funcs = array_values(array_filter(
@@ -274,7 +280,7 @@ final class DashboardRenderer
             $leftW,
             $funcBoxH,
             null !== $selectedFunc ? Theme::BORDER_ACTIVE : Theme::BORDER,
-            '[s] '.$state->sortLabel(),
+            ($state->hideVendor ? '[v] App Only · ' : '').'[s] '.$state->sortLabel(),
         );
 
         $leftCol = array_merge($leftPanels, $funcPanel);
@@ -978,6 +984,7 @@ final class DashboardRenderer
                 ['↑↓', 'Navigate'],
                 ['Enter', 'Inspect'],
                 ['s', 'Sort: '.$state->sortLabel()],
+                ['v', $state->hideVendor ? 'App Only' : 'Vendor'],
                 ['/', 'Filter'],
                 ['e', 'HTML'],
                 ['q', 'Quit'],

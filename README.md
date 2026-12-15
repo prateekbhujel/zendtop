@@ -1,8 +1,10 @@
 # zendtop
 
-Zero-config, low-overhead PHP profiler with a live interactive terminal flamegraph, automatic PDO SQL & N+1 detective, and PR-ready before/after diffing.
+[![CI](https://github.com/prateekbhujel/zendtop/actions/workflows/ci.yml/badge.svg)](https://github.com/prateekbhujel/zendtop/actions/workflows/ci.yml)
 
-Powered by PHP's native **`zend_observer`** C API (not Xdebug) and **`ext-terminal` (`Io\Terminal`)** for native raw-mode TUI rendering (with automatic POSIX `stty` fallback on stock PHP).
+Zero-config, low-overhead PHP profiler with a live interactive terminal flamegraph, automatic PDO SQL & N+1 detective, live PHP source preview, and PR-ready before/after diffing.
+
+Powered by PHP's native **`zend_observer`** C API (not Xdebug) and **`ext-terminal` (`Io\Terminal`)** for native raw-mode TUI rendering (with automatic POSIX `stty` fallback on stock PHP). Supports **macOS, Linux, and Windows (WSL)**, with `ext/config.w32` for native Windows builds.
 
 ![zendtop interactive demo](demo/zendtop-demo.gif)
 
@@ -73,6 +75,7 @@ Example output on `examples/demo_slow.php` vs `examples/demo_fast.php` (PHP 8.4.
 | `Backspace` / `Esc` | Step out of zoom / reset zoom & search |
 | `m` | Toggle Time vs Memory flamegraph (Flamegraph view) |
 | `s` | Cycle Top Functions sort (Overview: Self Time, Incl Time, Self Mem, Incl Mem, Calls) |
+| `v` | Toggle hiding `vendor/` frames in Overview |
 | `/` | Live search filter |
 | `e` | Export interactive standalone HTML flamegraph |
 | `q` | Quit |

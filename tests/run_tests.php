@@ -187,6 +187,8 @@ PHP;
     $state->tab = AppState::TAB_OVERVIEW;
     $state->overviewCursor = 0;
     check(true === $app->handleKey($state, 's', 128, 32) && 'incl_ns' === $state->sortBy, 's key cycles Overview Top Functions sort column');
+    check(true === $app->handleKey($state, 'v', 128, 32) && true === $state->hideVendor, 'v key toggles vendor/ filter in Overview');
+    check(true === $app->handleKey($state, 'v', 128, 32) && false === $state->hideVendor, 'v key restores vendor/ frames');
     check(true === $app->handleKey($state, 'enter', 128, 32) && AppState::TAB_SQL === $state->tab, 'Enter on N+1 finding jumps straight into SQL Detective');
     $state->tab = AppState::TAB_FLAME;
     check(true === $app->handleKey($state, 'enter', 128, 32) && 1 === \count($state->zoomStack), 'Enter key zooms into selected flame frame');
@@ -199,7 +201,7 @@ PHP;
 
     // 9. Doctor command
     [$cdoc, $odoc] = runShell(sprintf('%s %s doctor', escapeshellarg(PHP_BINARY), escapeshellarg($bin)));
-    check(0 === $cdoc && str_contains($odoc, 'zendtop.so') && str_contains($odoc, 'ext-terminal'), 'CLI `zendtop doctor` verifies zendtop.so and ext-terminal');
+    check(0 === $cdoc && str_contains($odoc, 'zendtop.so') && (str_contains($odoc, 'ext-terminal') || str_contains($odoc, 'posix-tty')), 'CLI `zendtop doctor` verifies zendtop.so and TUI backend');
 
     echo "\nSummary: {$passed} passed, {$failed} failed.\n";
     exit($failed > 0 ? 1 : 0);

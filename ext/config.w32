@@ -1,0 +1,5 @@
+ARG_ENABLE('zendtop', 'Enable zendtop profiler extension', 'no');
+
+if (PHP_ZENDTOP != 'no') {
+    EXTENSION('zendtop', 'zendtop.c', PHP_ZENDTOP_SHARED, '/DZEND_ENABLE_STATIC_TSRMLS_CACHE=1');
+}
