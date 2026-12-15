@@ -25,3 +25,4 @@
 /ext/run-tests.php
 *.ztp
 .DS_Store
+/scripts/record-demo.py
