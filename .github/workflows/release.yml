@@ -92,5 +92,6 @@ jobs:
           ```
           EOF
           gh release create "${GITHUB_REF_NAME}" dist/* \
+            --repo "${GITHUB_REPOSITORY}" \
             --title "zendtop ${GITHUB_REF_NAME}" \
             --notes-file release-notes.md
