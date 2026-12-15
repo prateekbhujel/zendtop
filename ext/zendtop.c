@@ -21,11 +21,15 @@
 #ifdef __APPLE__
 #include <mach/mach_time.h>
 #include <strings.h>
+#include <unistd.h>
 #elif defined(PHP_WIN32)
 #include <windows.h>
+#include <process.h>
 #define strcasecmp _stricmp
+#define getpid _getpid
 #else
 #include <strings.h>
+#include <unistd.h>
 #endif
 
 /* ---- Timing helper (nanoseconds, monotonic) ---- */
@@ -72,7 +76,9 @@ typedef enum {
     ZT_SQL_NONE = 0,
     ZT_SQL_PDO_QUERY = 1,
     ZT_SQL_PDO_EXEC = 2,
-    ZT_SQL_STMT_EXEC = 3
+    ZT_SQL_STMT_EXEC = 3,
+    ZT_SQL_MYSQLI_METHOD = 4,
+    ZT_SQL_MYSQLI_FUNC = 5
 } zt_sql_kind;
 
 typedef struct {
@@ -146,11 +152,15 @@ typedef struct {
 
 ZEND_BEGIN_MODULE_GLOBALS(zendtop)
     char *ini_output;
+    char *ini_output_dir;
+    char *ini_trigger;
     bool ini_all_internals;
 
     bool active;
     bool observe_all_internals;
     char *output_path;
+    char *output_final_path;
+    uint64_t request_seq;
 
     uint64_t request_start_ns;
     uint64_t total_calls;
@@ -352,17 +362,28 @@ static zt_frame_t *zt_stack_push(zt_stack_t *st) {
 /* ---- Function metadata helpers ---- */
 
 static zt_sql_kind zt_classify_sql_func(zend_function *func) {
-    if (func->type != ZEND_INTERNAL_FUNCTION || !func->common.scope || !func->common.function_name) {
+    if (func->type != ZEND_INTERNAL_FUNCTION || !func->common.function_name) {
         return ZT_SQL_NONE;
     }
-    const char *cls = ZSTR_VAL(func->common.scope->name);
     const char *fn = ZSTR_VAL(func->common.function_name);
 
+    if (!func->common.scope) {
+        if (strcasecmp(fn, "mysqli_query") == 0 || strcasecmp(fn, "mysqli_real_query") == 0) {
+            return ZT_SQL_MYSQLI_FUNC;
+        }
+        return ZT_SQL_NONE;
+    }
+
+    const char *cls = ZSTR_VAL(func->common.scope->name);
     if (strcasecmp(cls, "PDO") == 0) {
         if (strcasecmp(fn, "query") == 0) return ZT_SQL_PDO_QUERY;
         if (strcasecmp(fn, "exec") == 0) return ZT_SQL_PDO_EXEC;
     } else if (strcasecmp(cls, "PDOStatement") == 0) {
         if (strcasecmp(fn, "execute") == 0) return ZT_SQL_STMT_EXEC;
+    } else if (strcasecmp(cls, "mysqli") == 0) {
+        if (strcasecmp(fn, "query") == 0 || strcasecmp(fn, "real_query") == 0) {
+            return ZT_SQL_MYSQLI_METHOD;
+        }
     }
     return ZT_SQL_NONE;
 }
@@ -468,9 +489,16 @@ static void zt_record_sql(zend_execute_data *ex, zt_sql_kind kind, uint64_t dur_
     zval rv;
     ZVAL_UNDEF(&rv);
 
-    if (kind == ZT_SQL_PDO_QUERY || kind == ZT_SQL_PDO_EXEC) {
+    if (kind == ZT_SQL_PDO_QUERY || kind == ZT_SQL_PDO_EXEC || kind == ZT_SQL_MYSQLI_METHOD) {
         if (ZEND_CALL_NUM_ARGS(ex) >= 1) {
             zval *arg = ZEND_CALL_ARG(ex, 1);
+            if (Z_TYPE_P(arg) == IS_STRING) {
+                sql_str = Z_STRVAL_P(arg);
+            }
+        }
+    } else if (kind == ZT_SQL_MYSQLI_FUNC) {
+        if (ZEND_CALL_NUM_ARGS(ex) >= 2) {
+            zval *arg = ZEND_CALL_ARG(ex, 2);
             if (Z_TYPE_P(arg) == IS_STRING) {
                 sql_str = Z_STRVAL_P(arg);
             }
@@ -802,6 +830,12 @@ static void zt_flush_profile(void) {
 
     size_t peak_mem = zend_memory_peak_usage(0);
     const char *script_name = SG(request_info).path_translated ? SG(request_info).path_translated : "";
+    const char *http_method = SG(request_info).request_method ? SG(request_info).request_method : "";
+    const char *http_uri = SG(request_info).request_uri ? SG(request_info).request_uri : "";
+    int http_status = SG(sapi_headers).http_response_code;
+    if (http_status == 0 && http_method[0] != '\0') {
+        http_status = 200;
+    }
 
     fprintf(fp, "{\"version\":1,\"meta\":{");
     fprintf(fp, "\"php_version\":\"%s\",", PHP_VERSION);
@@ -809,7 +843,14 @@ static void zt_flush_profile(void) {
     zt_json_write_escaped(fp, sapi_module.name ? sapi_module.name : "unknown");
     fprintf(fp, ",\"script\":");
     zt_json_write_escaped(fp, script_name);
-    fprintf(fp, ",\"started_at\":%ld", (long)time(NULL));
+    if (http_method[0] != '\0') {
+        fprintf(fp, ",\"http_method\":");
+        zt_json_write_escaped(fp, http_method);
+        fprintf(fp, ",\"http_uri\":");
+        zt_json_write_escaped(fp, http_uri);
+        fprintf(fp, ",\"http_status\":%d", http_status);
+    }
+    fprintf(fp, ",\"started_at\":%lld", (long long)time(NULL));
     fprintf(fp, ",\"wall_ns\":%llu", (unsigned long long)wall_ns);
     fprintf(fp, ",\"peak_mem_bytes\":%zu", peak_mem);
     fprintf(fp, ",\"total_calls\":%llu", (unsigned long long)ZTG(total_calls));
@@ -870,6 +911,10 @@ static void zt_flush_profile(void) {
 
     fprintf(fp, "]}\n");
     fclose(fp);
+
+    if (ZTG(output_final_path) && ZTG(output_final_path)[0] != '\0') {
+        rename(ZTG(output_path), ZTG(output_final_path));
+    }
 }
 
 static void zt_cleanup_state(void) {
@@ -916,6 +961,8 @@ static void zt_cleanup_state(void) {
 
     free(ZTG(output_path));
     ZTG(output_path) = NULL;
+    free(ZTG(output_final_path));
+    ZTG(output_final_path) = NULL;
     ZTG(active) = false;
 }
 
@@ -923,8 +970,79 @@ static void zt_cleanup_state(void) {
 
 PHP_INI_BEGIN()
     STD_PHP_INI_ENTRY("zendtop.output", "", PHP_INI_ALL, OnUpdateString, ini_output, zend_zendtop_globals, zendtop_globals)
+    STD_PHP_INI_ENTRY("zendtop.output_dir", "", PHP_INI_ALL, OnUpdateString, ini_output_dir, zend_zendtop_globals, zendtop_globals)
+    STD_PHP_INI_ENTRY("zendtop.trigger", "", PHP_INI_ALL, OnUpdateString, ini_trigger, zend_zendtop_globals, zendtop_globals)
     STD_PHP_INI_ENTRY("zendtop.all_internals", "0", PHP_INI_ALL, OnUpdateBool, ini_all_internals, zend_zendtop_globals, zendtop_globals)
 PHP_INI_END()
+
+static bool zt_consttime_eq(const char *a, size_t a_len, const char *b, size_t b_len) {
+    if (a_len != b_len) {
+        return false;
+    }
+    unsigned char diff = 0;
+    for (size_t i = 0; i < a_len; i++) {
+        diff |= (unsigned char)(a[i] ^ b[i]);
+    }
+    return diff == 0;
+}
+
+static bool zt_trigger_matches(const char *expected) {
+    if (!expected || expected[0] == '\0') {
+        return true;
+    }
+
+    size_t exp_len = strlen(expected);
+
+    /* 1. Check X-ZendTop HTTP request header (PHP-FPM, Apache, CGI, FrankenPHP, php -S) */
+    if (sapi_module.getenv) {
+#if PHP_VERSION_ID >= 80700
+        zend_string *hdr = sapi_getenv("HTTP_X_ZENDTOP", sizeof("HTTP_X_ZENDTOP") - 1);
+        if (hdr) {
+            bool ok = zt_consttime_eq(ZSTR_VAL(hdr), ZSTR_LEN(hdr), expected, exp_len);
+            zend_string_release(hdr);
+            if (ok) return true;
+        }
+#else
+        char *hdr = sapi_getenv("HTTP_X_ZENDTOP", sizeof("HTTP_X_ZENDTOP") - 1);
+        if (hdr) {
+            bool ok = zt_consttime_eq(hdr, strlen(hdr), expected, exp_len);
+            efree(hdr);
+            if (ok) return true;
+        }
+#endif
+    } else if (SG(request_info).request_method != NULL) {
+        /* SAPIs without sapi_module.getenv (e.g. php -S cli-server) expose HTTP_* via $_SERVER */
+        zend_is_auto_global_str("_SERVER", sizeof("_SERVER") - 1);
+        zval *server = &PG(http_globals)[TRACK_VARS_SERVER];
+        if (Z_TYPE_P(server) == IS_ARRAY) {
+            zval *val = zend_hash_str_find(Z_ARRVAL_P(server), "HTTP_X_ZENDTOP", sizeof("HTTP_X_ZENDTOP") - 1);
+            if (val && Z_TYPE_P(val) == IS_STRING && zt_consttime_eq(Z_STRVAL_P(val), Z_STRLEN_P(val), expected, exp_len)) {
+                return true;
+            }
+        }
+    }
+
+    /* 2. Check Cookie: zendtop=<token> */
+    const char *cookies = SG(request_info).cookie_data;
+    if (cookies && cookies[0] != '\0') {
+        const char *p = cookies;
+        while ((p = strstr(p, "zendtop=")) != NULL) {
+            if (p == cookies || p[-1] == ';' || p[-1] == ' ') {
+                const char *val = p + 8;
+                const char *end = val;
+                while (*end != '\0' && *end != ';' && *end != ' ') {
+                    end++;
+                }
+                if (zt_consttime_eq(val, (size_t)(end - val), expected, exp_len)) {
+                    return true;
+                }
+            }
+            p += 8;
+        }
+    }
+
+    return false;
+}
 
 static PHP_GINIT_FUNCTION(zendtop) {
 #if defined(COMPILE_DL_ZENDTOP) && defined(ZTS)
@@ -957,8 +1075,45 @@ static PHP_RINIT_FUNCTION(zendtop) {
         out = ZTG(ini_output);
     }
 
-    if (out && out[0] != '\0') {
-        ZTG(output_path) = strdup(out);
+    const char *out_dir = NULL;
+    if (!out || out[0] == '\0') {
+        out_dir = getenv("ZENDTOP_OUT_DIR");
+        if (!out_dir || out_dir[0] == '\0') {
+            out_dir = ZTG(ini_output_dir);
+        }
+    }
+
+    const char *trigger = getenv("ZENDTOP_TRIGGER");
+    if (!trigger || trigger[0] == '\0') {
+        trigger = ZTG(ini_trigger);
+    }
+
+    if (((out && out[0] != '\0') || (out_dir && out_dir[0] != '\0')) && zt_trigger_matches(trigger)) {
+        if (out && out[0] != '\0') {
+            ZTG(output_path) = strdup(out);
+            ZTG(output_final_path) = NULL;
+        } else {
+            uint64_t seq = ++ZTG(request_seq);
+            long pid = (long)getpid();
+            long long ts = (long long)time(NULL);
+            size_t dlen = strlen(out_dir);
+            while (dlen > 1 && (out_dir[dlen - 1] == '/' || out_dir[dlen - 1] == '\\')) {
+                dlen--;
+            }
+            size_t buf_len = dlen + 96;
+            char *tmp = (char *)malloc(buf_len);
+            char *fin = (char *)malloc(buf_len);
+            if (!tmp || !fin) {
+                free(tmp);
+                free(fin);
+                ZTG(active) = false;
+                return SUCCESS;
+            }
+            snprintf(tmp, buf_len, "%.*s/.ztp-%ld-%llu.tmp", (int)dlen, out_dir, pid, (unsigned long long)seq);
+            snprintf(fin, buf_len, "%.*s/%lld-%ld-%06llu.ztp", (int)dlen, out_dir, ts, pid, (unsigned long long)seq);
+            ZTG(output_path) = tmp;
+            ZTG(output_final_path) = fin;
+        }
         const char *all_int = getenv("ZENDTOP_ALL_INTERNALS");
         if (all_int && strcmp(all_int, "1") == 0) {
             ZTG(observe_all_internals) = true;

@@ -27,6 +27,7 @@ use ZendTop\Tui\App;
 use ZendTop\Tui\AppState;
 use ZendTop\Tui\DashboardRenderer;
 use ZendTop\Tui\FlamegraphLayout;
+use ZendTop\Tui\WatchApp;
 
 $passed = 0;
 $failed = 0;
@@ -218,6 +219,85 @@ PHP;
     );
     $winSize = WindowsTerminalDriver::parseModeConSize("Status for device CON:\n    Lines:          40\n    Columns:        140\n");
     check(['cols' => 140, 'rows' => 40] === $winSize, 'WindowsTerminalDriver parses `mode con` dimensions');
+
+    // 10. Real HTTP server (php -S) + ZENDTOP_OUT_DIR + ZENDTOP_TRIGGER + WatchApp live stream
+    $httpDir = $tmpDir.'/http-watch';
+    mkdir($httpDir, 0777, true);
+    $port = random_int(23000, 39000);
+    $srvEnv = array_merge(getenv(), [
+        'ZENDTOP_OUT_DIR' => $httpDir,
+        'ZENDTOP_TRIGGER' => 'prod-secret-123',
+    ]);
+    $nullDev = 'Windows' === \PHP_OS_FAMILY ? 'NUL' : '/dev/null';
+    $srvProc = proc_open(
+        [PHP_BINARY, '-d', 'extension='.$ext, '-S', "127.0.0.1:{$port}", $root.'/examples/demo_web.php'],
+        [0 => ['file', $nullDev, 'r'], 1 => ['file', $nullDev, 'w'], 2 => ['file', $nullDev, 'w']],
+        $srvPipes,
+        $root,
+        $srvEnv,
+    );
+    try {
+        $ready = false;
+        for ($try = 0; $try < 40; $try++) {
+            $sock = @fsockopen('127.0.0.1', $port, $errno, $errstr, 0.05);
+            if (\is_resource($sock)) {
+                fclose($sock);
+                $ready = true;
+                break;
+            }
+            usleep(50_000);
+        }
+        check($ready, "built-in HTTP server boots with zendtop extension on 127.0.0.1:{$port}");
+
+        if ($ready) {
+            // Request 1: NO trigger header & WRONG trigger header -> MUST NOT write any .ztp profile
+            $r0 = @file_get_contents("http://127.0.0.1:{$port}/api/health");
+            $wrongCtx = stream_context_create(['http' => ['header' => "X-ZendTop: wrong-secret\r\nCookie: zendtop=wrong\r\n"]]);
+            $rWrong = @file_get_contents("http://127.0.0.1:{$port}/api/health", false, $wrongCtx);
+            usleep(80_000);
+            check(\is_string($r0) && str_contains($r0, '"ok"') && \is_string($rWrong), 'untriggered and wrong-token HTTP requests serve cleanly');
+            check([] === (glob($httpDir.'/*.ztp') ?: []), 'ZENDTOP_TRIGGER blocks profiling when X-ZendTop/Cookie is missing or wrong');
+
+            // Request 2 & 3: WITH matching X-ZendTop header AND Cookie: zendtop=<secret>
+            $hdrCtx = stream_context_create(['http' => ['header' => "X-ZendTop: prod-secret-123\r\n"]]);
+            $cookieCtx = stream_context_create(['http' => ['header' => "Cookie: sid=xyz; zendtop=prod-secret-123; theme=dark\r\n"]]);
+            $r1 = @file_get_contents("http://127.0.0.1:{$port}/orders", false, $hdrCtx);
+            $r2 = @file_get_contents("http://127.0.0.1:{$port}/orders-fast", false, $cookieCtx);
+            usleep(120_000);
+            check(\is_string($r1) && str_contains($r1, 'Rendered 300 orders') && \is_string($r2), 'header-triggered /orders and cookie-triggered /orders-fast respond cleanly');
+
+            $watch = new WatchApp($dummyDriver, $httpDir, 'serve', "http://127.0.0.1:{$port}", 'hint');
+            $loadedCount = $watch->pollDirectory();
+            check(2 === $loadedCount && 2 === \count($watch->profiles), 'WatchApp polls exactly 2 triggered HTTP .ztp profiles (header + cookie)');
+
+            $uris = array_map(static fn ($p): string => $p->httpMethod.' '.$p->httpUri, $watch->profiles);
+            check(\in_array('GET /orders', $uris, true) && \in_array('GET /orders-fast', $uris, true), 'HTTP meta captures exact method and URI (GET /orders, GET /orders-fast)');
+
+            $slowHttp = null;
+            foreach ($watch->profiles as $hp) {
+                if ('/orders' === $hp->httpUri) {
+                    $slowHttp = $hp;
+                }
+            }
+            check(null !== $slowHttp && 200 === $slowHttp->httpStatus && $slowHttp->nPlusOneCount() >= 2, 'HTTP /orders profile captures 200 status and detects 2 N+1 loops');
+
+            $watchFrame = $watch->renderFrame(128, 34);
+            check(str_contains($watchFrame, 'Live Requests') && str_contains($watchFrame, '/orders'), 'WatchApp renders live HTTP request stream TUI cleanly');
+            check('stay' === $watch->handleKey('b') && null !== $watch->baseline, 'WatchApp b key marks baseline request for live diffing');
+            check('diff' === $watch->handleKey('d'), 'WatchApp d key triggers diff view against marked baseline');
+        }
+    } finally {
+        if (\is_resource($srvProc)) {
+            @proc_terminate($srvProc);
+            @proc_close($srvProc);
+        }
+        foreach (scandir($httpDir) ?: [] as $f) {
+            if ('.' !== $f && '..' !== $f) {
+                @unlink($httpDir.'/'.$f);
+            }
+        }
+        @rmdir($httpDir);
+    }
 
     echo "\nSummary: {$passed} passed, {$failed} failed.\n";
     exit($failed > 0 ? 1 : 0);

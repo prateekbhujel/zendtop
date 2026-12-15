@@ -37,6 +37,9 @@ final class Profile
         public readonly array $nodes,
         public readonly array $roots,
         public readonly array $sqlEvents,
+        public readonly string $httpMethod = '',
+        public readonly string $httpUri = '',
+        public readonly int $httpStatus = 0,
     ) {}
 
     public function totalMetric(string $mode): int
@@ -266,6 +269,15 @@ final class Profile
 
     public function displayScript(): string
     {
+        if ('' !== $this->httpMethod && '' !== $this->httpUri) {
+            return $this->httpMethod.' '.$this->httpUri;
+        }
+
         return '' !== $this->script ? basename($this->script) : basename($this->sourcePath);
+    }
+
+    public function isHttp(): bool
+    {
+        return '' !== $this->httpMethod && '' !== $this->httpUri;
     }
 }

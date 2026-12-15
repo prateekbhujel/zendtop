@@ -17,6 +17,7 @@ use ZendTop\Terminal\TerminalDriver;
 use ZendTop\Terminal\WindowsTerminalDriver;
 use ZendTop\Tui\App;
 use ZendTop\Tui\AppState;
+use ZendTop\Tui\WatchApp;
 
 final class Application
 {
@@ -34,6 +35,8 @@ final class Application
 
         return match ($cmd) {
             'run' => $this->cmdRun($args),
+            'serve' => $this->cmdServe($args),
+            'watch' => $this->cmdWatch($args),
             'view' => $this->cmdView($args),
             'diff' => $this->cmdDiff($args),
             'html' => $this->cmdHtml($args),
@@ -118,9 +121,10 @@ final class Application
             $tempFile = true;
         }
 
-        $execCmd = null !== $extPath ? $this->injectExtensionFlag($cmdTokens, $extPath) : $cmdTokens;
+        $execCmd = $this->injectPhpFlags($cmdTokens, $extPath);
 
         $env = getenv();
+        unset($env['ZENDTOP_TRIGGER']);
         $env['ZENDTOP_OUT'] = $outPath;
         if ($allInternals) {
             $env['ZENDTOP_ALL_INTERNALS'] = '1';
@@ -162,6 +166,201 @@ final class Application
         }
 
         return $exitCode;
+    }
+
+    /** @param list<string> $args */
+    private function cmdServe(array $args): int
+    {
+        $host = '127.0.0.1';
+        $port = 8000;
+        $docroot = null;
+        $router = null;
+        $allInternals = false;
+
+        for ($i = 0, $n = \count($args); $i < $n; $i++) {
+            $a = $args[$i];
+            if ('--host' === $a) {
+                $host = $args[++$i] ?? $host;
+            } elseif (str_starts_with($a, '--host=')) {
+                $host = substr($a, 7);
+            } elseif ('--port' === $a || '-p' === $a) {
+                $port = max(1, (int) ($args[++$i] ?? $port));
+            } elseif (str_starts_with($a, '--port=')) {
+                $port = max(1, (int) substr($a, 7));
+            } elseif ('--docroot' === $a || '-t' === $a) {
+                $docroot = $args[++$i] ?? null;
+            } elseif (str_starts_with($a, '--docroot=')) {
+                $docroot = substr($a, 10);
+            } elseif ('--all-internals' === $a) {
+                $allInternals = true;
+            } elseif (null === $router && !str_starts_with($a, '-')) {
+                $router = $a;
+            }
+        }
+
+        $cwd = getcwd() ?: '.';
+        if (null === $docroot) {
+            $docroot = is_dir($cwd.'/public') ? $cwd.'/public' : $cwd;
+        }
+        if (!is_dir($docroot)) {
+            fwrite(\STDERR, "Document root \"{$docroot}\" does not exist.\n");
+
+            return 2;
+        }
+
+        $preloaded = \extension_loaded('zendtop');
+        $extPath = $preloaded ? null : $this->ensureExtensionPath();
+        if (!$preloaded && null === $extPath) {
+            fwrite(\STDERR, "zendtop extension not found and could not be downloaded or built. Run `zendtop build`.\n");
+
+            return 1;
+        }
+
+        $watchDir = sys_get_temp_dir().'/zendtop-serve-'.getmypid().'-'.bin2hex(random_bytes(3));
+        mkdir($watchDir, 0777, true);
+
+        $tempRouter = null;
+        if (null === $router && is_file($docroot.'/index.php')) {
+            $tempRouter = $watchDir.'/.router.php';
+            $indexReal = var_export(realpath($docroot.'/index.php') ?: $docroot.'/index.php', true);
+            $docReal = var_export(realpath($docroot) ?: $docroot, true);
+            file_put_contents($tempRouter, <<<PHP
+<?php
+\$uri = urldecode(parse_url(\$_SERVER['REQUEST_URI'] ?? '/', PHP_URL_PATH) ?: '/');
+\$target = {$docReal} . \$uri;
+if ('/' !== \$uri && is_file(\$target)) {
+    return false;
+}
+require {$indexReal};
+PHP);
+            $router = $tempRouter;
+        }
+
+        $serverCmd = [PHP_BINARY];
+        if (null !== $extPath) {
+            $serverCmd[] = '-d';
+            $serverCmd[] = 'extension='.$extPath;
+        }
+        $serverCmd[] = '-d';
+        $serverCmd[] = 'zendtop.trigger=';
+        $serverCmd[] = '-S';
+        $serverCmd[] = "{$host}:{$port}";
+        $serverCmd[] = '-t';
+        $serverCmd[] = $docroot;
+        if (null !== $router) {
+            $serverCmd[] = $router;
+        }
+
+        $env = getenv();
+        unset($env['ZENDTOP_TRIGGER']);
+        $env['ZENDTOP_OUT_DIR'] = $watchDir;
+        if ($allInternals) {
+            $env['ZENDTOP_ALL_INTERNALS'] = '1';
+        }
+
+        $nullDev = 'Windows' === \PHP_OS_FAMILY ? 'NUL' : '/dev/null';
+        $errLog = $watchDir.'/.server.log';
+        $proc = proc_open(
+            $serverCmd,
+            [0 => ['file', $nullDev, 'r'], 1 => ['file', $errLog, 'w'], 2 => ['file', $errLog, 'w']],
+            $pipes,
+            $cwd,
+            $env,
+        );
+        if (!\is_resource($proc)) {
+            fwrite(\STDERR, "Failed to start PHP dev server on {$host}:{$port}.\n");
+
+            return 1;
+        }
+
+        try {
+            // Wait up to 1.5s for server to bind and fail fast if port is taken
+            $bound = false;
+            $deadline = microtime(true) + 1.5;
+            while (microtime(true) < $deadline) {
+                $status = proc_get_status($proc);
+                if (!$status['running']) {
+                    $log = is_file($errLog) ? trim((string) file_get_contents($errLog)) : '';
+                    fwrite(\STDERR, "PHP server failed to start on {$host}:{$port}.\n");
+                    if ('' !== $log) {
+                        fwrite(\STDERR, $log."\n");
+                    }
+                    fwrite(\STDERR, "Tip: if port {$port} is already in use, try: zendtop serve --port=".($port + 1)."\n");
+
+                    return 1;
+                }
+                $sock = @fsockopen($host, $port, $errno, $errstr, 0.05);
+                if (\is_resource($sock)) {
+                    fclose($sock);
+                    $bound = true;
+                    break;
+                }
+                usleep(50_000);
+            }
+
+            $url = "http://{$host}:{$port}";
+            if (!stream_isatty(\STDOUT) || !stream_isatty(\STDIN)) {
+                fwrite(\STDOUT, "zendtop serve listening at {$url} (docroot: {$docroot}, dir: {$watchDir})\n");
+                if (!$bound) {
+                    fwrite(\STDERR, "Warning: server socket probe timed out on {$url}.\n");
+                }
+                while (proc_get_status($proc)['running']) {
+                    usleep(100_000);
+                }
+
+                return 0;
+            }
+
+            $hint = "Open {$url} in your browser (docroot: {$docroot}).\n"
+                ."Every PHP request streams here live. Static files (.css/.js/.png) are ignored.\n"
+                ."Press Enter on any slow request to inspect Flamegraph, SQL N+1s, and PHP source.";
+
+            $watch = new WatchApp($this->createDriver(), $watchDir, 'serve', $url, $hint);
+            $watch->run();
+
+            return 0;
+        } finally {
+            if (\is_resource($proc)) {
+                @proc_terminate($proc);
+                @proc_close($proc);
+            }
+            foreach (scandir($watchDir) ?: [] as $entry) {
+                if ('.' === $entry || '..' === $entry) {
+                    continue;
+                }
+                @unlink($watchDir.\DIRECTORY_SEPARATOR.$entry);
+            }
+            @rmdir($watchDir);
+        }
+    }
+
+    /** @param list<string> $args */
+    private function cmdWatch(array $args): int
+    {
+        $dir = $args[0] ?? (sys_get_temp_dir().'/zendtop-watch');
+        if (!is_dir($dir) && !@mkdir($dir, 0777, true) && !is_dir($dir)) {
+            fwrite(\STDERR, "Unable to create watch directory: {$dir}\n");
+
+            return 1;
+        }
+
+        if (!stream_isatty(\STDOUT) || !stream_isatty(\STDIN)) {
+            fwrite(\STDOUT, "Watching {$dir} (interactive TTY required for TUI).\n");
+
+            return 0;
+        }
+
+        $hint = "Watching directory: {$dir}\n\n"
+            ."Point PHP-FPM / Docker / FrankenPHP / CLI at this directory:\n"
+            ."  zendtop.output_dir={$dir}\n"
+            ."  zendtop.trigger=my-secret   (optional: only profile requests with header X-ZendTop: my-secret)\n\n"
+            ."Trigger a single production request safely:\n"
+            ."  curl -H \"X-ZendTop: my-secret\" https://your-app.com/slow-page";
+
+        $watch = new WatchApp($this->createDriver(), $dir, 'watch', $dir, $hint);
+        $watch->run();
+
+        return 0;
     }
 
     /** @param list<string> $args */
@@ -302,7 +501,7 @@ final class Application
             return 1;
         }
 
-        $profCmd = $this->injectExtensionFlag($cmdTokens, $extPath);
+        $profCmd = $this->injectPhpFlags($cmdTokens, $extPath);
         $rawTimes = [];
         $idleTimes = [];
         $activeTimes = [];
@@ -317,6 +516,7 @@ final class Application
             unset($envIdle['ZENDTOP_OUT']);
             $idleTimes[] = $this->timeCommand($profCmd, $envIdle);
             $envActive = getenv();
+            unset($envActive['ZENDTOP_TRIGGER']);
             $envActive['ZENDTOP_OUT'] = $tmp;
             $activeTimes[] = $this->timeCommand($profCmd, $envActive);
         }
@@ -380,16 +580,23 @@ final class Application
 
     private function cmdHelp(): int
     {
+        $ver = self::VERSION;
         fwrite(\STDOUT, <<<TEXT
-zendtop v0.1.1 — Zero-config PHP profiler & live terminal flamegraph
+zendtop v{$ver} - Zero-config PHP profiler & live terminal flamegraph
 
-Quick examples (run from inside any PHP / Laravel / Symfony project folder):
-  zendtop run -- php script.php
-  zendtop run -- php artisan report:export
-  zendtop run -- php bin/console app:sync
-  zendtop run -- vendor/bin/phpunit tests/Feature/CheckoutTest.php
+Quick examples (run from inside any PHP / Laravel / Symfony / WordPress folder):
+  zendtop serve                       Start local server + live HTTP request profiler
+  zendtop run -- php script.php       Profile a CLI script, Artisan, Console, or PHPUnit
+  zendtop watch /tmp/zendtop          Stream live PHP-FPM / Docker / VPS profiles
 
 Commands:
+  zendtop serve [--host=127.0.0.1] [--port=8000] [--docroot=public] [router.php]
+      Launch PHP's dev server with zendtop attached and stream every HTTP request live.
+
+  zendtop watch [dir]
+      Watch a directory of .ztp profiles (from ZENDTOP_OUT_DIR or zendtop.output_dir).
+      Safe on production VPS/PHP-FPM when paired with zendtop.trigger=<secret> (X-ZendTop header).
+
   zendtop run [options] -- php <script.php> [args...]
       Profile a PHP command via zend_observer and open the interactive TUI.
       Options:
@@ -422,7 +629,7 @@ TEXT);
     public function printSummary(Profile $p): void
     {
         fwrite(\STDOUT, sprintf(
-            "\n⚡ zendtop summary — %s (PHP %s)\n",
+            "\n⚡ zendtop summary - %s (PHP %s)\n",
             $p->displayScript(),
             $p->phpVersion,
         ));
@@ -672,15 +879,26 @@ TEXT);
      * @param list<string> $cmd
      * @return list<string>
      */
-    private function injectExtensionFlag(array $cmd, string $extPath): array
+    private function injectPhpFlags(array $cmd, ?string $extPath): array
     {
+        $flags = [];
+        if (null !== $extPath) {
+            $flags[] = '-d';
+            $flags[] = 'extension='.$extPath;
+        }
+        $flags[] = '-d';
+        $flags[] = 'zendtop.trigger=';
+
         $first = $cmd[0];
         $base = strtolower(basename($first));
-        if ('php' === $base || 'php.exe' === $base || str_starts_with($base, 'php8') || str_starts_with($base, 'php@')) {
-            return [$first, '-d', 'extension='.$extPath, ...\array_slice($cmd, 1)];
+        if ('php' === $base || 'php.exe' === $base) {
+            return [PHP_BINARY, ...$flags, ...\array_slice($cmd, 1)];
+        }
+        if (str_starts_with($base, 'php8') || str_starts_with($base, 'php@')) {
+            return [$first, ...$flags, ...\array_slice($cmd, 1)];
         }
 
-        return [PHP_BINARY, '-d', 'extension='.$extPath, ...$cmd];
+        return [PHP_BINARY, ...$flags, ...$cmd];
     }
 
     private function parseTab(string $name): int

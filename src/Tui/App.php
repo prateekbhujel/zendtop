@@ -17,12 +17,14 @@ final class App
         private readonly TerminalDriver $driver,
     ) {}
 
-    public function run(Profile $profile, ?ProfileDiff $diff = null, ?int $initialTab = null): void
+    public function run(Profile $profile, ?ProfileDiff $diff = null, ?int $initialTab = null, bool $manageTerminal = true): void
     {
         $state = new AppState($profile, $diff, $this->driver->backendName(), $initialTab);
 
         $this->driver->setTitle('zendtop - '.$profile->displayScript());
-        $this->driver->enter();
+        if ($manageTerminal) {
+            $this->driver->enter();
+        }
 
         try {
             $dirty = true;
@@ -51,7 +53,9 @@ final class App
                 $dirty = true;
             }
         } finally {
-            $this->driver->leave();
+            if ($manageTerminal) {
+                $this->driver->leave();
+            }
         }
     }
 

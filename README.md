@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/prateekbhujel/zendtop/actions/workflows/ci.yml/badge.svg)](https://github.com/prateekbhujel/zendtop/actions/workflows/ci.yml)
 
-Zero-config, low-overhead PHP profiler with a live interactive terminal flamegraph, automatic PDO SQL & N+1 detective, live PHP source preview, and PR-ready before/after diffing.
+Zero-config, low-overhead PHP profiler with a live HTTP request stream, interactive terminal flamegraph, automatic PDO & mysqli SQL/N+1 detective, live PHP source preview, and PR-ready before/after diffing.
 
 Powered by PHP's native **`zend_observer`** C API (not Xdebug) and **`ext-terminal` (`Io\Terminal`)** for native raw-mode TUI rendering (with automatic POSIX `stty` and Windows Console fallbacks on stock PHP). Supports **Linux (glibc & Alpine musl), macOS, and Windows (native cmd/PowerShell + WSL)** across **PHP 8.2-8.6**.
 
@@ -47,68 +47,102 @@ make test
 
 ## How to Use It on Real Projects
 
-`cd` into any PHP, Laravel, or Symfony project folder and prefix your command with `zendtop run --`:
+### 1. Profile Any Web App Live (`zendtop serve`)
 
-### Plain PHP script or CLI tool
+`cd` into any Laravel, Symfony, WordPress, or plain PHP project and run:
+
 ```sh
-cd /path/to/my-php-project
+cd /path/to/your-project
+zendtop serve
+```
+
+- Automatically detects `public/` (Laravel/Symfony) or the current folder (WordPress/plain PHP) and serves at `http://127.0.0.1:8000` (use `--port=8080` or `--docroot=web` to override).
+- Open the site in your browser and click around. Every PHP request streams live into your terminal with status code, wall time, peak memory, SQL count, and N+1 alerts (static `.css`/`.js`/image files are ignored).
+- Press **`Enter`** on any slow request to inspect its Flamegraph, SQL queries, and highlighted PHP source. Press **`b`** to mark a baseline request and **`d`** on another request to diff them live.
+
+Try it right away on the bundled web demo:
+```sh
+zendtop serve examples/demo_web.php
+```
+
+### 2. Profile CLI Scripts, Artisan, Symfony Console, or Tests (`zendtop run`)
+
+Prefix any PHP command with `zendtop run --` (works on macOS, Linux, and Windows):
+
+```sh
+# Plain PHP script
 zendtop run -- php index.php
 zendtop run -- php scripts/import-csv.php data.csv
-```
 
-### Laravel (Artisan commands, Queue jobs, Route tests)
-```sh
-cd /path/to/laravel-app
-
-# Profile a slow Artisan command
-zendtop run -- php artisan report:generate
-
-# Profile a single queued job
+# Laravel (queue worker, scheduler, existing Artisan command, or Feature test)
 zendtop run -- php artisan queue:work --once
-
-# Profile an HTTP controller / API endpoint via a Feature test
 zendtop run -- php artisan test --filter=OrderDashboardTest
-```
 
-### Symfony (Console commands, Messenger workers, WebTestCase)
-```sh
-cd /path/to/symfony-app
-
-# Profile a console command or Messenger job
-zendtop run -- php bin/console app:sync-orders
+# Symfony (Console command, Messenger consumer, or PHPUnit)
 zendtop run -- php bin/console messenger:consume async --limit=1
-
-# Profile an HTTP route via PHPUnit
 zendtop run -- vendor/bin/phpunit tests/Controller/OrderControllerTest.php
 ```
 
-### Before vs After Diff (TUI or GitHub PR Markdown)
+### 3. Production VPS / Live PHP-FPM Servers (`zendtop watch` + `zendtop.trigger`)
+
+You can safely profile a live VPS or staging server without slowing down real users:
+
+**Option A: Trigger a single live HTTP request on PHP-FPM / Apache / FrankenPHP**
+
+1. Install `zendtop` on the server and find the `.so` path (`zendtop doctor` prints it).
+2. Add a small config file for PHP-FPM (e.g. `/etc/php/8.4/fpm/conf.d/99-zendtop.ini`) and reload PHP-FPM:
+   ```ini
+   extension=/path/to/zendtop.so
+   zendtop.output_dir=/tmp/zendtop
+   zendtop.trigger=replace-with-a-random-secret
+   ```
+   Make sure the output directory is writable by PHP-FPM (e.g. `mkdir -p /tmp/zendtop && chown www-data:www-data /tmp/zendtop && chmod 750 /tmp/zendtop`).
+3. Watch incoming triggered profiles live over SSH:
+   ```sh
+   zendtop watch /tmp/zendtop
+   ```
+4. Trigger profiling **only for your own request** using a header or cookie:
+   ```sh
+   # Via curl
+   curl -H "X-ZendTop: replace-with-a-random-secret" https://your-vps.com/slow-page
+   ```
+   Or in your browser DevTools console (then refresh the slow page):
+   ```js
+   document.cookie = "zendtop=replace-with-a-random-secret; path=/";
+   ```
+
+Why this is safe on production:
+- Every regular visitor request without the matching `X-ZendTop` header or `zendtop` cookie fails the constant-time trigger check at `RINIT`, so `zendtop` returns `{NULL, NULL}` to PHP's `zend_observer` API. No timing, no call tree, and no `.ztp` file is written for normal traffic.
+- Note: `zendtop.trigger` evaluates per PHP request (`RINIT`/`RSHUTDOWN`), which covers PHP-FPM, Apache `mod_php`, CGI, `php -S`, and FrankenPHP classic mode. Long-lived single-request worker loops (Swoole/RoadRunner/Octane) do not cycle `RINIT`/`RSHUTDOWN` between HTTP requests.
+- Remember to clear old `.ztp` files from `/tmp/zendtop` or disable the `.ini` file when you are done investigating.
+
+**Option B: Profile a production CLI job / cron / queue worker (zero PHP-FPM changes)**
+
+```sh
+# Profile a single process without touching PHP-FPM or live traffic
+zendtop run --summary -o prod-job.ztp -- php artisan queue:work --once
+
+# Copy prod-job.ztp to your laptop and inspect interactively, or export HTML
+zendtop view prod-job.ztp
+zendtop html prod-job.ztp -o flamegraph.html
+```
+
+### 4. Before vs After Diff (TUI or GitHub PR Markdown)
+
 ```sh
 # 1. Capture baseline before making changes
-zendtop run -o before.ztp -- php artisan report:generate
+zendtop run -o before.ztp -- php your-script.php
 
 # 2. Fix the N+1 query or memory hotspot
 
 # 3. Capture after the fix
-zendtop run -o after.ztp -- php artisan report:generate
+zendtop run -o after.ztp -- php your-script.php
 
 # 4. Inspect interactively in your terminal
 zendtop diff before.ztp after.ztp
 
 # 5. Print a Markdown table ready to paste into a GitHub PR
 zendtop diff --markdown before.ztp after.ztp
-```
-
-### Remote server / CI / Sharing a flamegraph
-```sh
-# Print a clean text summary (no interactive TTY required)
-zendtop run --summary -o prod-job.ztp -- php bin/console app:billing
-
-# Open a saved profile later on your laptop
-zendtop view prod-job.ztp
-
-# Export a zero-dependency interactive HTML flamegraph to share in Slack/PRs
-zendtop html prod-job.ztp -o flamegraph.html
 ```
 
 ## Reading the TUI in 30 Seconds
@@ -151,7 +185,8 @@ zendtop bench --runs=5 -- php examples/demo_slow.php
 | `v` | Toggle hiding `vendor/` frames in Overview |
 | `/` | Live search filter |
 | `e` | Export interactive standalone HTML flamegraph |
-| `q` | Quit |
+| `b` / `d` / `c` | In `serve` / `watch`: mark baseline request, diff against baseline, clear history |
+| `q` | Quit (or return to Live Requests from an inspected request) |
 
 ## Screenshots
 
@@ -165,7 +200,7 @@ zendtop bench --runs=5 -- php examples/demo_slow.php
 
 ## Architecture
 
-- **`ext/zendtop.c`**: Native C extension using `zend_observer_fcall_register`, `zend_observer_fiber_switch_register`, and `zend_observer_fiber_destroy_register`. Aggregates call trees in an O(1) open-addressed C trie (zero string hashing on the hot path), returns `{NULL, NULL}` when `ZENDTOP_OUT` is unset for zero idle overhead, and emits compact `.ztp` JSON at `RSHUTDOWN`.
+- **`ext/zendtop.c`**: Native C extension using `zend_observer_fcall_register`, `zend_observer_fiber_switch_register`, and `zend_observer_fiber_destroy_register`. Aggregates call trees in an O(1) open-addressed C trie (zero string hashing on the hot path), hooks `PDO` and `mysqli` SQL queries, supports secret-gated `zendtop.trigger` (`X-ZendTop` header / `zendtop` cookie) returning `{NULL, NULL}` for zero idle overhead on untriggered traffic, and atomically writes `.ztp` JSON at `RSHUTDOWN`.
 - **`src/Terminal/`**: Uses `ext-terminal` (`Io\Terminal\Terminal`) when installed, with native `PosixTerminalDriver` (`stty`) and `WindowsTerminalDriver` (`sapi_windows_vt100_support` + `ext-ffi`) fallbacks.
 - **`src/Sql/QueryNormalizer.php`**: Normalizes SQL literals and `IN (...)` lists and ranks `N+1`, `SLOW`, `DUP`, and `OK` query groups by PHP callsite (`file:line`).
 - **`src/Tui/` & `src/Export/`**: Pure-PHP TrueColor terminal UI (`DashboardRenderer`), `MarkdownDiffExporter`, and zero-dependency SVG `HtmlFlamegraphExporter`.

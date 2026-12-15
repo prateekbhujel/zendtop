@@ -100,6 +100,9 @@ final class ProfileLoader
             nodes: $nodes,
             roots: $roots,
             sqlEvents: $sqlEvents,
+            httpMethod: (string) ($meta['http_method'] ?? ''),
+            httpUri: (string) ($meta['http_uri'] ?? ''),
+            httpStatus: (int) ($meta['http_status'] ?? 0),
         );
     }
 }
