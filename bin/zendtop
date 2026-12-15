@@ -1,0 +1,24 @@
+#!/usr/bin/env php
+<?php
+
+declare(strict_types=1);
+
+$rootDir = dirname(__DIR__);
+$autoload = $rootDir.'/vendor/autoload.php';
+
+if (is_file($autoload)) {
+    require $autoload;
+} else {
+    spl_autoload_register(static function (string $class) use ($rootDir): void {
+        if (!str_starts_with($class, 'ZendTop\\')) {
+            return;
+        }
+        $rel = str_replace('\\', '/', substr($class, 8)).'.php';
+        $path = $rootDir.'/src/'.$rel;
+        if (is_file($path)) {
+            require $path;
+        }
+    });
+}
+
+exit((new ZendTop\Cli\Application($rootDir))->run($argv));

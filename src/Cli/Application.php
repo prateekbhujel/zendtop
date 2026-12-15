@@ -1,0 +1,528 @@
+<?php
+
+declare(strict_types=1);
+
+namespace ZendTop\Cli;
+
+use ZendTop\Export\HtmlFlamegraphExporter;
+use ZendTop\Export\MarkdownDiffExporter;
+use ZendTop\Format;
+use ZendTop\Profile\Profile;
+use ZendTop\Profile\ProfileDiff;
+use ZendTop\Profile\ProfileLoader;
+use ZendTop\Profile\SqlGroup;
+use ZendTop\Terminal\NativeTerminalDriver;
+use ZendTop\Terminal\PosixTerminalDriver;
+use ZendTop\Terminal\TerminalDriver;
+use ZendTop\Tui\App;
+use ZendTop\Tui\AppState;
+
+final class Application
+{
+    public const VERSION = '0.1.0';
+
+    public function __construct(
+        private readonly string $rootDir,
+    ) {}
+
+    /** @param list<string> $argv */
+    public function run(array $argv): int
+    {
+        $cmd = $argv[1] ?? 'help';
+        $args = \array_slice($argv, 2);
+
+        return match ($cmd) {
+            'run' => $this->cmdRun($args),
+            'view' => $this->cmdView($args),
+            'diff' => $this->cmdDiff($args),
+            'html' => $this->cmdHtml($args),
+            'bench' => $this->cmdBench($args),
+            'build' => $this->cmdBuild(),
+            'doctor' => $this->cmdDoctor(),
+            '-v', '--version', 'version' => $this->cmdVersion(),
+            default => $this->cmdHelp(),
+        };
+    }
+
+    /** @param list<string> $args */
+    private function cmdRun(array $args): int
+    {
+        $outPath = null;
+        $htmlPath = null;
+        $summaryOnly = false;
+        $allInternals = false;
+        $initialTab = null;
+        $cmdTokens = [];
+
+        $inCmd = false;
+        for ($i = 0, $n = \count($args); $i < $n; $i++) {
+            $a = $args[$i];
+            if ($inCmd) {
+                $cmdTokens[] = $a;
+                continue;
+            }
+            if ('--' === $a) {
+                $inCmd = true;
+                continue;
+            }
+            if ('-o' === $a || '--out' === $a) {
+                $outPath = $args[++$i] ?? null;
+                continue;
+            }
+            if (str_starts_with($a, '--out=')) {
+                $outPath = substr($a, 6);
+                continue;
+            }
+            if ('--html' === $a) {
+                $htmlPath = $args[++$i] ?? null;
+                continue;
+            }
+            if (str_starts_with($a, '--html=')) {
+                $htmlPath = substr($a, 7);
+                continue;
+            }
+            if ('--summary' === $a) {
+                $summaryOnly = true;
+                continue;
+            }
+            if ('--all-internals' === $a) {
+                $allInternals = true;
+                continue;
+            }
+            if (str_starts_with($a, '--tab=')) {
+                $initialTab = $this->parseTab(substr($a, 6));
+                continue;
+            }
+            $cmdTokens[] = $a;
+            $inCmd = true;
+        }
+
+        if ([] === $cmdTokens) {
+            fwrite(\STDERR, "Usage: zendtop run [--out=file.ztp] [--summary] [--html=flame.html] -- php <script.php> [args...]\n");
+
+            return 2;
+        }
+
+        $extPath = $this->resolveExtensionPath();
+        if (null === $extPath) {
+            fwrite(\STDERR, "zendtop.so not found. Run `zendtop build` first.\n");
+
+            return 1;
+        }
+
+        $tempFile = false;
+        if (null === $outPath) {
+            $outPath = sys_get_temp_dir().'/zendtop-'.getmypid().'-'.bin2hex(random_bytes(4)).'.ztp';
+            $tempFile = true;
+        }
+
+        $execCmd = $this->injectExtensionFlag($cmdTokens, $extPath);
+
+        $env = getenv();
+        $env['ZENDTOP_OUT'] = $outPath;
+        if ($allInternals) {
+            $env['ZENDTOP_ALL_INTERNALS'] = '1';
+        }
+
+        $descriptors = [0 => \STDIN, 1 => \STDOUT, 2 => \STDERR];
+        $proc = proc_open($execCmd, $descriptors, $pipes, getcwd() ?: null, $env);
+        if (!\is_resource($proc)) {
+            fwrite(\STDERR, "Failed to launch target command.\n");
+
+            return 1;
+        }
+        $exitCode = proc_close($proc);
+
+        if (!is_file($outPath)) {
+            fwrite(\STDERR, "Target finished (exit {$exitCode}) but no profile was written to {$outPath}.\n");
+
+            return $exitCode ?: 1;
+        }
+
+        try {
+            $profile = ProfileLoader::loadFile($outPath);
+
+            if (null !== $htmlPath) {
+                file_put_contents($htmlPath, HtmlFlamegraphExporter::export($profile));
+                fwrite(\STDOUT, "Wrote HTML flamegraph to {$htmlPath}\n");
+            }
+
+            if ($summaryOnly || !stream_isatty(\STDOUT) || !stream_isatty(\STDIN)) {
+                $this->printSummary($profile);
+            } else {
+                $app = new App($this->createDriver());
+                $app->run($profile, null, $initialTab);
+            }
+        } finally {
+            if ($tempFile && is_file($outPath)) {
+                @unlink($outPath);
+            }
+        }
+
+        return $exitCode;
+    }
+
+    /** @param list<string> $args */
+    private function cmdView(array $args): int
+    {
+        $path = null;
+        $summaryOnly = false;
+        $initialTab = null;
+
+        foreach ($args as $a) {
+            if ('--summary' === $a) {
+                $summaryOnly = true;
+            } elseif (str_starts_with($a, '--tab=')) {
+                $initialTab = $this->parseTab(substr($a, 6));
+            } elseif (null === $path) {
+                $path = $a;
+            }
+        }
+
+        if (null === $path) {
+            fwrite(\STDERR, "Usage: zendtop view <profile.ztp> [--tab=flame|hotspots|sql] [--summary]\n");
+
+            return 2;
+        }
+
+        $profile = ProfileLoader::loadFile($path);
+        if ($summaryOnly || !stream_isatty(\STDOUT) || !stream_isatty(\STDIN)) {
+            $this->printSummary($profile);
+
+            return 0;
+        }
+
+        $app = new App($this->createDriver());
+        $app->run($profile, null, $initialTab);
+
+        return 0;
+    }
+
+    /** @param list<string> $args */
+    private function cmdDiff(array $args): int
+    {
+        $markdown = false;
+        $files = [];
+        foreach ($args as $a) {
+            if ('--markdown' === $a || '--md' === $a) {
+                $markdown = true;
+            } else {
+                $files[] = $a;
+            }
+        }
+
+        if (\count($files) < 2) {
+            fwrite(\STDERR, "Usage: zendtop diff <before.ztp> <after.ztp> [--markdown]\n");
+
+            return 2;
+        }
+
+        $before = ProfileLoader::loadFile($files[0]);
+        $after = ProfileLoader::loadFile($files[1]);
+        $diff = ProfileDiff::compare($before, $after);
+
+        if ($markdown || !stream_isatty(\STDOUT) || !stream_isatty(\STDIN)) {
+            fwrite(\STDOUT, MarkdownDiffExporter::export($diff));
+
+            return 0;
+        }
+
+        $app = new App($this->createDriver());
+        $app->run($after, $diff, AppState::TAB_DIFF);
+
+        return 0;
+    }
+
+    /** @param list<string> $args */
+    private function cmdHtml(array $args): int
+    {
+        $in = null;
+        $out = null;
+        for ($i = 0, $n = \count($args); $i < $n; $i++) {
+            $a = $args[$i];
+            if ('-o' === $a || '--out' === $a) {
+                $out = $args[++$i] ?? null;
+            } elseif (str_starts_with($a, '--out=')) {
+                $out = substr($a, 6);
+            } elseif (null === $in) {
+                $in = $a;
+            }
+        }
+
+        if (null === $in) {
+            fwrite(\STDERR, "Usage: zendtop html <profile.ztp> [-o flamegraph.html]\n");
+
+            return 2;
+        }
+
+        $out ??= preg_replace('/\.ztp$/', '', $in).'.html';
+        $profile = ProfileLoader::loadFile($in);
+        file_put_contents($out, HtmlFlamegraphExporter::export($profile));
+        fwrite(\STDOUT, "Exported interactive HTML flamegraph to {$out}\n");
+
+        return 0;
+    }
+
+    /** @param list<string> $args */
+    private function cmdBench(array $args): int
+    {
+        $runs = 5;
+        $cmdTokens = [];
+        $inCmd = false;
+
+        foreach ($args as $a) {
+            if ($inCmd) {
+                $cmdTokens[] = $a;
+                continue;
+            }
+            if ('--' === $a) {
+                $inCmd = true;
+                continue;
+            }
+            if (str_starts_with($a, '--runs=')) {
+                $runs = max(1, (int) substr($a, 7));
+                continue;
+            }
+            $cmdTokens[] = $a;
+            $inCmd = true;
+        }
+
+        if ([] === $cmdTokens) {
+            fwrite(\STDERR, "Usage: zendtop bench [--runs=5] -- php <script.php>\n");
+
+            return 2;
+        }
+
+        $extPath = $this->resolveExtensionPath();
+        if (null === $extPath) {
+            fwrite(\STDERR, "zendtop.so not found. Run `zendtop build` first.\n");
+
+            return 1;
+        }
+
+        $profCmd = $this->injectExtensionFlag($cmdTokens, $extPath);
+        $rawTimes = [];
+        $idleTimes = [];
+        $activeTimes = [];
+        $tmp = sys_get_temp_dir().'/zendtop-bench-'.getmypid().'.ztp';
+
+        // Warmup 1 run
+        $this->timeCommand($cmdTokens, getenv());
+
+        for ($i = 0; $i < $runs; $i++) {
+            $rawTimes[] = $this->timeCommand($cmdTokens, getenv());
+            $envIdle = getenv();
+            unset($envIdle['ZENDTOP_OUT']);
+            $idleTimes[] = $this->timeCommand($profCmd, $envIdle);
+            $envActive = getenv();
+            $envActive['ZENDTOP_OUT'] = $tmp;
+            $activeTimes[] = $this->timeCommand($profCmd, $envActive);
+        }
+        @unlink($tmp);
+
+        sort($rawTimes);
+        sort($idleTimes);
+        sort($activeTimes);
+        $mid = intdiv($runs, 2);
+
+        $rawMed = $rawTimes[$mid];
+        $idleMed = $idleTimes[$mid];
+        $actMed = $activeTimes[$mid];
+        $idleOh = (($idleMed - $rawMed) / max(1, $rawMed)) * 100.0;
+        $actOh = (($actMed - $rawMed) / max(1, $rawMed)) * 100.0;
+
+        fwrite(\STDOUT, sprintf("zendtop overhead benchmark (%d runs, median wall time)\n", $runs));
+        fwrite(\STDOUT, sprintf("  Raw PHP (no extension)   : %s\n", Format::ns($rawMed)));
+        fwrite(\STDOUT, sprintf("  zendtop loaded (idle)    : %s (%+.2f%%)\n", Format::ns($idleMed), $idleOh));
+        fwrite(\STDOUT, sprintf("  zendtop profiling active : %s (%+.2f%%)\n", Format::ns($actMed), $actOh));
+
+        return 0;
+    }
+
+    private function cmdBuild(): int
+    {
+        $script = $this->rootDir.'/scripts/build-ext.sh';
+        if (!is_file($script)) {
+            fwrite(\STDERR, "Build script not found at {$script}\n");
+
+            return 1;
+        }
+
+        passthru(escapeshellarg($script), $code);
+
+        return $code;
+    }
+
+    private function cmdDoctor(): int
+    {
+        $extPath = $this->resolveExtensionPath();
+        $hasTerm = NativeTerminalDriver::isAvailable();
+
+        fwrite(\STDOUT, "zendtop v".self::VERSION." doctor\n");
+        fwrite(\STDOUT, "  PHP version    : ".PHP_VERSION." (".PHP_SAPI.")\n");
+        fwrite(\STDOUT, "  zendtop.so     : ".($extPath ?? 'MISSING (run `zendtop build`)')."\n");
+        fwrite(\STDOUT, "  TUI backend    : ".($hasTerm ? 'ext-terminal (Io\\Terminal native C)' : 'posix-tty (install ext-terminal for native raw/events)')."\n");
+
+        return null !== $extPath ? 0 : 1;
+    }
+
+    private function cmdVersion(): int
+    {
+        fwrite(\STDOUT, 'zendtop '.self::VERSION."\n");
+
+        return 0;
+    }
+
+    private function cmdHelp(): int
+    {
+        fwrite(\STDOUT, <<<TEXT
+zendtop — Zero-config PHP profiler & live terminal flamegraph
+
+Usage:
+  zendtop run [options] -- php <script.php> [args...]
+      Profile a PHP command via zend_observer and open the interactive TUI.
+      Options:
+        -o, --out=<file.ztp>   Save profile to disk
+        --html=<file.html>     Also export a standalone interactive HTML flamegraph
+        --summary              Print CLI summary instead of launching TUI
+        --all-internals        Observe every internal PHP function (higher overhead)
+        --tab=flame|hotspots|sql
+
+  zendtop view <file.ztp> [--tab=...] [--summary]
+      Open a saved .ztp profile in the interactive TUI.
+
+  zendtop diff <before.ztp> <after.ztp> [--markdown]
+      Compare two profiles in TUI diff view or print a PR-ready Markdown table.
+
+  zendtop html <file.ztp> [-o flame.html]
+      Export a zero-dependency interactive SVG/HTML flamegraph.
+
+  zendtop bench [--runs=5] -- php <script.php>
+      Measure raw PHP vs zendtop idle & active profiling overhead.
+
+  zendtop build     Build ext/modules/zendtop.so from C source
+  zendtop doctor    Verify PHP, zendtop.so, and ext-terminal availability
+
+TEXT);
+
+        return 0;
+    }
+
+    public function printSummary(Profile $p): void
+    {
+        fwrite(\STDOUT, sprintf(
+            "\n⚡ zendtop summary — %s (PHP %s)\n",
+            $p->displayScript(),
+            $p->phpVersion,
+        ));
+        fwrite(\STDOUT, sprintf(
+            "   Wall: %s | Peak RAM: %s | Calls: %s | SQL: %d (%s) | N+1: %d\n\n",
+            Format::ns($p->wallNs),
+            Format::bytes($p->peakMemBytes),
+            Format::count($p->totalCalls),
+            $p->totalSql,
+            Format::ns($p->totalSqlNs),
+            $p->nPlusOneCount(),
+        ));
+
+        fwrite(\STDOUT, "Top Hotspots (by Self Time):\n");
+        foreach (\array_slice($p->sortedFuncs('self_ns'), 0, 10) as $f) {
+            fwrite(\STDOUT, sprintf(
+                "  %-36s %8s self (%5s)  %8s incl  %7s calls  %9s mem\n",
+                Format::truncate($f->name, 36),
+                Format::ns($f->selfNs),
+                Format::pct($f->selfNs, $p->totalMetric('time')),
+                Format::ns($f->inclNs),
+                Format::count($f->calls),
+                Format::bytes($f->inclAlloc),
+            ));
+        }
+
+        $sqlGroups = $p->sqlGroups();
+        if ([] !== $sqlGroups) {
+            fwrite(\STDOUT, "\nSQL & N+1 Detective:\n");
+            foreach (\array_slice($sqlGroups, 0, 8) as $g) {
+                $tag = match ($g->severity) {
+                    SqlGroup::SEVERITY_N_PLUS_ONE => '[N+1 ]',
+                    SqlGroup::SEVERITY_SLOW => '[SLOW]',
+                    SqlGroup::SEVERITY_DUP => '[DUP ]',
+                    default => '[ OK ]',
+                };
+                fwrite(\STDOUT, sprintf(
+                    "  %s %4dx %8s  %-28s  %s\n",
+                    $tag,
+                    $g->count,
+                    Format::ns($g->totalNs),
+                    Format::truncate($g->shortCallsite(), 28),
+                    Format::truncate($g->normalizedSql, 72),
+                ));
+            }
+        }
+        fwrite(\STDOUT, "\n");
+    }
+
+    private function createDriver(): TerminalDriver
+    {
+        if (NativeTerminalDriver::isAvailable()) {
+            return new NativeTerminalDriver();
+        }
+
+        return new PosixTerminalDriver();
+    }
+
+    public function resolveExtensionPath(): ?string
+    {
+        $candidates = [
+            $this->rootDir.'/ext/modules/zendtop.so',
+            (string) getenv('ZENDTOP_EXTENSION'),
+        ];
+
+        foreach ($candidates as $c) {
+            if ('' !== $c && is_file($c)) {
+                return $c;
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * @param list<string> $cmd
+     * @return list<string>
+     */
+    private function injectExtensionFlag(array $cmd, string $extPath): array
+    {
+        $first = $cmd[0];
+        $base = basename($first);
+        if ('php' === $base || str_starts_with($base, 'php8') || str_starts_with($base, 'php@')) {
+            return [$first, '-d', 'extension='.$extPath, ...\array_slice($cmd, 1)];
+        }
+
+        return [PHP_BINARY, '-d', 'extension='.$extPath, ...$cmd];
+    }
+
+    private function parseTab(string $name): int
+    {
+        return match (strtolower($name)) {
+            'hotspots', 'top', '2' => AppState::TAB_HOTSPOTS,
+            'sql', 'n+1', '3' => AppState::TAB_SQL,
+            'diff', '4' => AppState::TAB_DIFF,
+            default => AppState::TAB_FLAME,
+        };
+    }
+
+    /**
+     * @param list<string>          $cmd
+     * @param array<string, string> $env
+     */
+    private function timeCommand(array $cmd, array $env): int
+    {
+        $t0 = hrtime(true);
+        $proc = proc_open($cmd, [0 => ['file', '/dev/null', 'r'], 1 => ['file', '/dev/null', 'w'], 2 => ['file', '/dev/null', 'w']], $pipes, getcwd() ?: null, $env);
+        if (\is_resource($proc)) {
+            proc_close($proc);
+        }
+
+        return hrtime(true) - $t0;
+    }
+}

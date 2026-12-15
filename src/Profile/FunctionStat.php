@@ -1,0 +1,30 @@
+<?php
+
+declare(strict_types=1);
+
+namespace ZendTop\Profile;
+
+final readonly class FunctionStat
+{
+    public function __construct(
+        public int $id,
+        public string $name,
+        public string $file,
+        public int $line,
+        public bool $internal,
+        public int $calls,
+        public int $selfNs,
+        public int $inclNs,
+        public int $selfAlloc,
+        public int $inclAlloc,
+    ) {}
+
+    public function shortLocation(): string
+    {
+        if ($this->internal || '' === $this->file) {
+            return '[internal]';
+        }
+
+        return basename($this->file).($this->line > 0 ? ':'.$this->line : '');
+    }
+}
