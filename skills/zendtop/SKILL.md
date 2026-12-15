@@ -1,0 +1,103 @@
+---
+name: zendtop
+description: Profile slow PHP scripts, Laravel/Symfony commands, PHPUnit tests, local HTTP routes, and production PHP-FPM requests with zendtop to pinpoint exact CPU hotspots, Zend heap allocations, and PDO/mysqli SQL N+1 callsites in ~300 tokens before editing code. Use whenever a user reports slow PHP execution, high memory usage, N+1 queries, or asks for before/after performance numbers.
+---
+
+# zendtop profiling skill
+
+Use `zendtop` to measure first instead of reading dozens of PHP files and guessing where time or memory goes.
+
+## 1. Check availability
+
+Find `zendtop` on `PATH` or in the project's `vendor/bin`:
+
+```sh
+if command -v zendtop >/dev/null 2>&1; then
+  ZT=zendtop
+elif [ -x ./vendor/bin/zendtop ]; then
+  ZT=./vendor/bin/zendtop
+fi
+```
+
+If neither exists, ask the user before installing, or suggest:
+- Linux / macOS: `curl -fsSL https://raw.githubusercontent.com/prateekbhujel/zendtop/main/install.sh | sh`
+- Per-project (Linux / macOS / Windows): `composer require --dev prateekbhujel/zendtop`
+
+Verify the binary and extension path with `$ZT doctor`.
+
+## 2. Choose the right mode
+
+| Situation | What to run |
+| :--- | :--- |
+| Slow PHP script, cron, Artisan command, Symfony Console, queue worker, or PHPUnit/Pest test | `$ZT run --summary -o /tmp/zt-before.ztp -- <php command>` |
+| Local HTTP route (agent non-interactive shell) | Start `php -S` with `ZENDTOP_OUT_DIR`, hit route with `curl`, inspect with `$ZT view --summary` (see Section 4) |
+| User wants to browse their own web app interactively | Tell the user to run `zendtop serve` in their terminal |
+| Saved `.ztp` file from a server or teammate | `$ZT view --summary <file.ztp>` |
+| Verify a fix with exact numbers | Capture `/tmp/zt-after.ztp`, then run `$ZT diff --markdown /tmp/zt-before.ztp /tmp/zt-after.ztp` |
+| Production VPS / PHP-FPM request | Configure `zendtop.output_dir` + `zendtop.trigger=<secret>` and trigger one request via `X-ZendTop` header (see Section 5) |
+
+## 3. Standard fix-and-verify loop (low token budget)
+
+1. Capture a baseline profile with `--summary`:
+   ```sh
+   $ZT run --summary -o /tmp/zt-before.ztp -- php artisan test --filter=OrderControllerTest
+   ```
+   `--summary` prints ~25 lines (~300 tokens): wall time, peak RAM, total calls, SQL count, top 10 functions by self time, and top SQL groups tagged `[N+1]`, `[SLOW]`, or `[DUP]` with exact `file:line` callsites.
+2. Read only the files and line ranges cited by Top Hotspots and SQL & N+1 Detective. Avoid scanning unrelated directories.
+3. If you need memory-sorted functions or a specific query from the `.ztp` file, filter it with a one-liner instead of reading the raw JSON into context:
+   ```sh
+   php -r '
+     $d = json_decode(file_get_contents("/tmp/zt-before.ztp"), true);
+     usort($d["funcs"], fn($a, $b) => $b["incl_alloc"] <=> $a["incl_alloc"]);
+     foreach (array_slice($d["funcs"], 0, 10) as $f) {
+       printf("%8.1f KB  %6dx  %s (%s:%d)\n", $f["incl_alloc"]/1024, $f["calls"], $f["name"], basename($f["file"]), $f["line"]);
+     }
+   '
+   ```
+4. Apply the minimal root-cause fix.
+5. Re-run the exact same command and capture `/tmp/zt-after.ztp`:
+   ```sh
+   $ZT run --summary -o /tmp/zt-after.ztp -- php artisan test --filter=OrderControllerTest
+   ```
+6. Print the exact delta and include it in your reply or PR description:
+   ```sh
+   $ZT diff --markdown /tmp/zt-before.ztp /tmp/zt-after.ztp
+   ```
+7. Clean up temporary files:
+   ```sh
+   rm -f /tmp/zt-before.ztp /tmp/zt-after.ztp
+   ```
+
+## 4. Profiling a local HTTP route non-interactively
+
+Do not run `zendtop serve` in a non-TTY agent shell because it opens a persistent interactive TUI. Instead, run PHP's built-in server briefly with `ZENDTOP_OUT_DIR`:
+
+```sh
+EXT_PATH=$($ZT doctor | sed -n 's/^[[:space:]]*zendtop ext[[:space:]]*:[[:space:]]*//p')
+OUT_DIR=$(mktemp -d)
+ZENDTOP_OUT_DIR="$OUT_DIR" php -d "extension=$EXT_PATH" -d "zendtop.trigger=" -S 127.0.0.1:18080 -t public &
+SRV_PID=$!
+sleep 0.5
+curl -fsS http://127.0.0.1:18080/slow-route >/dev/null
+kill "$SRV_PID" 2>/dev/null || true
+wait "$SRV_PID" 2>/dev/null || true
+LATEST=$(ls -t "$OUT_DIR"/*.ztp | head -n1)
+$ZT view --summary "$LATEST"
+rm -rf "$OUT_DIR"
+```
+
+Note: if the project uses a custom router (for example Laravel `public/index.php`), pass a router file or profile the route via a Feature/PHPUnit test with `$ZT run --summary`.
+
+## 5. Production VPS safety rules
+
+- Never enable `zendtop.output_dir` on production PHP-FPM without `zendtop.trigger=<random-secret>`.
+- Store `zendtop.output_dir` outside the public web root (for example `/tmp/zendtop`, `chmod 750`, owned by the PHP-FPM user).
+- Trigger only the target request via header (`curl -H "X-ZendTop: <secret>" https://...`) or cookie (`Cookie: zendtop=<secret>`). Untriggered requests return `{NULL, NULL}` from `zend_observer` and write nothing to disk.
+- Do not recommend `zendtop.trigger` for per-request HTTP profiling on Swoole, RoadRunner, or Laravel Octane long-lived worker loops (those do not cycle `RINIT`/`RSHUTDOWN` per HTTP request).
+- Never commit `.ztp` files to Git; they contain file paths and SQL query strings.
+
+## 6. Hard rules
+
+- Never `cat` or `read_file` a raw `.ztp` JSON file into agent context.
+- Always pass `--summary` to `run` and `view`, or `--markdown` to `diff`, inside agent shells.
+- Never fabricate before/after numbers; always run `zendtop diff --markdown` on real captures.
