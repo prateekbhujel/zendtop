@@ -25,13 +25,13 @@ jobs:
           - os: ubuntu-latest
             php: '8.4'
             asset: zendtop-php8.4-linux-x86_64.so
-          - os: macos-15
+          - os: macos-latest
             php: '8.4'
             asset: zendtop-php8.4-darwin-arm64.so
-          - os: macos-15
+          - os: macos-latest
             php: '8.3'
             asset: zendtop-php8.3-darwin-arm64.so
-          - os: macos-15
+          - os: macos-latest
             php: '8.2'
             asset: zendtop-php8.2-darwin-arm64.so
 
@@ -81,12 +81,16 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          cat <<'EOF' > release-notes.md
+          Prebuilt `zendtop.so` binaries for Linux (x86_64) and macOS (arm64) across PHP 8.2, 8.3, and 8.4.
+
+          Install via Composer:
+
+          ```sh
+          composer global require prateekbhujel/zendtop
+          zendtop run -- php your-script.php
+          ```
+          EOF
           gh release create "${GITHUB_REF_NAME}" dist/* \
             --title "zendtop ${GITHUB_REF_NAME}" \
-            --notes "Prebuilt \`zendtop.so\` binaries for Linux (x86_64) and macOS (arm64) across PHP 8.2, 8.3, and 8.4.
-
-Install via Composer:
-\`\`\`sh
-composer global require prateekbhujel/zendtop
-zendtop run -- php your-script.php
-\`\`\`"
+            --notes-file release-notes.md
