@@ -26,3 +26,4 @@
 *.ztp
 .DS_Store
 /scripts/record-demo.py
+/_site/

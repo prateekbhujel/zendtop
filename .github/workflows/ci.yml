@@ -3,7 +3,21 @@ name: CI
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - 'docs/**'
+      - 'skills/**'
+      - 'scripts/build-docs.php'
+      - '.github/workflows/pages.yml'
+      - 'README.md'
+      - 'llms.txt'
   pull_request:
+    paths-ignore:
+      - 'docs/**'
+      - 'skills/**'
+      - 'scripts/build-docs.php'
+      - '.github/workflows/pages.yml'
+      - 'README.md'
+      - 'llms.txt'
 
 jobs:
   unix:

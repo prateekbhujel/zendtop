@@ -200,10 +200,12 @@ zendtop bench --runs=5 -- php examples/demo_slow.php
 
 ## Docs and AI agents
 
+Live docs site: https://prateekbhujel.github.io/zendtop/
+
 - [Getting started](docs/getting-started.md) for Ubuntu, Linux, macOS, and Windows setup (including `PATH` fixes and troubleshooting)
 - [Real-world workflows](docs/workflows.md) for N+1 queries, queue memory spikes, PHPUnit tests, and PR diffs
 - [Production VPS and PHP-FPM guide](docs/production.md) for `zendtop.trigger`, Nginx, Docker/Alpine, and security cleanup
-- [llms.txt](llms.txt) and [skills/zendtop/SKILL.md](skills/zendtop/SKILL.md) for coding agents (Claude Code, Codex, Cursor, Antigravity) to profile PHP apps in ~300 tokens via `--summary` and `diff --markdown` instead of scanning dozens of files
+- [llms.txt](https://prateekbhujel.github.io/zendtop/llms.txt) and [skills/zendtop/SKILL.md](https://prateekbhujel.github.io/zendtop/SKILL.md) for coding agents (Claude Code, Codex, Cursor, Antigravity) to profile PHP apps in ~300 tokens via `--summary` and `diff --markdown` instead of scanning dozens of files
 
 ## Tests
 
