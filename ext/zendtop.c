@@ -20,8 +20,12 @@
 
 #ifdef __APPLE__
 #include <mach/mach_time.h>
+#include <strings.h>
 #elif defined(PHP_WIN32)
 #include <windows.h>
+#define strcasecmp _stricmp
+#else
+#include <strings.h>
 #endif
 
 /* ---- Timing helper (nanoseconds, monotonic) ---- */
@@ -141,6 +145,9 @@ typedef struct {
 #define ZT_MAX_SQL_EVENTS 50000
 
 ZEND_BEGIN_MODULE_GLOBALS(zendtop)
+    char *ini_output;
+    bool ini_all_internals;
+
     bool active;
     bool observe_all_internals;
     char *output_path;
@@ -392,8 +399,10 @@ static char *zt_format_func_name(zend_function *func) {
     if (ZEND_USER_CODE(func->type) && !func->common.function_name) {
         if (func->op_array.filename) {
             const char *path = ZSTR_VAL(func->op_array.filename);
-            const char *base = strrchr(path, '/');
-            base = base ? base + 1 : path;
+            const char *slash = strrchr(path, '/');
+            const char *bslash = strrchr(path, '\\');
+            const char *sep = (bslash && (!slash || bslash > slash)) ? bslash : slash;
+            const char *base = sep ? sep + 1 : path;
             size_t len = strlen(base) + 16;
             char *buf = (char *)malloc(len);
             snprintf(buf, len, "{main:%s}", base);
@@ -913,11 +922,14 @@ static void zt_cleanup_state(void) {
 /* ---- PHP Module Lifecycle ---- */
 
 PHP_INI_BEGIN()
-    PHP_INI_ENTRY("zendtop.output", "", PHP_INI_ALL, NULL)
-    PHP_INI_ENTRY("zendtop.all_internals", "0", PHP_INI_ALL, NULL)
+    STD_PHP_INI_ENTRY("zendtop.output", "", PHP_INI_ALL, OnUpdateString, ini_output, zend_zendtop_globals, zendtop_globals)
+    STD_PHP_INI_ENTRY("zendtop.all_internals", "0", PHP_INI_ALL, OnUpdateBool, ini_all_internals, zend_zendtop_globals, zendtop_globals)
 PHP_INI_END()
 
 static PHP_GINIT_FUNCTION(zendtop) {
+#if defined(COMPILE_DL_ZENDTOP) && defined(ZTS)
+    ZEND_TSRMLS_CACHE_UPDATE();
+#endif
     memset(zendtop_globals, 0, sizeof(zend_zendtop_globals));
 }
 
@@ -942,7 +954,7 @@ static PHP_RINIT_FUNCTION(zendtop) {
     (void)module_number;
     const char *out = getenv("ZENDTOP_OUT");
     if (!out || out[0] == '\0') {
-        out = INI_STR("zendtop.output");
+        out = ZTG(ini_output);
     }
 
     if (out && out[0] != '\0') {
@@ -951,7 +963,7 @@ static PHP_RINIT_FUNCTION(zendtop) {
         if (all_int && strcmp(all_int, "1") == 0) {
             ZTG(observe_all_internals) = true;
         } else {
-            ZTG(observe_all_internals) = INI_BOOL("zendtop.all_internals");
+            ZTG(observe_all_internals) = ZTG(ini_all_internals);
         }
         ZTG(active) = true;
         ZTG(request_start_ns) = zt_now_ns();

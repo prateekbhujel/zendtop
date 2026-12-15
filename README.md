@@ -4,7 +4,7 @@
 
 Zero-config, low-overhead PHP profiler with a live interactive terminal flamegraph, automatic PDO SQL & N+1 detective, live PHP source preview, and PR-ready before/after diffing.
 
-Powered by PHP's native **`zend_observer`** C API (not Xdebug) and **`ext-terminal` (`Io\Terminal`)** for native raw-mode TUI rendering (with automatic POSIX `stty` fallback on stock PHP). Supports **macOS, Linux, and Windows (WSL)**, with `ext/config.w32` for native Windows builds.
+Powered by PHP's native **`zend_observer`** C API (not Xdebug) and **`ext-terminal` (`Io\Terminal`)** for native raw-mode TUI rendering (with automatic POSIX `stty` and Windows Console fallbacks on stock PHP). Supports **Linux (glibc & Alpine musl), macOS, and Windows (native cmd/PowerShell + WSL)** across **PHP 8.2-8.6**.
 
 ![zendtop interactive demo](demo/zendtop-demo.gif)
 
@@ -25,15 +25,14 @@ composer global require prateekbhujel/zendtop
 zendtop run -- php your-script.php
 ```
 
-On first run, `zendtop` downloads the matching prebuilt `zendtop.so` for your PHP version/OS from GitHub Releases (Linux `x86_64` and macOS `arm64`, PHP 8.2-8.6), or builds it locally via `phpize` automatically. No `php.ini` changes required.
+On first run, `zendtop` downloads the matching prebuilt extension binary from GitHub Releases (Linux glibc, Alpine musl, macOS arm64, and Windows x64 NTS/TS), or builds locally via `phpize`. No `php.ini` changes required.
 
 ### Option 2: Clone and build from source (PHP 8.2-8.6)
 
 ```sh
 git clone https://github.com/prateekbhujel/zendtop.git
 cd zendtop
-./scripts/build-ext.sh
-./bin/zendtop doctor
+make test
 ./bin/zendtop run -- php examples/demo_slow.php
 ```
 

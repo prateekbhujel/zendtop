@@ -10,4 +10,8 @@ extern zend_module_entry zendtop_module_entry;
 #include "TSRM.h"
 #endif
 
+#if defined(ZTS) && defined(COMPILE_DL_ZENDTOP)
+ZEND_TSRMLS_CACHE_EXTERN()
+#endif
+
 #endif /* PHP_ZENDTOP_H */

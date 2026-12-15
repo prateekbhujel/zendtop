@@ -9,7 +9,7 @@ permissions:
   contents: write
 
 jobs:
-  build:
+  build-unix:
     name: Build ${{ matrix.asset }}
     runs-on: ${{ matrix.os }}
     strategy:
@@ -43,9 +43,6 @@ jobs:
           - os: macos-latest
             php: '8.5'
             asset: zendtop-php8.5-darwin-arm64.so
-          - os: macos-latest
-            php: '8.6'
-            asset: zendtop-php8.6-darwin-arm64.so
 
     steps:
       - uses: actions/checkout@v4
@@ -57,14 +54,10 @@ jobs:
           extensions: pdo, pdo_sqlite, mbstring
           tools: none
 
-      - name: Build zendtop.so
-        run: ./scripts/build-ext.sh
-
-      - name: Run test suite
-        run: php tests/run_tests.php
-
-      - name: Prepare release asset
+      - name: Build and test zendtop.so
         run: |
+          ./scripts/build-ext.sh
+          php tests/run_tests.php
           mkdir -p dist
           cp ext/modules/zendtop.so "dist/${{ matrix.asset }}"
 
@@ -74,8 +67,84 @@ jobs:
           name: ${{ matrix.asset }}
           path: dist/${{ matrix.asset }}
 
+  build-alpine:
+    name: Build zendtop-php${{ matrix.php }}-linux-musl-x86_64.so
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        php: ['8.2', '8.3', '8.4', '8.5']
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build and test inside Alpine (musl)
+        run: |
+          docker run --rm -v "${PWD}:/work" -w /work "php:${{ matrix.php }}-cli-alpine" sh -eu -c '
+            apk add --no-cache autoconf g++ make linux-headers >/dev/null
+            ./scripts/build-ext.sh
+            php tests/run_tests.php
+          '
+          mkdir -p dist
+          cp ext/modules/zendtop.so "dist/zendtop-php${{ matrix.php }}-linux-musl-x86_64.so"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: zendtop-php${{ matrix.php }}-linux-musl-x86_64.so
+          path: dist/zendtop-php${{ matrix.php }}-linux-musl-x86_64.so
+
+  build-windows:
+    name: Build php_zendtop-php${{ matrix.php }}-win-x64-${{ matrix.ts }}.dll
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        php: ['8.2', '8.3', '8.4', '8.5']
+        ts: ['nts', 'ts']
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - id: setup-php-sdk
+        uses: php/setup-php-sdk@v0.12
+        with:
+          version: ${{ matrix.php }}
+          arch: x64
+          ts: ${{ matrix.ts }}
+
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+          toolset: ${{ steps.setup-php-sdk.outputs.toolset }}
+
+      - name: Build and test php_zendtop.dll
+        shell: cmd
+        run: |
+          cd ext
+          phpize
+          configure --enable-zendtop=shared --with-prefix=${{ steps.setup-php-sdk.outputs.prefix }}
+          nmake
+          mkdir modules
+          if exist x64\Release\php_zendtop.dll copy /Y x64\Release\php_zendtop.dll modules\php_zendtop.dll
+          if exist x64\Release_TS\php_zendtop.dll copy /Y x64\Release_TS\php_zendtop.dll modules\php_zendtop.dll
+          cd ..
+          set "PHP_PREFIX=${{ steps.setup-php-sdk.outputs.prefix }}"
+          echo extension_dir=ext > "%PHP_PREFIX%\php.ini"
+          echo extension=pdo_sqlite >> "%PHP_PREFIX%\php.ini"
+          echo extension=mbstring >> "%PHP_PREFIX%\php.ini"
+          "%PHP_PREFIX%\php.exe" tests\run_tests.php
+          mkdir dist
+          copy /Y ext\modules\php_zendtop.dll "dist\php_zendtop-php${{ matrix.php }}-win-x64-${{ matrix.ts }}.dll"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: php_zendtop-php${{ matrix.php }}-win-x64-${{ matrix.ts }}.dll
+          path: dist/php_zendtop-php${{ matrix.php }}-win-x64-${{ matrix.ts }}.dll
+
   publish:
-    needs: build
+    needs: [build-unix, build-alpine, build-windows]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -86,7 +155,7 @@ jobs:
       - name: Generate SHA256SUMS
         run: |
           cd dist
-          sha256sum *.so > SHA256SUMS.txt
+          sha256sum *.so *.dll > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Create GitHub Release
@@ -94,7 +163,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           cat <<'EOF' > release-notes.md
-          Prebuilt `zendtop.so` binaries for Linux (x86_64) and macOS (arm64) across PHP 8.2, 8.3, 8.4, 8.5, and 8.6.
+          Prebuilt `zendtop` C extension binaries for:
+          - **Linux (glibc x86_64)**: PHP 8.2, 8.3, 8.4, 8.5, 8.6
+          - **Alpine Linux (musl x86_64)**: PHP 8.2, 8.3, 8.4, 8.5
+          - **macOS (arm64)**: PHP 8.2, 8.3, 8.4, 8.5
+          - **Windows (x64 NTS & TS)**: PHP 8.2, 8.3, 8.4, 8.5
 
           Install via Composer:
 

@@ -14,6 +14,7 @@ use ZendTop\Profile\SqlGroup;
 use ZendTop\Terminal\NativeTerminalDriver;
 use ZendTop\Terminal\PosixTerminalDriver;
 use ZendTop\Terminal\TerminalDriver;
+use ZendTop\Terminal\WindowsTerminalDriver;
 use ZendTop\Tui\App;
 use ZendTop\Tui\AppState;
 
@@ -358,11 +359,14 @@ final class Application
     {
         $extPath = \extension_loaded('zendtop') ? 'loaded via php.ini' : $this->resolveExtensionPath();
         $hasTerm = NativeTerminalDriver::isAvailable();
+        $tuiLabel = $hasTerm
+            ? 'ext-terminal (Io\\Terminal native C)'
+            : ('Windows' === \PHP_OS_FAMILY ? 'windows-con (enable ext-ffi or ext-terminal for raw keys)' : 'posix-tty (install ext-terminal for native raw/events)');
 
         fwrite(\STDOUT, "zendtop v".self::VERSION." doctor\n");
         fwrite(\STDOUT, "  PHP version    : ".PHP_VERSION." (".PHP_SAPI.")\n");
-        fwrite(\STDOUT, "  zendtop.so     : ".($extPath ?? 'NOT INSTALLED (auto-downloads on first `zendtop run`, or run `zendtop build`)')."\n");
-        fwrite(\STDOUT, "  TUI backend    : ".($hasTerm ? 'ext-terminal (Io\\Terminal native C)' : 'posix-tty (install ext-terminal for native raw/events)')."\n");
+        fwrite(\STDOUT, "  zendtop ext    : ".($extPath ?? 'NOT INSTALLED (auto-downloads on first `zendtop run`, or run `zendtop build`)')."\n");
+        fwrite(\STDOUT, "  TUI backend    : ".$tuiLabel."\n");
 
         return null !== $extPath ? 0 : 1;
     }
@@ -467,15 +471,19 @@ TEXT);
         if (NativeTerminalDriver::isAvailable()) {
             return new NativeTerminalDriver();
         }
+        if ('Windows' === \PHP_OS_FAMILY) {
+            return new WindowsTerminalDriver();
+        }
 
         return new PosixTerminalDriver();
     }
 
     public function resolveExtensionPath(): ?string
     {
+        $extFile = 'Windows' === \PHP_OS_FAMILY ? 'php_zendtop.dll' : 'zendtop.so';
         $candidates = [
             (string) getenv('ZENDTOP_EXTENSION'),
-            $this->rootDir.'/ext/modules/zendtop.so',
+            $this->rootDir.'/ext/modules/'.$extFile,
         ];
 
         $cached = $this->cachedBinaryPath();
@@ -504,7 +512,7 @@ TEXT);
             return $downloaded;
         }
 
-        if (0 === $this->cmdBuild()) {
+        if ('Windows' !== \PHP_OS_FAMILY && 0 === $this->cmdBuild()) {
             return $this->resolveExtensionPath();
         }
 
@@ -517,6 +525,11 @@ TEXT);
         if (null === $asset) {
             return null;
         }
+        if ('Windows' === \PHP_OS_FAMILY) {
+            $base = getenv('LOCALAPPDATA') ?: getenv('USERPROFILE') ?: sys_get_temp_dir();
+
+            return rtrim($base, '\\/').\DIRECTORY_SEPARATOR.'zendtop'.\DIRECTORY_SEPARATOR.'v'.self::VERSION.'-'.$asset;
+        }
         $home = getenv('HOME') ?: sys_get_temp_dir();
 
         return rtrim($home, '/').'/.cache/zendtop/v'.self::VERSION.'-'.$asset;
@@ -524,12 +537,22 @@ TEXT);
 
     private function prebuiltAssetName(): ?string
     {
+        if ('Windows' === \PHP_OS_FAMILY) {
+            $arch = \PHP_INT_SIZE === 8 ? 'x64' : null;
+            if (null === $arch) {
+                return null;
+            }
+            $ts = \PHP_ZTS ? 'ts' : 'nts';
+
+            return sprintf('php_zendtop-php%d.%d-win-%s-%s.dll', \PHP_MAJOR_VERSION, \PHP_MINOR_VERSION, $arch, $ts);
+        }
+
         if (\PHP_ZTS) {
             return null;
         }
         $os = match (\PHP_OS_FAMILY) {
             'Darwin' => 'darwin',
-            'Linux' => 'linux',
+            'Linux' => self::isMuslLinux() ? 'linux-musl' : 'linux',
             default => null,
         };
         if (null === $os) {
@@ -546,6 +569,15 @@ TEXT);
         }
 
         return sprintf('zendtop-php%d.%d-%s-%s.so', \PHP_MAJOR_VERSION, \PHP_MINOR_VERSION, $os, $arch);
+    }
+
+    private static function isMuslLinux(): bool
+    {
+        if (is_file('/etc/alpine-release')) {
+            return true;
+        }
+
+        return [] !== (glob('/lib/ld-musl-*.so*') ?: []);
     }
 
     private function downloadPrebuiltExtension(): ?string
@@ -592,6 +624,9 @@ TEXT);
 
     private static function looksLikeSharedLibrary(string $bytes): bool
     {
+        if ('MZ' === substr($bytes, 0, 2)) {
+            return true;
+        }
         $magic = substr($bytes, 0, 4);
 
         return "\x7fELF" === $magic
@@ -607,8 +642,8 @@ TEXT);
     private function injectExtensionFlag(array $cmd, string $extPath): array
     {
         $first = $cmd[0];
-        $base = basename($first);
-        if ('php' === $base || str_starts_with($base, 'php8') || str_starts_with($base, 'php@')) {
+        $base = strtolower(basename($first));
+        if ('php' === $base || 'php.exe' === $base || str_starts_with($base, 'php8') || str_starts_with($base, 'php@')) {
             return [$first, '-d', 'extension='.$extPath, ...\array_slice($cmd, 1)];
         }
 
@@ -631,8 +666,9 @@ TEXT);
      */
     private function timeCommand(array $cmd, array $env): int
     {
+        $nullDev = 'Windows' === \PHP_OS_FAMILY ? 'NUL' : '/dev/null';
         $t0 = hrtime(true);
-        $proc = proc_open($cmd, [0 => ['file', '/dev/null', 'r'], 1 => ['file', '/dev/null', 'w'], 2 => ['file', '/dev/null', 'w']], $pipes, getcwd() ?: null, $env);
+        $proc = proc_open($cmd, [0 => ['file', $nullDev, 'r'], 1 => ['file', $nullDev, 'w'], 2 => ['file', $nullDev, 'w']], $pipes, getcwd() ?: null, $env);
         if (\is_resource($proc)) {
             proc_close($proc);
         }

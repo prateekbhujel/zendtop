@@ -22,6 +22,7 @@ use ZendTop\Profile\SourceSnippet;
 use ZendTop\Profile\SqlEvent;
 use ZendTop\Profile\SqlGroup;
 use ZendTop\Sql\QueryNormalizer;
+use ZendTop\Terminal\WindowsTerminalDriver;
 use ZendTop\Tui\App;
 use ZendTop\Tui\AppState;
 use ZendTop\Tui\DashboardRenderer;
@@ -57,7 +58,7 @@ function runShell(string $cmd, array $env = []): array
     return [$code, (string) $out, (string) $err];
 }
 
-$ext = $root.'/ext/modules/zendtop.so';
+$ext = $root.'/ext/modules/'.('Windows' === \PHP_OS_FAMILY ? 'php_zendtop.dll' : 'zendtop.so');
 $bin = $root.'/bin/zendtop';
 $tmpDir = sys_get_temp_dir().'/zendtop-tests-'.getmypid();
 mkdir($tmpDir, 0777, true);
@@ -66,7 +67,7 @@ try {
     echo "Running zendtop test suite...\n\n";
 
     // 1. Extension exists & loads cleanly
-    check(is_file($ext), 'zendtop.so binary exists');
+    check(is_file($ext), 'zendtop extension binary exists ('.basename($ext).')');
     [$code, $out] = runShell(sprintf('%s -d extension=%s -m', escapeshellarg(PHP_BINARY), escapeshellarg($ext)));
     check(0 === $code && str_contains($out, 'zendtop'), 'zendtop extension loads in PHP '.PHP_VERSION);
 
@@ -76,7 +77,9 @@ try {
 
     // 3. Recursion, Exceptions, Generators, Fibers, Memory, PDO SQL capture
     $edgeFile = $tmpDir.'/edge.ztp';
+    $edgePhp = $tmpDir.'/edge.php';
     $edgeScript = <<<'PHP'
+<?php
 function rec(int $n): int { return $n <= 1 ? 1 : rec($n - 1) + rec($n - 2); }
 function boom(): void { throw new RuntimeException('test'); }
 function gen(): Generator { yield 'a'; yield 'b'; }
@@ -96,8 +99,9 @@ $sel = $pdo->prepare('SELECT v FROM t WHERE id = ?');
 for ($i = 1; $i <= 6; $i++) { $sel->execute([$i]); $sel->fetchColumn(); }
 echo "v1={$v1},v2={$v2},c=".count($a);
 PHP;
+    file_put_contents($edgePhp, $edgeScript);
     [$code, $out, $err] = runShell(
-        sprintf('%s -d extension=%s -r %s', escapeshellarg(PHP_BINARY), escapeshellarg($ext), escapeshellarg($edgeScript)),
+        sprintf('%s -d extension=%s %s', escapeshellarg(PHP_BINARY), escapeshellarg($ext), escapeshellarg($edgePhp)),
         ['ZENDTOP_OUT' => $edgeFile],
     );
     check(0 === $code && 'v1=7,v2=37,c=1500' === $out, 'edge-case PHP script output matches (Fiber + recursion + exception + generator + PDO)');
@@ -199,9 +203,16 @@ PHP;
     $html = HtmlFlamegraphExporter::export($slow);
     check(str_contains($html, 'Time Flamegraph') && str_contains($html, 'Memory Flamegraph'), 'HtmlFlamegraphExporter embeds interactive controls and data');
 
-    // 9. Doctor command
+    // 9. Doctor command & Windows console parser
     [$cdoc, $odoc] = runShell(sprintf('%s %s doctor', escapeshellarg(PHP_BINARY), escapeshellarg($bin)));
-    check(0 === $cdoc && str_contains($odoc, 'zendtop.so') && (str_contains($odoc, 'ext-terminal') || str_contains($odoc, 'posix-tty')), 'CLI `zendtop doctor` verifies zendtop.so and TUI backend');
+    check(
+        0 === $cdoc
+        && (str_contains($odoc, 'zendtop.so') || str_contains($odoc, 'php_zendtop.dll'))
+        && (str_contains($odoc, 'ext-terminal') || str_contains($odoc, 'posix-tty') || str_contains($odoc, 'windows-con')),
+        'CLI `zendtop doctor` verifies extension and TUI backend',
+    );
+    $winSize = WindowsTerminalDriver::parseModeConSize("Status for device CON:\n    Lines:          40\n    Columns:        140\n");
+    check(['cols' => 140, 'rows' => 40] === $winSize, 'WindowsTerminalDriver parses `mode con` dimensions');
 
     echo "\nSummary: {$passed} passed, {$failed} failed.\n";
     exit($failed > 0 ? 1 : 0);
