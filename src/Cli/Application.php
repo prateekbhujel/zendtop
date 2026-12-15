@@ -21,7 +21,7 @@ use ZendTop\Tui\WatchApp;
 
 final class Application
 {
-    public const VERSION = '0.1.1';
+    public const VERSION = '0.2.0';
 
     public function __construct(
         private readonly string $rootDir,
@@ -582,7 +582,7 @@ PHP);
     {
         $ver = self::VERSION;
         fwrite(\STDOUT, <<<TEXT
-zendtop v{$ver} - Zero-config PHP profiler & live terminal flamegraph
+zendtop v{$ver} - Terminal profiler for PHP (zend_observer)
 
 Quick examples (run from inside any PHP / Laravel / Symfony / WordPress folder):
   zendtop serve                       Start local server + live HTTP request profiler

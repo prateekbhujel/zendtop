@@ -1,6 +1,6 @@
 {
     "name": "prateekbhujel/zendtop",
-    "description": "Zero-config, low-overhead PHP profiler and live terminal flamegraph powered by Zend Observer.",
+    "description": "Terminal profiler for PHP built on Zend Observer, with live HTTP request streaming, flamegraphs, and SQL N+1 detection.",
     "type": "library",
     "keywords": ["php", "profiler", "flamegraph", "zend-observer", "sql", "n-plus-one", "tui", "performance", "cli"],
     "homepage": "https://github.com/prateekbhujel/zendtop",

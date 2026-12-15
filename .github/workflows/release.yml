@@ -195,24 +195,25 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           cat <<'EOF' > release-notes.md
-          Prebuilt `zendtop` C extension binaries for:
-          - **Linux (glibc x86_64)**: PHP 8.2, 8.3, 8.4, 8.5, 8.6
-          - **Alpine Linux (musl x86_64)**: PHP 8.2, 8.3, 8.4, 8.5
-          - **macOS (arm64)**: PHP 8.2, 8.3, 8.4, 8.5
-          - **Windows (x64 NTS & TS)**: PHP 8.2, 8.3, 8.4, 8.5
+          Prebuilt `zendtop` C extension binaries for PHP 8.2 through 8.6:
+          - Linux glibc x86_64 (PHP 8.2, 8.3, 8.4, 8.5, 8.6)
+          - Alpine Linux musl x86_64 (PHP 8.2, 8.3, 8.4, 8.5)
+          - macOS arm64 (PHP 8.2, 8.3, 8.4, 8.5)
+          - Windows x64 NTS and TS (PHP 8.2, 8.3, 8.4, 8.5)
 
-          ### Quick Install (Linux / Ubuntu / macOS)
+          ### Install on Linux, Ubuntu, or macOS
           ```sh
           curl -fsSL https://raw.githubusercontent.com/prateekbhujel/zendtop/main/install.sh | sh
+          zendtop serve
           zendtop run -- php your-script.php
           ```
 
-          ### Composer Install
+          ### Install with Composer
           ```sh
           composer global require prateekbhujel/zendtop
-          # or per-project:
+          # or per-project (Windows / Linux / macOS):
           composer require --dev prateekbhujel/zendtop
-          ./vendor/bin/zendtop run -- php your-script.php
+          ./vendor/bin/zendtop serve
           ```
           EOF
           gh release create "${GITHUB_REF_NAME}" dist/* \
