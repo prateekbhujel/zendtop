@@ -25,9 +25,9 @@ composer global require prateekbhujel/zendtop
 zendtop run -- php your-script.php
 ```
 
-On first run, `zendtop` downloads the matching prebuilt `zendtop.so` for your PHP version/OS from GitHub Releases (Linux `x86_64` and macOS `arm64`, PHP 8.2-8.4), or builds it locally via `phpize` automatically. No `php.ini` changes required.
+On first run, `zendtop` downloads the matching prebuilt `zendtop.so` for your PHP version/OS from GitHub Releases (Linux `x86_64` and macOS `arm64`, PHP 8.2-8.6), or builds it locally via `phpize` automatically. No `php.ini` changes required.
 
-### Option 2: Clone and build from source (PHP 8.2-8.5)
+### Option 2: Clone and build from source (PHP 8.2-8.6)
 
 ```sh
 git clone https://github.com/prateekbhujel/zendtop.git
