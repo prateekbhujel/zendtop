@@ -18,11 +18,23 @@ Powered by PHP's native **`zend_observer`** C API (not Xdebug) and **`ext-termin
 
 ## Quick Start
 
-### Option 1: Install globally with Composer (easiest)
+### Option 1: Install via Composer (easiest)
 
+Global install:
 ```sh
 composer global require prateekbhujel/zendtop
 zendtop run -- php your-script.php
+```
+
+If your shell says `command not found: zendtop`, add Composer's global `bin` directory to your `PATH` (or run it directly):
+```sh
+export PATH="$(composer global config bin-dir --absolute --quiet):$PATH"
+```
+
+Or install per-project (no `PATH` setup needed):
+```sh
+composer require --dev prateekbhujel/zendtop
+./vendor/bin/zendtop run -- php your-script.php
 ```
 
 On first run, `zendtop` downloads the matching prebuilt extension binary from GitHub Releases (Linux glibc, Alpine musl, macOS arm64, and Windows x64 NTS/TS), or builds locally via `phpize`. No `php.ini` changes required.
