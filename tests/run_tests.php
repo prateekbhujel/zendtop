@@ -69,8 +69,12 @@ try {
 
     // 1. Extension exists & loads cleanly
     check(is_file($ext), 'zendtop extension binary exists ('.basename($ext).')');
-    [$code, $out] = runShell([PHP_BINARY, '-d', 'extension='.$ext, '-m']);
-    check(0 === $code && 1 === preg_match('/^zendtop\r?$/m', $out), 'zendtop extension loads in PHP '.PHP_VERSION);
+    [$code, $out, $err] = runShell([PHP_BINARY, '-d', 'extension='.$ext, '-m']);
+    $loaded = 0 === $code && 1 === preg_match('/^zendtop\r?$/m', $out);
+    if (!$loaded && '' !== trim($err)) {
+        echo "  DEBUG stderr: ".trim($err)."\n";
+    }
+    check($loaded, 'zendtop extension loads in PHP '.PHP_VERSION);
 
     // 2. Inactive mode writes nothing when ZENDTOP_OUT is unset
     [$code, $out] = runShell([PHP_BINARY, '-d', 'extension='.$ext, '-r', 'echo "idle-ok";']);

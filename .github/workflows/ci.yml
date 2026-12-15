@@ -23,7 +23,7 @@ jobs:
             php: '8.5'
           - os: ubuntu-latest
             php: '8.6'
-          - os: macos-latest
+          - os: macos-14
             php: '8.4'
 
     steps:
@@ -63,7 +63,7 @@ jobs:
 
   windows:
     name: PHP ${{ matrix.php }} (windows-${{ matrix.ts }})
-    runs-on: windows-latest
+    runs-on: windows-2022
     strategy:
       fail-fast: false
       matrix:
