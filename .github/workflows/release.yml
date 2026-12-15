@@ -9,40 +9,13 @@ permissions:
   contents: write
 
 jobs:
-  build-unix:
-    name: Build ${{ matrix.asset }}
-    runs-on: ${{ matrix.os }}
+  build-linux:
+    name: Build zendtop-php${{ matrix.php }}-linux-x86_64.so
+    runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: ubuntu-latest
-            php: '8.2'
-            asset: zendtop-php8.2-linux-x86_64.so
-          - os: ubuntu-latest
-            php: '8.3'
-            asset: zendtop-php8.3-linux-x86_64.so
-          - os: ubuntu-latest
-            php: '8.4'
-            asset: zendtop-php8.4-linux-x86_64.so
-          - os: ubuntu-latest
-            php: '8.5'
-            asset: zendtop-php8.5-linux-x86_64.so
-          - os: ubuntu-latest
-            php: '8.6'
-            asset: zendtop-php8.6-linux-x86_64.so
-          - os: macos-latest
-            php: '8.2'
-            asset: zendtop-php8.2-darwin-arm64.so
-          - os: macos-latest
-            php: '8.3'
-            asset: zendtop-php8.3-darwin-arm64.so
-          - os: macos-latest
-            php: '8.4'
-            asset: zendtop-php8.4-darwin-arm64.so
-          - os: macos-latest
-            php: '8.5'
-            asset: zendtop-php8.5-darwin-arm64.so
+        php: ['8.2', '8.3', '8.4', '8.5', '8.6']
 
     steps:
       - uses: actions/checkout@v4
@@ -59,13 +32,45 @@ jobs:
           ./scripts/build-ext.sh
           php tests/run_tests.php
           mkdir -p dist
-          cp ext/modules/zendtop.so "dist/${{ matrix.asset }}"
+          cp ext/modules/zendtop.so "dist/zendtop-php${{ matrix.php }}-linux-x86_64.so"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.asset }}
-          path: dist/${{ matrix.asset }}
+          name: zendtop-php${{ matrix.php }}-linux-x86_64.so
+          path: dist/zendtop-php${{ matrix.php }}-linux-x86_64.so
+
+  build-macos:
+    name: Build zendtop-php${{ matrix.php }}-darwin-arm64.so
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        php: ['8.2', '8.3', '8.4', '8.5']
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup PHP ${{ matrix.php }}
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ matrix.php }}
+          extensions: pdo, pdo_sqlite, mbstring
+          tools: none
+
+      - name: Build and test zendtop.so
+        run: |
+          ./scripts/build-ext.sh
+          php tests/run_tests.php
+          mkdir -p dist
+          cp ext/modules/zendtop.so "dist/zendtop-php${{ matrix.php }}-darwin-arm64.so"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: zendtop-php${{ matrix.php }}-darwin-arm64.so
+          path: dist/zendtop-php${{ matrix.php }}-darwin-arm64.so
 
   build-alpine:
     name: Build zendtop-php${{ matrix.php }}-linux-musl-x86_64.so
@@ -145,7 +150,7 @@ jobs:
           path: dist/php_zendtop-php${{ matrix.php }}-win-x64-${{ matrix.ts }}.dll
 
   publish:
-    needs: [build-unix, build-alpine, build-windows]
+    needs: [build-linux, build-macos, build-alpine, build-windows]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -170,11 +175,18 @@ jobs:
           - **macOS (arm64)**: PHP 8.2, 8.3, 8.4, 8.5
           - **Windows (x64 NTS & TS)**: PHP 8.2, 8.3, 8.4, 8.5
 
-          Install via Composer:
+          ### Quick Install (Linux / Ubuntu / macOS)
+          ```sh
+          curl -fsSL https://raw.githubusercontent.com/prateekbhujel/zendtop/main/install.sh | sh
+          zendtop run -- php your-script.php
+          ```
 
+          ### Composer Install
           ```sh
           composer global require prateekbhujel/zendtop
-          zendtop run -- php your-script.php
+          # or per-project:
+          composer require --dev prateekbhujel/zendtop
+          ./vendor/bin/zendtop run -- php your-script.php
           ```
           EOF
           gh release create "${GITHUB_REF_NAME}" dist/* \

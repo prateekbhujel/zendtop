@@ -20,7 +20,7 @@ use ZendTop\Tui\AppState;
 
 final class Application
 {
-    public const VERSION = '0.1.0';
+    public const VERSION = '0.1.1';
 
     public function __construct(
         private readonly string $rootDir,
@@ -381,9 +381,15 @@ final class Application
     private function cmdHelp(): int
     {
         fwrite(\STDOUT, <<<TEXT
-zendtop — Zero-config PHP profiler & live terminal flamegraph
+zendtop v0.1.1 — Zero-config PHP profiler & live terminal flamegraph
 
-Usage:
+Quick examples (run from inside any PHP / Laravel / Symfony project folder):
+  zendtop run -- php script.php
+  zendtop run -- php artisan report:export
+  zendtop run -- php bin/console app:sync
+  zendtop run -- vendor/bin/phpunit tests/Feature/CheckoutTest.php
+
+Commands:
   zendtop run [options] -- php <script.php> [args...]
       Profile a PHP command via zend_observer and open the interactive TUI.
       Options:
@@ -393,7 +399,7 @@ Usage:
         --all-internals        Observe every internal PHP function (higher overhead)
         --tab=overview|flame|sql|diff
 
-  zendtop view <file.ztp> [--tab=...] [--summary]
+  zendtop view <file.ztp> [--tab=overview|flame|sql] [--summary]
       Open a saved .ztp profile in the interactive TUI.
 
   zendtop diff <before.ztp> <after.ztp> [--markdown]
@@ -405,8 +411,8 @@ Usage:
   zendtop bench [--runs=5] -- php <script.php>
       Measure raw PHP vs zendtop idle & active profiling overhead.
 
-  zendtop build     Build ext/modules/zendtop.so from C source
-  zendtop doctor    Verify PHP, zendtop.so, and ext-terminal availability
+  zendtop build     Build the native C extension locally from source
+  zendtop doctor    Verify PHP, zendtop extension, and TUI backend
 
 TEXT);
 
@@ -596,15 +602,8 @@ TEXT);
         $url = sprintf('https://github.com/prateekbhujel/zendtop/releases/download/v%s/%s', self::VERSION, $asset);
         fwrite(\STDERR, "Downloading prebuilt {$asset}...\n");
 
-        $ctx = stream_context_create([
-            'http' => [
-                'timeout' => 15,
-                'follow_location' => 1,
-                'user_agent' => 'zendtop/'.self::VERSION,
-            ],
-        ]);
-        $bin = @file_get_contents($url, false, $ctx);
-        if (false === $bin || \strlen($bin) < 4096 || !self::looksLikeSharedLibrary($bin)) {
+        $bin = self::fetchUrl($url);
+        if (null === $bin || \strlen($bin) < 4096 || !self::looksLikeSharedLibrary($bin)) {
             return null;
         }
 
@@ -620,6 +619,40 @@ TEXT);
         }
 
         return $dest;
+    }
+
+    private static function fetchUrl(string $url): ?string
+    {
+        if (\filter_var(\ini_get('allow_url_fopen'), \FILTER_VALIDATE_BOOLEAN)) {
+            $ctx = stream_context_create([
+                'http' => [
+                    'timeout' => 20,
+                    'follow_location' => 1,
+                    'user_agent' => 'zendtop/'.self::VERSION,
+                ],
+            ]);
+            $bin = @file_get_contents($url, false, $ctx);
+            if (\is_string($bin) && '' !== $bin) {
+                return $bin;
+            }
+        }
+
+        // Fallback to curl CLI when allow_url_fopen is disabled or TLS streams fail
+        $proc = @proc_open(
+            ['curl', '-fsSL', '--max-time', '25', $url],
+            [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
+            $pipes,
+        );
+        if (!\is_resource($proc)) {
+            return null;
+        }
+        fclose($pipes[0]);
+        $out = stream_get_contents($pipes[1]);
+        fclose($pipes[1]);
+        fclose($pipes[2]);
+        $code = proc_close($proc);
+
+        return 0 === $code && \is_string($out) && '' !== $out ? $out : null;
     }
 
     private static function looksLikeSharedLibrary(string $bytes): bool
