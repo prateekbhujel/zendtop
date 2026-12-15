@@ -18,16 +18,22 @@ Powered by PHP's native **`zend_observer`** C API (not Xdebug) and **`ext-termin
 
 ## Quick Start
 
-### 1. Build the C extension (PHP 8.2–8.5)
+### Option 1: Install globally with Composer (easiest)
 
 ```sh
-./scripts/build-ext.sh
-./bin/zendtop doctor
+composer global require prateekbhujel/zendtop
+zendtop run -- php your-script.php
 ```
 
-### 2. Profile any PHP command
+On first run, `zendtop` downloads the matching prebuilt `zendtop.so` for your PHP version/OS from GitHub Releases (Linux `x86_64` and macOS `arm64`, PHP 8.2-8.4), or builds it locally via `phpize` automatically. No `php.ini` changes required.
+
+### Option 2: Clone and build from source (PHP 8.2-8.5)
 
 ```sh
+git clone https://github.com/prateekbhujel/zendtop.git
+cd zendtop
+./scripts/build-ext.sh
+./bin/zendtop doctor
 ./bin/zendtop run -- php examples/demo_slow.php
 ```
 

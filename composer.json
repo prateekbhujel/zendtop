@@ -1,10 +1,20 @@
 {
     "name": "prateekbhujel/zendtop",
-    "description": "Zero-config, low-overhead PHP profiler and interactive terminal flamegraph powered by Zend Observer and ext-terminal.",
-    "type": "project",
+    "description": "Zero-config, low-overhead PHP profiler and live terminal flamegraph powered by Zend Observer.",
+    "type": "library",
+    "keywords": ["php", "profiler", "flamegraph", "zend-observer", "sql", "n-plus-one", "tui", "performance", "cli"],
+    "homepage": "https://github.com/prateekbhujel/zendtop",
     "license": "MIT",
+    "authors": [
+        {
+            "name": "Pratik Bhujel",
+            "homepage": "https://github.com/prateekbhujel"
+        }
+    ],
     "require": {
-        "php": ">=8.2"
+        "php": ">=8.2",
+        "ext-json": "*",
+        "ext-mbstring": "*"
     },
     "suggest": {
         "ext-terminal": "Enables native raw mode, truecolor detection, and low-level keyboard/resize events via Io\\Terminal"

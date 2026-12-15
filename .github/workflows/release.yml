@@ -1,0 +1,92 @@
+name: Release Prebuilt Extensions
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build ${{ matrix.asset }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            php: '8.2'
+            asset: zendtop-php8.2-linux-x86_64.so
+          - os: ubuntu-latest
+            php: '8.3'
+            asset: zendtop-php8.3-linux-x86_64.so
+          - os: ubuntu-latest
+            php: '8.4'
+            asset: zendtop-php8.4-linux-x86_64.so
+          - os: macos-15
+            php: '8.4'
+            asset: zendtop-php8.4-darwin-arm64.so
+          - os: macos-15
+            php: '8.3'
+            asset: zendtop-php8.3-darwin-arm64.so
+          - os: macos-15
+            php: '8.2'
+            asset: zendtop-php8.2-darwin-arm64.so
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup PHP ${{ matrix.php }}
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ matrix.php }}
+          extensions: pdo, pdo_sqlite, mbstring
+          tools: none
+
+      - name: Build zendtop.so
+        run: ./scripts/build-ext.sh
+
+      - name: Run test suite
+        run: php tests/run_tests.php
+
+      - name: Prepare release asset
+        run: |
+          mkdir -p dist
+          cp ext/modules/zendtop.so "dist/${{ matrix.asset }}"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: dist/${{ matrix.asset }}
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        run: |
+          cd dist
+          sha256sum *.so > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" dist/* \
+            --title "zendtop ${GITHUB_REF_NAME}" \
+            --notes "Prebuilt \`zendtop.so\` binaries for Linux (x86_64) and macOS (arm64) across PHP 8.2, 8.3, and 8.4.
+
+Install via Composer:
+\`\`\`sh
+composer global require prateekbhujel/zendtop
+zendtop run -- php your-script.php
+\`\`\`"

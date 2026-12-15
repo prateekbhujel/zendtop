@@ -103,9 +103,10 @@ final class Application
             return 2;
         }
 
-        $extPath = $this->resolveExtensionPath();
-        if (null === $extPath) {
-            fwrite(\STDERR, "zendtop.so not found. Run `zendtop build` first.\n");
+        $preloaded = \extension_loaded('zendtop');
+        $extPath = $preloaded ? null : $this->ensureExtensionPath();
+        if (!$preloaded && null === $extPath) {
+            fwrite(\STDERR, "zendtop.so not found and could not be downloaded or built. Run `zendtop build`.\n");
 
             return 1;
         }
@@ -116,7 +117,7 @@ final class Application
             $tempFile = true;
         }
 
-        $execCmd = $this->injectExtensionFlag($cmdTokens, $extPath);
+        $execCmd = null !== $extPath ? $this->injectExtensionFlag($cmdTokens, $extPath) : $cmdTokens;
 
         $env = getenv();
         $env['ZENDTOP_OUT'] = $outPath;
@@ -293,7 +294,7 @@ final class Application
             return 2;
         }
 
-        $extPath = $this->resolveExtensionPath();
+        $extPath = $this->ensureExtensionPath();
         if (null === $extPath) {
             fwrite(\STDERR, "zendtop.so not found. Run `zendtop build` first.\n");
 
@@ -355,12 +356,12 @@ final class Application
 
     private function cmdDoctor(): int
     {
-        $extPath = $this->resolveExtensionPath();
+        $extPath = \extension_loaded('zendtop') ? 'loaded via php.ini' : $this->resolveExtensionPath();
         $hasTerm = NativeTerminalDriver::isAvailable();
 
         fwrite(\STDOUT, "zendtop v".self::VERSION." doctor\n");
         fwrite(\STDOUT, "  PHP version    : ".PHP_VERSION." (".PHP_SAPI.")\n");
-        fwrite(\STDOUT, "  zendtop.so     : ".($extPath ?? 'MISSING (run `zendtop build`)')."\n");
+        fwrite(\STDOUT, "  zendtop.so     : ".($extPath ?? 'NOT INSTALLED (auto-downloads on first `zendtop run`, or run `zendtop build`)')."\n");
         fwrite(\STDOUT, "  TUI backend    : ".($hasTerm ? 'ext-terminal (Io\\Terminal native C)' : 'posix-tty (install ext-terminal for native raw/events)')."\n");
 
         return null !== $extPath ? 0 : 1;
@@ -473,9 +474,14 @@ TEXT);
     public function resolveExtensionPath(): ?string
     {
         $candidates = [
-            $this->rootDir.'/ext/modules/zendtop.so',
             (string) getenv('ZENDTOP_EXTENSION'),
+            $this->rootDir.'/ext/modules/zendtop.so',
         ];
+
+        $cached = $this->cachedBinaryPath();
+        if (null !== $cached) {
+            $candidates[] = $cached;
+        }
 
         foreach ($candidates as $c) {
             if ('' !== $c && is_file($c)) {
@@ -484,6 +490,114 @@ TEXT);
         }
 
         return null;
+    }
+
+    private function ensureExtensionPath(): ?string
+    {
+        $existing = $this->resolveExtensionPath();
+        if (null !== $existing) {
+            return $existing;
+        }
+
+        $downloaded = $this->downloadPrebuiltExtension();
+        if (null !== $downloaded) {
+            return $downloaded;
+        }
+
+        if (0 === $this->cmdBuild()) {
+            return $this->resolveExtensionPath();
+        }
+
+        return null;
+    }
+
+    private function cachedBinaryPath(): ?string
+    {
+        $asset = $this->prebuiltAssetName();
+        if (null === $asset) {
+            return null;
+        }
+        $home = getenv('HOME') ?: sys_get_temp_dir();
+
+        return rtrim($home, '/').'/.cache/zendtop/v'.self::VERSION.'-'.$asset;
+    }
+
+    private function prebuiltAssetName(): ?string
+    {
+        if (\PHP_ZTS) {
+            return null;
+        }
+        $os = match (\PHP_OS_FAMILY) {
+            'Darwin' => 'darwin',
+            'Linux' => 'linux',
+            default => null,
+        };
+        if (null === $os) {
+            return null;
+        }
+        $machine = strtolower(php_uname('m'));
+        $arch = match (true) {
+            str_contains($machine, 'arm64') || str_contains($machine, 'aarch64') => 'arm64',
+            str_contains($machine, 'x86_64') || str_contains($machine, 'amd64') => 'x86_64',
+            default => null,
+        };
+        if (null === $arch) {
+            return null;
+        }
+
+        return sprintf('zendtop-php%d.%d-%s-%s.so', \PHP_MAJOR_VERSION, \PHP_MINOR_VERSION, $os, $arch);
+    }
+
+    private function downloadPrebuiltExtension(): ?string
+    {
+        $asset = $this->prebuiltAssetName();
+        $dest = $this->cachedBinaryPath();
+        if (null === $asset || null === $dest) {
+            return null;
+        }
+
+        $dir = \dirname($dest);
+        if (!is_dir($dir) && !@mkdir($dir, 0755, true) && !is_dir($dir)) {
+            return null;
+        }
+
+        $url = sprintf('https://github.com/prateekbhujel/zendtop/releases/download/v%s/%s', self::VERSION, $asset);
+        fwrite(\STDERR, "Downloading prebuilt {$asset}...\n");
+
+        $ctx = stream_context_create([
+            'http' => [
+                'timeout' => 15,
+                'follow_location' => 1,
+                'user_agent' => 'zendtop/'.self::VERSION,
+            ],
+        ]);
+        $bin = @file_get_contents($url, false, $ctx);
+        if (false === $bin || \strlen($bin) < 4096 || !self::looksLikeSharedLibrary($bin)) {
+            return null;
+        }
+
+        $tmp = $dest.'.tmp.'.getmypid();
+        if (false === @file_put_contents($tmp, $bin)) {
+            return null;
+        }
+        @chmod($tmp, 0755);
+        if (!@rename($tmp, $dest)) {
+            @unlink($tmp);
+
+            return null;
+        }
+
+        return $dest;
+    }
+
+    private static function looksLikeSharedLibrary(string $bytes): bool
+    {
+        $magic = substr($bytes, 0, 4);
+
+        return "\x7fELF" === $magic
+            || "\xcf\xfa\xed\xfe" === $magic
+            || "\xfe\xed\xfa\xcf" === $magic
+            || "\xca\xfe\xba\xbe" === $magic;
     }
 
     /**
