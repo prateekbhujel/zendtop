@@ -43,7 +43,8 @@ function check(bool $cond, string $label): void
     }
 }
 
-function runShell(string $cmd, array $env = []): array
+/** @param list<string> $cmd */
+function runShell(array $cmd, array $env = []): array
 {
     $fullEnv = array_merge(getenv(), $env);
     $spec = [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']];
@@ -68,11 +69,11 @@ try {
 
     // 1. Extension exists & loads cleanly
     check(is_file($ext), 'zendtop extension binary exists ('.basename($ext).')');
-    [$code, $out] = runShell(sprintf('%s -d extension=%s -m', escapeshellarg(PHP_BINARY), escapeshellarg($ext)));
-    check(0 === $code && str_contains($out, 'zendtop'), 'zendtop extension loads in PHP '.PHP_VERSION);
+    [$code, $out] = runShell([PHP_BINARY, '-d', 'extension='.$ext, '-m']);
+    check(0 === $code && 1 === preg_match('/^zendtop\r?$/m', $out), 'zendtop extension loads in PHP '.PHP_VERSION);
 
     // 2. Inactive mode writes nothing when ZENDTOP_OUT is unset
-    [$code, $out] = runShell(sprintf('%s -d extension=%s -r %s', escapeshellarg(PHP_BINARY), escapeshellarg($ext), escapeshellarg('echo "idle-ok";')));
+    [$code, $out] = runShell([PHP_BINARY, '-d', 'extension='.$ext, '-r', 'echo "idle-ok";']);
     check(0 === $code && 'idle-ok' === $out, 'inactive mode runs cleanly with zero output file');
 
     // 3. Recursion, Exceptions, Generators, Fibers, Memory, PDO SQL capture
@@ -101,7 +102,7 @@ echo "v1={$v1},v2={$v2},c=".count($a);
 PHP;
     file_put_contents($edgePhp, $edgeScript);
     [$code, $out, $err] = runShell(
-        sprintf('%s -d extension=%s %s', escapeshellarg(PHP_BINARY), escapeshellarg($ext), escapeshellarg($edgePhp)),
+        [PHP_BINARY, '-d', 'extension='.$ext, $edgePhp],
         ['ZENDTOP_OUT' => $edgeFile],
     );
     check(0 === $code && 'v1=7,v2=37,c=1500' === $out, 'edge-case PHP script output matches (Fiber + recursion + exception + generator + PDO)');
@@ -139,11 +140,11 @@ PHP;
     $fastFile = $tmpDir.'/fast.ztp';
     $htmlFile = $tmpDir.'/slow.html';
 
-    [$c1, $o1, $e1] = runShell(sprintf('%s %s run --summary -o %s --html=%s -- %s %s', escapeshellarg(PHP_BINARY), escapeshellarg($bin), escapeshellarg($slowFile), escapeshellarg($htmlFile), escapeshellarg(PHP_BINARY), escapeshellarg($root.'/examples/demo_slow.php')));
+    [$c1, $o1, $e1] = runShell([PHP_BINARY, $bin, 'run', '--summary', '-o', $slowFile, '--html='.$htmlFile, '--', PHP_BINARY, $root.'/examples/demo_slow.php']);
     check(0 === $c1 && str_contains($o1, 'N+1'), 'CLI `zendtop run` profiles demo_slow.php and detects N+1');
-    check(is_file($htmlFile) && str_contains((string) file_get_contents($htmlFile), '<svg') || str_contains((string) file_get_contents($htmlFile), 'DATA ='), 'HTML flamegraph exported cleanly');
+    check(is_file($htmlFile) && (str_contains((string) file_get_contents($htmlFile), '<svg') || str_contains((string) file_get_contents($htmlFile), 'DATA =')), 'HTML flamegraph exported cleanly');
 
-    [$c2, $o2] = runShell(sprintf('%s %s run --summary -o %s -- %s %s', escapeshellarg(PHP_BINARY), escapeshellarg($bin), escapeshellarg($fastFile), escapeshellarg(PHP_BINARY), escapeshellarg($root.'/examples/demo_fast.php')));
+    [$c2, $o2] = runShell([PHP_BINARY, $bin, 'run', '--summary', '-o', $fastFile, '--', PHP_BINARY, $root.'/examples/demo_fast.php']);
     check(0 === $c2 && str_contains($o2, 'Rendered 300 orders'), 'CLI `zendtop run` profiles demo_fast.php cleanly');
 
     $slow = ProfileLoader::loadFile($slowFile);
@@ -162,7 +163,7 @@ PHP;
     $md = MarkdownDiffExporter::export($diff);
     check(str_contains($md, '### zendtop Performance Diff') && str_contains($md, 'SQL Queries'), 'MarkdownDiffExporter emits PR-ready Markdown table');
 
-    [$cd, $od] = runShell(sprintf('%s %s diff --markdown %s %s', escapeshellarg(PHP_BINARY), escapeshellarg($bin), escapeshellarg($slowFile), escapeshellarg($fastFile)));
+    [$cd, $od] = runShell([PHP_BINARY, $bin, 'diff', '--markdown', $slowFile, $fastFile]);
     check(0 === $cd && str_contains($od, 'wall speedup'), 'CLI `zendtop diff --markdown` works end-to-end');
 
     // 7. Flamegraph layout + TUI Renderer across all 4 tabs & key navigation
@@ -204,7 +205,7 @@ PHP;
     check(str_contains($html, 'Time Flamegraph') && str_contains($html, 'Memory Flamegraph'), 'HtmlFlamegraphExporter embeds interactive controls and data');
 
     // 9. Doctor command & Windows console parser
-    [$cdoc, $odoc] = runShell(sprintf('%s %s doctor', escapeshellarg(PHP_BINARY), escapeshellarg($bin)));
+    [$cdoc, $odoc] = runShell([PHP_BINARY, $bin, 'doctor']);
     check(
         0 === $cdoc
         && (str_contains($odoc, 'zendtop.so') || str_contains($odoc, 'php_zendtop.dll'))

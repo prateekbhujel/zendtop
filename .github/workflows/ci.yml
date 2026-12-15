@@ -96,12 +96,17 @@ jobs:
         shell: cmd
         run: |
           cd ext
-          phpize
-          configure --enable-zendtop=shared --with-prefix=${{ steps.setup-php-sdk.outputs.prefix }}
+          call phpize
+          call configure --enable-zendtop=shared --with-prefix=${{ steps.setup-php-sdk.outputs.prefix }}
           nmake
-          mkdir modules
+          if not exist modules mkdir modules
           if exist x64\Release\php_zendtop.dll copy /Y x64\Release\php_zendtop.dll modules\php_zendtop.dll
           if exist x64\Release_TS\php_zendtop.dll copy /Y x64\Release_TS\php_zendtop.dll modules\php_zendtop.dll
+          if not exist modules\php_zendtop.dll (
+            echo php_zendtop.dll not found after nmake
+            dir /s /b *.dll
+            exit /b 1
+          )
 
       - name: Enable pdo_sqlite and mbstring & run test suite
         shell: cmd
