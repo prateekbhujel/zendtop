@@ -23,6 +23,12 @@ JOBS="$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 2)"
   make -j"${JOBS}" CFLAGS="-O2 -Wall -Wextra"
 )
 
+# Replace via a fresh inode: overwriting a previously loaded .so in place makes macOS
+# (Apple Silicon) kill PHP with SIGKILL because the kernel caches the old code signature.
+rm -f "${OUT_DIR}/zendtop.so"
 cp "${BUILD_DIR}/modules/zendtop.so" "${OUT_DIR}/zendtop.so"
+if [ "$(uname -s)" = "Darwin" ] && command -v codesign >/dev/null 2>&1; then
+  codesign --force --sign - "${OUT_DIR}/zendtop.so" >/dev/null 2>&1 || true
+fi
 echo "Built ${OUT_DIR}/zendtop.so"
 ls -lh "${OUT_DIR}/zendtop.so"

@@ -209,6 +209,8 @@ ZEND_BEGIN_MODULE_GLOBALS(zendtop)
     bool observe_all_internals;
     char *output_path;
     char *output_final_path;
+    char *req_script;
+    char *req_uri;
     uint64_t request_seq;
 
     uint64_t request_start_ns;
@@ -1478,6 +1480,29 @@ static FILE *zt_open_output_file(const char *path, bool exclusive_tmp) {
 #endif
 }
 
+static char *zt_sapi_getenv_dup(const char *name, size_t len) {
+    if (!sapi_module.getenv) {
+        return NULL;
+    }
+#if PHP_VERSION_ID >= 80700
+    zend_string *val = sapi_getenv(name, len);
+    if (!val) {
+        return NULL;
+    }
+    char *copy = zt_memdup_z(ZSTR_VAL(val), ZSTR_LEN(val));
+    zend_string_release(val);
+    return copy;
+#else
+    char *val = sapi_getenv(name, len);
+    if (!val) {
+        return NULL;
+    }
+    char *copy = strdup(val);
+    efree(val);
+    return copy;
+#endif
+}
+
 static void zt_flush_profile(void) {
     if (!ZTG(output_path) || ZTG(output_path)[0] == '\0') {
         return;
@@ -1538,9 +1563,33 @@ static void zt_flush_profile(void) {
     }
 
     size_t peak_mem = zend_memory_peak_usage(0);
-    const char *script_name = SG(request_info).path_translated ? SG(request_info).path_translated : "";
+    char *env_script = NULL;
+    char *env_uri = NULL;
+
+    const char *script_name = SG(request_info).path_translated;
+    if (!script_name || script_name[0] == '\0') {
+        script_name = ZTG(req_script);
+    }
+    if (!script_name || script_name[0] == '\0') {
+        env_script = zt_sapi_getenv_dup("SCRIPT_FILENAME", sizeof("SCRIPT_FILENAME") - 1);
+        script_name = env_script ? env_script : "";
+    }
+
     const char *http_method = SG(request_info).request_method ? SG(request_info).request_method : "";
-    const char *http_uri = SG(request_info).request_uri ? SG(request_info).request_uri : "";
+
+    /* Prefer REQUEST_URI from SAPI env so PHP-FPM/Nginx reports /orders instead of SCRIPT_NAME (/index.php) */
+    const char *http_uri = "";
+    if (http_method[0] != '\0') {
+        env_uri = zt_sapi_getenv_dup("REQUEST_URI", sizeof("REQUEST_URI") - 1);
+        if (env_uri && env_uri[0] != '\0') {
+            http_uri = env_uri;
+        } else if (ZTG(req_uri) && ZTG(req_uri)[0] != '\0') {
+            http_uri = ZTG(req_uri);
+        } else if (SG(request_info).request_uri && SG(request_info).request_uri[0] != '\0') {
+            http_uri = SG(request_info).request_uri;
+        }
+    }
+
     int http_status = SG(sapi_headers).http_response_code;
     if (http_status == 0 && http_method[0] != '\0') {
         http_status = 200;
@@ -1627,6 +1676,8 @@ static void zt_flush_profile(void) {
 
     fprintf(fp, "]}\n");
     fclose(fp);
+    free(env_script);
+    free(env_uri);
 
     if (is_tmp) {
         rename(ZTG(output_path), ZTG(output_final_path));
@@ -1697,6 +1748,10 @@ static void zt_cleanup_state(void) {
     ZTG(output_path) = NULL;
     free(ZTG(output_final_path));
     ZTG(output_final_path) = NULL;
+    free(ZTG(req_script));
+    ZTG(req_script) = NULL;
+    free(ZTG(req_uri));
+    ZTG(req_uri) = NULL;
     ZTG(active) = false;
 }
 
@@ -1870,6 +1925,17 @@ static PHP_RINIT_FUNCTION(zendtop) {
             ZTG(observe_all_internals) = ZTG(ini_all_internals);
         }
         ZTG(active) = true;
+        ZTG(req_script) = (SG(request_info).path_translated && SG(request_info).path_translated[0] != '\0')
+            ? strdup(SG(request_info).path_translated)
+            : zt_sapi_getenv_dup("SCRIPT_FILENAME", sizeof("SCRIPT_FILENAME") - 1);
+        ZTG(req_uri) = zt_sapi_getenv_dup("REQUEST_URI", sizeof("REQUEST_URI") - 1);
+        if ((!ZTG(req_uri) || ZTG(req_uri)[0] == '\0')
+            && SG(request_info).request_uri
+            && SG(request_info).request_uri[0] != '\0'
+        ) {
+            free(ZTG(req_uri));
+            ZTG(req_uri) = strdup(SG(request_info).request_uri);
+        }
         ZTG(request_start_ns) = zt_now_ns();
         ZTG(total_calls) = 0;
         ZTG(total_sql_ns) = 0;

@@ -53,10 +53,7 @@ final class ZendTopTerminalDriver implements TerminalDriver
     public function supportsTrueColor(): bool
     {
         if ('Windows' === \PHP_OS_FAMILY) {
-            return '' !== (string) getenv('WT_SESSION')
-                || 'truecolor' === strtolower((string) getenv('COLORTERM'))
-                || '24bit' === strtolower((string) getenv('COLORTERM'))
-                || '' !== (string) getenv('TERM_PROGRAM');
+            return true;
         }
         $ct = strtolower((string) getenv('COLORTERM'));
         if (str_contains($ct, 'truecolor') || str_contains($ct, '24bit')) {

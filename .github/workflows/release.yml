@@ -179,10 +179,19 @@ jobs:
     needs: [build-linux, build-macos, build-alpine, build-windows]
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
+
+      - name: Verify release version matches source files
+        run: |
+          VER="${GITHUB_REF_NAME#v}"
+          grep -Fq "VERSION = '${VER}';" src/Cli/Application.php
+          grep -Fq "#define PHP_ZENDTOP_VERSION \"${VER}\"" ext/php_zendtop.h
+          grep -Fq "VERSION=\"\${ZENDTOP_VERSION:-v${VER}}\"" install.sh
 
       - name: Generate SHA256SUMS
         run: |
@@ -194,8 +203,20 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          cat <<'EOF' > release-notes.md
-          Prebuilt `zendtop` C extension binaries for PHP 8.2 through 8.6:
+          VER="${GITHUB_REF_NAME#v}"
+          awk -v ver="## [${VER}]" '
+            index($0, ver) == 1 { found=1; next }
+            found && /^## \[/ { exit }
+            found { print }
+          ' CHANGELOG.md > changelog-section.md
+
+          {
+            if [ -s changelog-section.md ]; then
+              cat changelog-section.md
+              echo ""
+            fi
+            cat <<'EOF'
+          ### Prebuilt C extension binaries (verified against `SHA256SUMS.txt`)
           - Linux glibc x86_64 (PHP 8.2, 8.3, 8.4, 8.5, 8.6)
           - Alpine Linux musl x86_64 (PHP 8.2, 8.3, 8.4, 8.5)
           - macOS arm64 (PHP 8.2, 8.3, 8.4, 8.5)
@@ -216,6 +237,8 @@ jobs:
           ./vendor/bin/zendtop serve
           ```
           EOF
+          } > release-notes.md
+
           gh release create "${GITHUB_REF_NAME}" dist/* \
             --repo "${GITHUB_REPOSITORY}" \
             --title "zendtop ${GITHUB_REF_NAME}" \

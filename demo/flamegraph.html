@@ -36,11 +36,11 @@
 <header>
   <div><span class="brand">⚡ zendtop</span> &nbsp; <span>zendtop · demo_slow.php</span></div>
   <div class="kpis">
-    <span>Wall <b>28.25ms</b></span>
-    <span>Peak <b>8.02 MB</b></span>
-    <span>Calls <b>8,752</b></span>
-    <span>SQL <b>2144</b></span>
-    <span class="badge-red">N+1: 5</span>
+    <span>Wall <b>12.87ms</b></span>
+    <span>Peak <b>8.04 MB</b></span>
+    <span>Calls <b>7,215</b></span>
+    <span>SQL <b>607</b></span>
+    <span class="badge-red">N+1: 2</span>
   </div>
 </header>
 <div class="toolbar">
@@ -53,7 +53,21 @@
 <div id="details">Hover or click any frame to zoom.</div>
 <div id="sql-wrap"></div>
 <script>
-const DATA = {"meta":{"script":"demo_slow.php","php":"8.4.27","wallNs":28249917,"peakMem":8408600,"calls":8752,"sql":2144,"sqlNs":10717754,"nPlusOne":5},"roots":[{"name":"{main:demo_slow.php}","loc":"demo_slow.php:1","internal":false,"calls":1,"selfNs":86585,"inclNs":27815000,"selfAlloc":136,"inclAlloc":7084464,"children":[{"name":"OrderDatabase::bootstrap","loc":"demo_slow.php:13","internal":false,"calls":1,"selfNs":929721,"inclNs":2353416,"selfAlloc":387400,"inclAlloc":389888,"children":[{"name":"PDO::exec","loc":"[internal]","internal":true,"calls":3,"selfNs":273583,"inclNs":273583,"selfAlloc":0,"inclAlloc":0,"children":[]},{"name":"PDOStatement::execute","loc":"[internal]","internal":true,"calls":1540,"selfNs":1150112,"inclNs":1150112,"selfAlloc":2488,"inclAlloc":2488,"children":[]}]},{"name":"CustomerRepository::__construct","loc":"demo_slow.php:43","internal":false,"calls":1,"selfNs":5625,"inclNs":5625,"selfAlloc":0,"inclAlloc":0,"children":[]},{"name":"OrderItemRepository::__construct","loc":"demo_slow.php:56","internal":false,"calls":1,"selfNs":333,"inclNs":333,"selfAlloc":0,"inclAlloc":0,"children":[]},{"name":"OrderDashboardService::__construct","loc":"demo_slow.php:139","internal":false,"calls":1,"selfNs":291,"inclNs":291,"selfAlloc":0,"inclAlloc":0,"children":[]},{"name":"OrderDashboardService::build","loc":"demo_slow.php:147","internal":false,"calls":1,"selfNs":534645,"inclNs":25368750,"selfAlloc":148984,"inclAlloc":6694440,"children":[{"name":"PDO::query","loc":"[internal]","internal":true,"calls":1,"selfNs":16833,"inclNs":16833,"selfAlloc":648,"inclAlloc":648,"children":[]},{"name":"CustomerRepository::findById","loc":"demo_slow.php:45","internal":false,"calls":300,"selfNs":1042579,"inclNs":1249045,"selfAlloc":274080,"inclAlloc":485376,"children":[{"name":"PDOStatement::execute","loc":"[internal]","internal":true,"calls":300,"selfNs":206466,"inclNs":206466,"selfAlloc":211296,"inclAlloc":211296,"children":[]}]},{"name":"OrderItemRepository::findForOrder","loc":"demo_slow.php:58","internal":false,"calls":300,"selfNs":10328650,"inclNs":19399410,"selfAlloc":696000,"inclAlloc":911712,"children":[{"name":"PDOStatement::execute","loc":"[internal]","internal":true,"calls":300,"selfNs":9070760,"inclNs":9070760,"selfAlloc":215712,"inclAlloc":215712,"children":[]}]},{"name":"PriceCalculator::computeOrderSummary","loc":"demo_slow.php:69","internal":false,"calls":300,"selfNs":457178,"inclNs":1889317,"selfAlloc":0,"inclAlloc":892800,"children":[{"name":"PriceCalculator::lineTotal","loc":"demo_slow.php:93","internal":false,"calls":1200,"selfNs":139837,"inclNs":139837,"selfAlloc":0,"inclAlloc":0,"children":[]},{"name":"PriceCalculator::formatLineLabel","loc":"demo_slow.php:103","internal":false,"calls":1200,"selfNs":440510,"inclNs":1292302,"selfAlloc":115200,"inclAlloc":892800,"children":[{"name":"json_encode","loc":"[internal]","internal":true,"calls":1200,"selfNs":220816,"inclNs":220816,"selfAlloc":115200,"inclAlloc":115200,"children":[]},{"name":"json_decode","loc":"[internal]","internal":true,"calls":1200,"selfNs":630976,"inclNs":630976,"selfAlloc":662400,"inclAlloc":662400,"children":[]}]}]},{"name":"ReportSerializer::renderDashboard","loc":"demo_slow.php:114","internal":false,"calls":1,"selfNs":1112500,"inclNs":2279500,"selfAlloc":3642600,"inclAlloc":4254920,"children":[{"name":"json_encode","loc":"[internal]","internal":true,"calls":301,"selfNs":257998,"inclNs":257998,"selfAlloc":151040,"inclAlloc":151040,"children":[]},{"name":"ReportSerializer::formatRow","loc":"demo_slow.php:128","internal":false,"calls":300,"selfNs":504260,"inclNs":909002,"selfAlloc":124800,"inclAlloc":461280,"children":[{"name":"json_decode","loc":"[internal]","internal":true,"calls":300,"selfNs":404742,"inclNs":404742,"selfAlloc":336480,"inclAlloc":336480,"children":[]}]}]}]}]}],"sql":[{"severity":"n+1","count":300,"totalNs":9070760,"avgNs":30235,"callsite":"OrderItemRepository::findForOrder (demo_slow.php:61)","sql":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","sample":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?"},{"severity":"n+1","count":1200,"totalNs":878870,"avgNs":732,"callsite":"OrderDatabase::bootstrap (demo_slow.php:32)","sql":"INSERT INTO order_items (order_id, sku, qty, price_cents) VALUES (?, ?, ?, ?)","sample":"INSERT INTO order_items (order_id, sku, qty, price_cents) VALUES (?, ?, ?, ?)"},{"severity":"n+1","count":300,"totalNs":236948,"avgNs":789,"callsite":"OrderDatabase::bootstrap (demo_slow.php:30)","sql":"INSERT INTO orders (id, customer_id, total_cents, status) VALUES (?, ?, ?, ?)","sample":"INSERT INTO orders (id, customer_id, total_cents, status) VALUES (?, ?, ?, ?)"},{"severity":"n+1","count":300,"totalNs":206466,"avgNs":688,"callsite":"CustomerRepository::findById (demo_slow.php:48)","sql":"SELECT id, name, tier, country FROM customers WHERE id = ?","sample":"SELECT id, name, tier, country FROM customers WHERE id = ?"},{"severity":"n+1","count":40,"totalNs":34294,"avgNs":857,"callsite":"OrderDatabase::bootstrap (demo_slow.php:24)","sql":"INSERT INTO customers (id, name, tier, country) VALUES (?, ?, ?, ?)","sample":"INSERT INTO customers (id, name, tier, country) VALUES (?, ?, ?, ?)"},{"severity":"ok","count":1,"totalNs":210792,"avgNs":210792,"callsite":"OrderDatabase::bootstrap (demo_slow.php:17)","sql":"CREATE TABLE customers (id INTEGER PRIMARY KEY, name TEXT, tier TEXT, country TEXT)","sample":"CREATE TABLE customers (id INTEGER PRIMARY KEY, name TEXT, tier TEXT, country TEXT)"},{"severity":"ok","count":1,"totalNs":32041,"avgNs":32041,"callsite":"OrderDatabase::bootstrap (demo_slow.php:19)","sql":"CREATE TABLE order_items (id INTEGER PRIMARY KEY, order_id INTEGER, sku TEXT, qty INTEGER, price_cents INTEGER)","sample":"CREATE TABLE order_items (id INTEGER PRIMARY KEY, order_id INTEGER, sku TEXT, qty INTEGER, price_cents INTEGER)"},{"severity":"ok","count":1,"totalNs":30750,"avgNs":30750,"callsite":"OrderDatabase::bootstrap (demo_slow.php:18)","sql":"CREATE TABLE orders (id INTEGER PRIMARY KEY, customer_id INTEGER, total_cents INTEGER, status TEXT)","sample":"CREATE TABLE orders (id INTEGER PRIMARY KEY, customer_id INTEGER, total_cents INTEGER, status TEXT)"},{"severity":"ok","count":1,"totalNs":16833,"avgNs":16833,"callsite":"OrderDashboardService::build (demo_slow.php:149)","sql":"SELECT id, customer_id, total_cents, status FROM orders ORDER BY id","sample":"SELECT id, customer_id, total_cents, status FROM orders ORDER BY id"}]};
+const DATA = {"meta":{"script":"demo_slow.php","php":"8.4.27","wallNs":12872625,"peakMem":8426048,"calls":7215,"sql":607,"sqlNs":4895917,"nPlusOne":2},"nodes":[{"id":0,"parent":-1,"name":"{main:demo_slow.php}","loc":"demo_slow.php:1","internal":false,"calls":1,"selfNs":31416,"inclNs":12694083,"selfAlloc":136,"inclAlloc":7184912},{"id":1,"parent":0,"name":"OrderDatabase::bootstrap","loc":"demo_slow.php:13","internal":false,"calls":1,"selfNs":292040,"inclNs":832542,"selfAlloc":490336,"inclAlloc":490336},{"id":2,"parent":1,"name":"PDO::exec","loc":"[internal]","internal":true,"calls":6,"selfNs":540502,"inclNs":540502,"selfAlloc":0,"inclAlloc":0},{"id":3,"parent":0,"name":"CustomerRepository::__construct","loc":"demo_slow.php:47","internal":false,"calls":1,"selfNs":875,"inclNs":875,"selfAlloc":0,"inclAlloc":0},{"id":4,"parent":0,"name":"OrderItemRepository::__construct","loc":"demo_slow.php:60","internal":false,"calls":1,"selfNs":41,"inclNs":41,"selfAlloc":0,"inclAlloc":0},{"id":5,"parent":0,"name":"OrderDashboardService::__construct","loc":"demo_slow.php:143","internal":false,"calls":1,"selfNs":167,"inclNs":167,"selfAlloc":0,"inclAlloc":0},{"id":6,"parent":0,"name":"OrderDashboardService::build","loc":"demo_slow.php:151","internal":false,"calls":1,"selfNs":231698,"inclNs":11829042,"selfAlloc":148984,"inclAlloc":6694440},{"id":7,"parent":6,"name":"PDO::query","loc":"[internal]","internal":true,"calls":1,"selfNs":5583,"inclNs":5583,"selfAlloc":648,"inclAlloc":648},{"id":8,"parent":6,"name":"CustomerRepository::findById","loc":"demo_slow.php:49","internal":false,"calls":300,"selfNs":480961,"inclNs":577792,"selfAlloc":274080,"inclAlloc":485376},{"id":9,"parent":8,"name":"PDOStatement::execute","loc":"[internal]","internal":true,"calls":300,"selfNs":96831,"inclNs":96831,"selfAlloc":211296,"inclAlloc":211296},{"id":10,"parent":6,"name":"OrderItemRepository::findForOrder","loc":"demo_slow.php:62","internal":false,"calls":300,"selfNs":4850967,"inclNs":9103968,"selfAlloc":696000,"inclAlloc":911712},{"id":11,"parent":10,"name":"PDOStatement::execute","loc":"[internal]","internal":true,"calls":300,"selfNs":4253001,"inclNs":4253001,"selfAlloc":215712,"inclAlloc":215712},{"id":12,"parent":6,"name":"PriceCalculator::computeOrderSummary","loc":"demo_slow.php:73","internal":false,"calls":300,"selfNs":212406,"inclNs":847501,"selfAlloc":0,"inclAlloc":892800},{"id":13,"parent":12,"name":"PriceCalculator::lineTotal","loc":"demo_slow.php:97","internal":false,"calls":1200,"selfNs":63297,"inclNs":63297,"selfAlloc":0,"inclAlloc":0},{"id":14,"parent":12,"name":"PriceCalculator::formatLineLabel","loc":"demo_slow.php:107","internal":false,"calls":1200,"selfNs":201004,"inclNs":571798,"selfAlloc":115200,"inclAlloc":892800},{"id":15,"parent":14,"name":"json_encode","loc":"[internal]","internal":true,"calls":1200,"selfNs":97479,"inclNs":97479,"selfAlloc":115200,"inclAlloc":115200},{"id":16,"parent":14,"name":"json_decode","loc":"[internal]","internal":true,"calls":1200,"selfNs":273315,"inclNs":273315,"selfAlloc":662400,"inclAlloc":662400},{"id":17,"parent":6,"name":"ReportSerializer::renderDashboard","loc":"demo_slow.php:118","internal":false,"calls":1,"selfNs":496845,"inclNs":1062500,"selfAlloc":3642600,"inclAlloc":4254920},{"id":18,"parent":17,"name":"json_encode","loc":"[internal]","internal":true,"calls":301,"selfNs":121116,"inclNs":121116,"selfAlloc":151040,"inclAlloc":151040},{"id":19,"parent":17,"name":"ReportSerializer::formatRow","loc":"demo_slow.php:132","internal":false,"calls":300,"selfNs":252538,"inclNs":444539,"selfAlloc":124800,"inclAlloc":461280},{"id":20,"parent":19,"name":"json_decode","loc":"[internal]","internal":true,"calls":300,"selfNs":192001,"inclNs":192001,"selfAlloc":336480,"inclAlloc":336480}],"sql":[{"severity":"n+1","count":300,"totalNs":4253001,"avgNs":14176,"callsite":"OrderItemRepository::findForOrder (demo_slow.php:65)","sql":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?"},{"severity":"n+1","count":300,"totalNs":96831,"avgNs":322,"callsite":"CustomerRepository::findById (demo_slow.php:52)","sql":"SELECT id, name, tier, country FROM customers WHERE id = ?"},{"severity":"ok","count":1,"totalNs":326167,"avgNs":326167,"callsite":"OrderDatabase::bootstrap (demo_slow.php:38)","sql":"INSERT INTO order_items (order_id, sku, qty, price_cents) VALUES (?, ?, ?, ?), ...,(?, ?, ... [truncated]"},{"severity":"ok","count":1,"totalNs":86750,"avgNs":86750,"callsite":"OrderDatabase::bootstrap (demo_slow.php:37)","sql":"INSERT INTO orders (id, customer_id, total_cents, status) VALUES (?, ?, ?, ?), ..."},{"severity":"ok","count":1,"totalNs":79042,"avgNs":79042,"callsite":"OrderDatabase::bootstrap (demo_slow.php:17)","sql":"CREATE TABLE customers (id INTEGER PRIMARY KEY, name TEXT, tier TEXT, country TEXT)"},{"severity":"ok","count":1,"totalNs":19459,"avgNs":19459,"callsite":"OrderDatabase::bootstrap (demo_slow.php:26)","sql":"INSERT INTO customers (id, name, tier, country) VALUES (?, ?, ?, ?), ..."},{"severity":"ok","count":1,"totalNs":15250,"avgNs":15250,"callsite":"OrderDatabase::bootstrap (demo_slow.php:18)","sql":"CREATE TABLE orders (id INTEGER PRIMARY KEY, customer_id INTEGER, total_cents INTEGER, status TEXT)"},{"severity":"ok","count":1,"totalNs":13834,"avgNs":13834,"callsite":"OrderDatabase::bootstrap (demo_slow.php:19)","sql":"CREATE TABLE order_items (id INTEGER PRIMARY KEY, order_id INTEGER, sku TEXT, qty INTEGER, price_cents INTEGER)"},{"severity":"ok","count":1,"totalNs":5583,"avgNs":5583,"callsite":"OrderDashboardService::build (demo_slow.php:153)","sql":"SELECT id, customer_id, total_cents, status FROM orders ORDER BY id"}]};
+const esc = s => String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
+const byId = new Map();
+const ROOTS = [];
+for (const n of DATA.nodes) {
+  n.children = [];
+  byId.set(n.id, n);
+}
+for (const n of DATA.nodes) {
+  if (n.parent >= 0 && byId.has(n.parent)) {
+    byId.get(n.parent).children.push(n);
+  } else {
+    ROOTS.push(n);
+  }
+}
 let mode = 'time', zoomNode = null, query = '';
 const fmtNs = n => n >= 1e9 ? (n/1e9).toFixed(2)+'s' : n >= 1e6 ? (n/1e6).toFixed(2)+'ms' : n >= 1e3 ? (n/1e3).toFixed(1)+'us' : n+'ns';
 const fmtB = b => b >= 1048576 ? (b/1048576).toFixed(2)+' MB' : b >= 1024 ? (b/1024).toFixed(1)+' KB' : b+' B';
@@ -61,37 +75,46 @@ const metric = n => mode === 'memory' ? n.inclAlloc : n.inclNs;
 function colorFor(name, internal) {
   let h = 0; for (let i = 0; i < name.length; i++) h = ((h << 5) - h + name.charCodeAt(i)) | 0;
   h = Math.abs(h);
-  if (name.startsWith('PDO') || name.includes('Repository')) return ['#149488','#0d808c','#18a296'][h%3];
-  if (mode === 'memory') return ['#7c3aed','#8b5cf6','#6d28d9','#a855f7'][h%4];
-  if (internal) return ['#3b82f6','#2563eb','#4f46e5'][h%3];
-  return ['#d94638','#e45c2f','#ea762a','#d63e4a','#ca522a','#e68a2e'][h%6];
+  if (name.startsWith('PDO') || name.startsWith('mysqli') || name.includes('Repository')) return ['#106c66','#0f606e','#14746a'][h%3];
+  if (mode === 'memory') return ['#6238ae','#7042ba','#54369e','#7a48b2'][h%4];
+  if (internal) return ['#2a56a2','#264c92','#34509a'][h%3];
+  return ['#a23a2e','#a84826','#9a343e','#9c5422','#94402a','#a04e2e'][h%6];
 }
 function render() {
-  const roots = zoomNode ? [zoomNode] : DATA.roots;
+  const roots = zoomNode ? [zoomNode] : ROOTS;
   const total = roots.reduce((s, r) => s + metric(r), 0) || 1;
   const W = Math.max(960, document.getElementById('chart').clientWidth - 26);
   const rowH = 22, gap = 2;
   const rects = [];
   let maxD = 0;
-  function walk(node, depth, x, w) {
-    if (w < 1.5) return;
-    maxD = Math.max(maxD, depth);
-    rects.push({node, depth, x, w});
+  const stack = [];
+  const sortedRoots = [...roots].sort((a,b) => metric(b) - metric(a));
+  let rx = 0;
+  const rootJobs = [];
+  for (const r of sortedRoots) {
+    const rw = (metric(r) / total) * W;
+    if (rw >= 1.5) rootJobs.push({node: r, depth: 0, x: rx, w: rw});
+    rx += rw;
+  }
+  for (let i = rootJobs.length - 1; i >= 0; i--) stack.push(rootJobs[i]);
+  while (stack.length > 0) {
+    const item = stack.pop();
+    const {node, depth, x, w} = item;
+    if (w < 1.5) continue;
+    if (depth > maxD) maxD = depth;
+    rects.push(item);
+    if (!node.children.length) continue;
     const m = metric(node);
     const children = [...node.children].sort((a,b) => metric(b) - metric(a));
     const denom = Math.max(m, children.reduce((s, c) => s + metric(c), 0)) || 1;
     let cx = x;
+    const childJobs = [];
     for (const c of children) {
       const cw = (metric(c) / denom) * w;
-      if (cw >= 1.5) walk(c, depth + 1, cx, cw);
+      if (cw >= 1.5) childJobs.push({node: c, depth: depth + 1, x: cx, w: cw});
       cx += cw;
     }
-  }
-  let rx = 0;
-  for (const r of [...roots].sort((a,b) => metric(b) - metric(a))) {
-    const rw = (metric(r) / total) * W;
-    walk(r, 0, rx, rw);
-    rx += rw;
+    for (let i = childJobs.length - 1; i >= 0; i--) stack.push(childJobs[i]);
   }
   const H = (maxD + 1) * (rowH + gap) + 12;
   const q = query.toLowerCase();
@@ -103,7 +126,6 @@ function render() {
     const fg = hit ? '#0d1117' : '#ffffff';
     const pct = ((metric(r.node) / total) * 100).toFixed(1) + '%';
     const label = r.w > 48 ? `${r.node.name} (${pct})` : '';
-    const esc = s => s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/"/g,'&quot;');
     svgParts.push(`<g class="frame" data-i="${idx}"><rect x="${r.x.toFixed(1)}" y="${y}" width="${Math.max(1,r.w-1).toFixed(1)}" height="${rowH}" rx="3" fill="${fill}"/><clipPath id="c${idx}"><rect x="${r.x.toFixed(1)}" y="${y}" width="${Math.max(1,r.w-6).toFixed(1)}" height="${rowH}"/></clipPath><text x="${(r.x+5).toFixed(1)}" y="${y+15}" fill="${fg}" font-size="11" clip-path="url(#c${idx})">${esc(label)}</text></g>`);
   });
   svgParts.push('</svg>');
@@ -113,14 +135,14 @@ function render() {
     const item = rects[Number(el.dataset.i)];
     el.addEventListener('mouseenter', () => {
       const n = item.node;
-      document.getElementById('details').innerHTML = `<b>${n.name}</b> (${n.loc}) &nbsp;|&nbsp; Incl: <b>${fmtNs(n.inclNs)}</b> &nbsp;|&nbsp; Self: <b>${fmtNs(n.selfNs)}</b> &nbsp;|&nbsp; Incl Mem: <b>${fmtB(n.inclAlloc)}</b> &nbsp;|&nbsp; Calls: <b>${n.calls}</b>`;
+      document.getElementById('details').innerHTML = `<b>${esc(n.name)}</b> (${esc(n.loc)}) &nbsp;|&nbsp; Incl: <b>${fmtNs(n.inclNs)}</b> &nbsp;|&nbsp; Self: <b>${fmtNs(n.selfNs)}</b> &nbsp;|&nbsp; Incl Mem: <b>${fmtB(n.inclAlloc)}</b> &nbsp;|&nbsp; Calls: <b>${n.calls}</b>`;
     });
     el.addEventListener('click', () => { zoomNode = item.node; render(); });
   });
 }
 function renderSql() {
   if (!DATA.sql.length) return;
-  const rows = DATA.sql.map(g => `<tr><td><span class="sev-${g.severity}">${g.severity.toUpperCase()}</span></td><td>${g.count}x</td><td>${fmtNs(g.totalNs)}</td><td>${fmtNs(g.avgNs)}</td><td>${g.callsite}</td><td>${g.sql.replace(/</g,'&lt;')}</td></tr>`).join('');
+  const rows = DATA.sql.map(g => `<tr><td><span class="sev-${esc(g.severity)}">${esc(g.severity.toUpperCase())}</span></td><td>${g.count}x</td><td>${fmtNs(g.totalNs)}</td><td>${fmtNs(g.avgNs)}</td><td>${esc(g.callsite)}</td><td>${esc(g.sql)}</td></tr>`).join('');
   document.getElementById('sql-wrap').innerHTML = `<table><thead><tr><th>Status</th><th>Count</th><th>Total</th><th>Avg</th><th>Callsite</th><th>Normalized SQL</th></tr></thead><tbody>${rows}</tbody></table>`;
 }
 document.getElementById('btn-time').onclick = () => { mode='time'; document.getElementById('btn-time').classList.add('active'); document.getElementById('btn-mem').classList.remove('active'); render(); };

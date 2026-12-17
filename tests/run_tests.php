@@ -738,6 +738,16 @@ PHP);
         'all 5 TUI screens keep Recommendation, Diagnosis, Alloc Δ, Issues badge, and q Quit visible at 80x24',
     );
 
+    // 23. Version string stays in sync across Application.php, ext/php_zendtop.h, and install.sh
+    $appVer = \ZendTop\Cli\Application::VERSION;
+    $hdrContent = (string) file_get_contents($root.'/ext/php_zendtop.h');
+    $instContent = (string) file_get_contents($root.'/install.sh');
+    check(
+        str_contains($hdrContent, '#define PHP_ZENDTOP_VERSION "'.$appVer.'"')
+        && str_contains($instContent, 'VERSION="${ZENDTOP_VERSION:-v'.$appVer.'}"'),
+        "version {$appVer} matches across Application.php, ext/php_zendtop.h, and install.sh",
+    );
+
     echo "\nSummary: {$passed} passed, {$failed} failed.\n";
     exit($failed > 0 ? 1 : 0);
 } finally {

@@ -22,7 +22,7 @@ use ZendTop\Tui\WatchApp;
 
 final class Application
 {
-    public const VERSION = '0.2.0';
+    public const VERSION = '0.2.1';
 
     public function __construct(
         private readonly string $rootDir,

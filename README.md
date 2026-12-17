@@ -205,6 +205,7 @@ Live docs site: https://prateekbhujel.github.io/zendtop/
 - [Getting started](docs/getting-started.md) for Ubuntu, Linux, macOS, and Windows setup (including `PATH` fixes and troubleshooting)
 - [Real-world workflows](docs/workflows.md) for N+1 queries, queue memory spikes, PHPUnit tests, and PR diffs
 - [Production VPS and PHP-FPM guide](docs/production.md) for `zendtop.trigger`, Nginx, Docker/Alpine, and security cleanup
+- [Changelog](CHANGELOG.md) for release history and fixes
 - [llms.txt](https://prateekbhujel.github.io/zendtop/llms.txt) and [skills/zendtop/SKILL.md](https://prateekbhujel.github.io/zendtop/SKILL.md) for coding agents (Claude Code, Codex, Cursor, Antigravity) to profile PHP apps in ~300 tokens via `--summary` and `diff --markdown` instead of scanning dozens of files
 
 ## Tests
