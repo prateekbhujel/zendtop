@@ -113,6 +113,7 @@ document.cookie = "zendtop=; path=/; max-age=0";
 3. When PHP checks observer callbacks, `zendtop_fcall_init` returns `{NULL, NULL}`. Zend marks each function `ZEND_OBSERVER_NONE_OBSERVED` for the rest of that request, so no begin/end hooks fire and no `.ztp` file is written.
 4. Between requests in a PHP-FPM worker, Zend resets the function runtime cache (`zend_reset_internal_run_time_cache` and `map_ptr`), so the next request with a valid `X-ZendTop` header profiles cleanly in the same worker process.
 5. `zendtop.trigger` never reads query strings (`?_zendtop=...`) so your secret token cannot leak into web server access logs.
+6. All `zendtop.*` INI entries (`zendtop.output`, `zendtop.output_dir`, `zendtop.trigger`, `zendtop.all_internals`) are `PHP_INI_SYSTEM` only. A `.user.ini`, `.htaccess`, or `ini_set()` call inside a web directory cannot weaken the trigger or redirect profile output, and generated `.ztp` files are created with mode `0640` on Unix.
 
 ## Docker and Alpine PHP-FPM
 

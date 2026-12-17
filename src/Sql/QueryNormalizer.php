@@ -11,16 +11,29 @@ final class QueryNormalizer
 {
     public static function normalize(string $sql): string
     {
-        $s = trim(preg_replace('/\s+/', ' ', $sql) ?? $sql);
-        // Replace single-quoted and double-quoted string literals
-        $s = preg_replace("/'(?:\\\\.|''|[^'])*'/", '?', $s) ?? $s;
-        $s = preg_replace('/"(?:\\\\.|""|[^"])*"/', '?', $s) ?? $s;
-        // Replace numeric literals (not part of identifiers)
-        $s = preg_replace('/\b\d+(?:\.\d+)?\b/', '?', $s) ?? $s;
+        // Single-pass SQL lexer: preserve double-quoted ("table") and backtick (`table`) identifiers,
+        // replace single-quoted string literals (including E'...', N'...', X'...', B'...'),
+        // hex literals (0x...), and standalone numeric literals with ?.
+        $pattern = '/"(?:""|[^"])*"|`(?:``|[^`])*`|\b[eEnNxXbB]\'(?:\\\\.|\'\'|[^\'])*\'|\'(?:\\\\.|\'\'|[^\'])*\'|\b0[xX][0-9a-fA-F]+\b|\b\d+(?:\.\d+)?(?:[eE][+-]?\d+)?\b|\s+/';
+
+        $s = preg_replace_callback($pattern, static function (array $m): string {
+            $tok = $m[0];
+            $first = $tok[0];
+            if ('"' === $first || '`' === $first) {
+                return $tok;
+            }
+            if ('' === trim($tok)) {
+                return ' ';
+            }
+
+            return '?';
+        }, trim($sql)) ?? trim($sql);
+
+        $s = trim($s);
         // Collapse IN (?, ?, ...) lists into IN (?)
-        $s = preg_replace('/\bIN\s*\(\s*\?(?:\s*,\s*\?)*\s*\)/i', 'IN (?)', $s) ?? $s;
+        $s = preg_replace('/\bIN\s*\(\s*-?\?(?:\s*,\s*-?\?)*\s*\)/i', 'IN (?)', $s) ?? $s;
         // Collapse VALUES (?, ...), (?, ...) multi-row inserts
-        $s = preg_replace('/\bVALUES\s*(\(\s*\?(?:\s*,\s*\?)*\s*\))(?:\s*,\s*\(\s*\?(?:\s*,\s*\?)*\s*\))+/i', 'VALUES $1, ...', $s) ?? $s;
+        $s = preg_replace('/\bVALUES\s*(\(\s*-?\?(?:\s*,\s*-?\?)*\s*\))(?:\s*,\s*\(\s*-?\?(?:\s*,\s*-?\?)*\s*\))+/i', 'VALUES $1, ...', $s) ?? $s;
 
         return $s;
     }

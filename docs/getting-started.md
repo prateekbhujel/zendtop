@@ -16,7 +16,7 @@ Run the installer script:
 curl -fsSL https://raw.githubusercontent.com/prateekbhujel/zendtop/main/install.sh | sh
 ```
 
-The script installs `prateekbhujel/zendtop` via Composer globally, downloads the matching prebuilt `zendtop.so` for your PHP version, and symlinks `zendtop` into `~/.local/bin` or `/usr/local/bin` so you can run `zendtop` from any folder.
+The script downloads the standalone release into `~/.zendtop` (no Composer required) and symlinks `zendtop` into `/usr/local/bin` or `~/.local/bin` so you can run `zendtop` from any folder. On the first run, `zendtop` downloads and SHA-256 verifies the matching prebuilt `zendtop.so` for your PHP version.
 
 Check the installation:
 
@@ -59,7 +59,7 @@ composer global require prateekbhujel/zendtop
 zendtop doctor
 ```
 
-On the first `zendtop run` or `zendtop serve`, `zendtop` detects your PHP version (8.2 to 8.5) and thread safety mode (NTS or TS) and downloads the matching `php_zendtop.dll` into `%LOCALAPPDATA%\zendtop\`. You do not need Visual Studio, `phpize`, `ext-ffi`, or `ext-mbstring` — `php_zendtop.dll` includes native Win32 raw console, UTF-8 box drawing, and resize support out of the box on `cmd.exe`, PowerShell, and Windows Terminal.
+On the first `zendtop run` or `zendtop serve`, `zendtop` detects your PHP version (8.2 to 8.5) and thread safety mode (NTS or TS), downloads the matching `php_zendtop.dll` into `%LOCALAPPDATA%\zendtop\`, and verifies it against the release `SHA256SUMS.txt`. You do not need Visual Studio, `phpize`, `ext-ffi`, or `ext-mbstring`. `php_zendtop.dll` includes native Win32 raw console, UTF-8 box drawing, and resize support out of the box on `cmd.exe`, PowerShell, and Windows Terminal.
 
 ## Your first profile on a real project
 

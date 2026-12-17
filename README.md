@@ -4,13 +4,13 @@
 
 Terminal profiler for PHP 8.2 through 8.6. It hooks into PHP's `zend_observer` C API to record function timings, Zend heap allocations, and PDO/mysqli SQL queries, then renders a call table, flamegraph, N+1 query list, and source view directly in your terminal.
 
-Runs on Linux (glibc and Alpine musl), macOS, and Windows (cmd, PowerShell, and WSL). Uses `ext-terminal` when installed and falls back to POSIX `stty` or Windows Console on stock PHP.
+Runs on Linux (glibc and Alpine musl), macOS, and Windows (cmd, PowerShell, and WSL). Ships with built-in native C terminal input/resize (`zendtop-tty` / `zendtop-win32`), uses `ext-terminal` when installed, and requires no `ext-ffi` or `ext-mbstring`.
 
 ![zendtop demo](demo/zendtop-demo.gif)
 
 ## Install
 
-Linux, Ubuntu, and macOS (installs via Composer and adds `zendtop` to `PATH`):
+Linux, Ubuntu, and macOS (standalone install into `~/.zendtop`, no Composer required):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/prateekbhujel/zendtop/main/install.sh | sh
@@ -35,7 +35,7 @@ composer require --dev prateekbhujel/zendtop
 ./vendor/bin/zendtop run -- php your-script.php
 ```
 
-The first time you run `zendtop`, it downloads the matching prebuilt C extension binary from GitHub Releases (Linux glibc x86_64, Alpine musl x86_64, macOS arm64, Windows x64 NTS and TS), or compiles it locally with `phpize`. You do not need to edit `php.ini` for local use.
+The first time you run `zendtop`, it downloads the matching prebuilt C extension binary from GitHub Releases (Linux glibc x86_64, Alpine musl x86_64, macOS arm64, Windows x64 NTS and TS), verifies it against the release `SHA256SUMS.txt`, or compiles it locally with `phpize`. You do not need to edit `php.ini` for local use.
 
 From source:
 
@@ -121,7 +121,7 @@ Or set the cookie in browser DevTools and reload the slow page:
 document.cookie = "zendtop=replace-with-a-random-secret; path=/";
 ```
 
-Requests without the matching `X-ZendTop` header or `zendtop` cookie fail the constant-time check in `RINIT`. For those requests, `zendtop` returns `{NULL, NULL}` from its observer callback, so PHP skips profiling and writes nothing to disk.
+Requests without the matching `X-ZendTop` header or `zendtop` cookie fail the constant-time check in `RINIT`. For those requests, `zendtop` returns `{NULL, NULL}` from its observer callback, so PHP skips profiling and writes nothing to disk. All `zendtop.*` INI directives are `PHP_INI_SYSTEM`, so `.user.ini`, `.htaccess`, and `ini_set()` cannot override your trigger or output path.
 
 Because `zendtop.trigger` checks once per PHP request (`RINIT` and `RSHUTDOWN`), it works with PHP-FPM, Apache `mod_php`, CGI, `php -S`, and FrankenPHP classic mode. It does not fire per HTTP request inside long-lived worker loops such as Swoole, RoadRunner, or Laravel Octane. Remove old `.ztp` files from `/tmp/zendtop` or disable the `.ini` file when you finish debugging.
 

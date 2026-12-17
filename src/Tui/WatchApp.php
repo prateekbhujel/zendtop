@@ -17,12 +17,12 @@ final class WatchApp
     /** @var array<string, true> */
     private array $seenFiles = [];
 
-    /** @var list<Profile> Newest request first */
+    /** @var list<WatchEntry> Newest request first */
     public array $profiles = [];
 
     public int $cursor = 0;
     public int $scroll = 0;
-    public ?Profile $baseline = null;
+    public ?WatchEntry $baseline = null;
     public ?string $flashMessage = null;
 
     public function __construct(
@@ -82,17 +82,25 @@ final class WatchApp
                     break;
                 }
                 if ('inspect' === $action && isset($this->profiles[$this->cursor])) {
-                    $app = new App($this->driver);
-                    $app->run($this->profiles[$this->cursor], null, AppState::TAB_OVERVIEW, false);
-                    $this->driver->setTitle('zendtop '.$this->modeTitle.' - '.$this->targetLabel);
-                    $clearNext = true;
+                    $profile = $this->loadFullProfile($this->profiles[$this->cursor]);
+                    if (null !== $profile) {
+                        $app = new App($this->driver);
+                        $app->run($profile, null, AppState::TAB_OVERVIEW, false);
+                        unset($profile);
+                        $this->driver->setTitle('zendtop '.$this->modeTitle.' - '.$this->targetLabel);
+                        $clearNext = true;
+                    }
                 } elseif ('diff' === $action && null !== $this->baseline && isset($this->profiles[$this->cursor])) {
-                    $selected = $this->profiles[$this->cursor];
-                    $diff = ProfileDiff::compare($this->baseline, $selected);
-                    $app = new App($this->driver);
-                    $app->run($selected, $diff, AppState::TAB_DIFF, false);
-                    $this->driver->setTitle('zendtop '.$this->modeTitle.' - '.$this->targetLabel);
-                    $clearNext = true;
+                    $baseProfile = $this->loadFullProfile($this->baseline);
+                    $selProfile = null !== $baseProfile ? $this->loadFullProfile($this->profiles[$this->cursor]) : null;
+                    if (null !== $baseProfile && null !== $selProfile) {
+                        $diff = ProfileDiff::compare($baseProfile, $selProfile);
+                        $app = new App($this->driver);
+                        $app->run($selProfile, $diff, AppState::TAB_DIFF, false);
+                        unset($diff, $baseProfile, $selProfile);
+                        $this->driver->setTitle('zendtop '.$this->modeTitle.' - '.$this->targetLabel);
+                        $clearNext = true;
+                    }
                 }
                 $dirty = true;
             }
@@ -102,7 +110,8 @@ final class WatchApp
     }
 
     /**
-     * Scans $watchDir for newly written .ztp files and prepends them newest-first.
+     * Scans $watchDir for newly written .ztp files, extracts lightweight summaries,
+     * and prepends them newest-first without holding full call graphs in memory.
      */
     public function pollDirectory(): int
     {
@@ -112,16 +121,36 @@ final class WatchApp
 
         $files = glob(rtrim($this->watchDir, '/\\').'/*.ztp') ?: [];
         sort($files);
-        $added = 0;
 
+        $unseen = [];
         foreach ($files as $file) {
-            if (isset($this->seenFiles[$file])) {
-                continue;
+            if (!isset($this->seenFiles[$file])) {
+                $unseen[] = $file;
             }
+        }
+        if ([] === $unseen) {
+            return 0;
+        }
+
+        // If a directory already has hundreds/thousands of .ztp files, skip older ones
+        // beyond MAX_ENTRIES without opening or parsing them.
+        if (\count($unseen) > self::MAX_ENTRIES) {
+            $skipCount = \count($unseen) - self::MAX_ENTRIES;
+            for ($i = 0; $i < $skipCount; $i++) {
+                $this->seenFiles[$unseen[$i]] = true;
+            }
+            $unseen = \array_slice($unseen, $skipCount);
+        }
+
+        $added = 0;
+        foreach ($unseen as $file) {
             $this->seenFiles[$file] = true;
             try {
                 $profile = ProfileLoader::loadFile($file);
-                array_unshift($this->profiles, $profile);
+                $entry = WatchEntry::fromProfile($profile);
+                unset($profile);
+
+                array_unshift($this->profiles, $entry);
                 if ($this->cursor > 0) {
                     $this->cursor++;
                 }
@@ -136,6 +165,17 @@ final class WatchApp
         }
 
         return $added;
+    }
+
+    public function loadFullProfile(WatchEntry $entry): ?Profile
+    {
+        try {
+            return ProfileLoader::loadFile($entry->sourcePath);
+        } catch (\Throwable $e) {
+            $this->flashMessage = 'Unable to open profile on disk: '.$e->getMessage();
+
+            return null;
+        }
     }
 
     public function handleKey(string $key): string
@@ -249,7 +289,7 @@ final class WatchApp
             if ($p->peakMemBytes > $maxMem) {
                 $maxMem = $p->peakMemBytes;
             }
-            if ($p->nPlusOneCount() > 0) {
+            if ($p->nPlusOneCount > 0) {
                 $totalN1Reqs++;
             }
         }
@@ -322,7 +362,7 @@ final class WatchApp
                 $method = $p->isHttp() ? $p->httpMethod : 'CLI';
                 $endpoint = $p->isHttp() ? $p->httpUri : $p->displayScript();
 
-                $n1 = $p->nPlusOneCount();
+                $n1 = $p->nPlusOneCount;
                 $issueCell = $n1 > 0
                     ? Ansi::style(Theme::PILL_RED_FG, Theme::PILL_RED_BG, true).sprintf(' N+1 (%d) ', $n1).Ansi::bgRgb($rowBg)
                     : Ansi::style(Theme::PILL_GREEN_FG, Theme::PILL_GREEN_BG, true).'   OK    '.Ansi::bgRgb($rowBg);
@@ -351,13 +391,11 @@ final class WatchApp
         $selProfile = $this->profiles[$this->cursor] ?? null;
         $previewRows = [];
         if (null !== $selProfile) {
-            $diags = $selProfile->diagnostics();
-            $top = $diags[0] ?? null;
             $previewRows[] = ' '.Ansi::style(Theme::TEXT_BRIGHT, Theme::BG, true).Format::truncate($selProfile->displayScript(), $innerW - 32)
                 .'  '.Ansi::style(Theme::MUTED, Theme::BG).sprintf('Calls: %s · SQL: %d (%s)', Format::count($selProfile->totalCalls), $selProfile->totalSql, Format::ns($selProfile->totalSqlNs));
-            if (null !== $top) {
+            if (null !== $selProfile->topFinding) {
                 $previewRows[] = ' '.Ansi::style(Theme::AMBER, Theme::BG, true).'Top finding: '
-                    .Ansi::style(Theme::TEXT, Theme::BG).Format::truncate("[{$top->badge}] {$top->title} ({$top->impact}) · {$top->shortLocation()}", $innerW - 16);
+                    .Ansi::style(Theme::TEXT, Theme::BG).Format::truncate($selProfile->topFinding, $innerW - 16);
             } else {
                 $previewRows[] = ' '.Ansi::style(Theme::GREEN, Theme::BG).'No N+1 queries or major spikes detected in this request.';
             }
@@ -398,14 +436,14 @@ final class WatchApp
      * @param array{0: int, 1: int, 2: int} $borderRgb
      * @return list<string>
      */
-    private function kpiCard(string $title, string $value, string $sub, array $valueRgb, int $width, array $borderRgb = Theme::BORDER): array
+    private function kpiCard(string $label, string $value, string $sub, array $valueRgb, int $width, array $borderRgb = Theme::BORDER): array
     {
-        $innerW = $width - 2;
-        $body = [
-            ' '.Ansi::style($valueRgb, Theme::BG, true).Format::truncate($value, max(6, $innerW - 2)),
-            ' '.Ansi::style(Theme::MUTED, Theme::BG).Format::truncate($sub, max(6, $innerW - 2)),
+        $inner = max(4, $width - 2);
+        $rows = [
+            ' '.Ansi::style($valueRgb, Theme::BG, true).Format::truncate($value, $inner - 1),
+            ' '.Ansi::style(Theme::MUTED, Theme::BG).Format::truncate($sub, $inner - 1),
         ];
 
-        return UiBox::render($title, $body, $width, 4, $borderRgb, null, Theme::BG, Theme::MUTED);
+        return UiBox::render($label, $rows, $width, 4, $borderRgb);
     }
 }

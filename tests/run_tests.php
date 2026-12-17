@@ -346,14 +346,388 @@ PHP;
     $scrollbackSize = WindowsTerminalDriver::parseModeConSize("Lines: 9001\nColumns: 120\n");
     check(null !== $scrollbackSize && 120 === $scrollbackSize['cols'] && 30 === $scrollbackSize['rows'], 'WindowsTerminalDriver clamps classic 9001-line scrollback buffer to sane viewport height');
 
-    [, $ttyFnsOut] = runShell([PHP_BINARY, '-d', 'extension='.$ext, '-r', 'echo (int)(function_exists("zendtop_tty_enter") && function_exists("zendtop_tty_leave") && function_exists("zendtop_tty_size") && function_exists("zendtop_tty_read_key"));']);
-    check('1' === trim($ttyFnsOut), 'zendtop C extension exports native zendtop_tty_* terminal primitives');
+    [, $ttyFnsOut] = runShell([PHP_BINARY, '-d', 'extension='.$ext, '-r', 'echo (int)(function_exists("zendtop_tty_enter") && function_exists("zendtop_tty_leave") && function_exists("zendtop_tty_size") && function_exists("zendtop_tty_read_key") && function_exists("zendtop_discard"));']);
+    check('1' === trim($ttyFnsOut), 'zendtop C extension exports native zendtop_tty_* and zendtop_discard primitives');
+
+    // 12. Regression tests for function pointer reuse (includes, closures, same-line closure, OPcache on/off)
+    $reuseDir = $tmpDir.'/reuse';
+    mkdir($reuseDir, 0777, true);
+    for ($i = 1; $i <= 4; $i++) {
+        file_put_contents($reuseDir."/inc{$i}.php", "<?php\n\$GLOBALS['inc_sum'] = (\$GLOBALS['inc_sum'] ?? 0) + {$i};\n");
+    }
+    $reuseScript = $reuseDir.'/driver.php';
+    file_put_contents($reuseScript, <<<'PHP'
+<?php
+$dir = __DIR__;
+for ($i = 1; $i <= 4; $i++) {
+    include $dir . "/inc{$i}.php";
+}
+
+function makeFastClosure(): Closure {
+    return static function (): int { return 1 + 1; }; // FAST_CLOSURE_LINE
+}
+function makeSlowClosure(): Closure {
+    return static function (): int { usleep(25000); return 2 + 2; }; // SLOW_CLOSURE_LINE
+}
+function parentSameLine(): int { return (static fn(): int => 42)(); }
+function fastH(): int { return 1; }
+function slowH(): int { usleep(15000); return 2; }
+
+$c1 = makeFastClosure();
+$c1();
+unset($c1);
+$c2 = makeSlowClosure();
+$c2();
+unset($c2);
+parentSameLine();
+$t1 = static fn(): int => fastH(); $t2 = static fn(): int => slowH();
+$t1(); unset($t1); $t2(); unset($t2);
+PHP);
+
+    $opcacheModes = [0];
+    if (\extension_loaded('Zend OPcache')) {
+        $opcacheModes[] = 1;
+    }
+    foreach ($opcacheModes as $opMode) {
+        $reuseOut = $tmpDir."/reuse-op{$opMode}.ztp";
+        $cmd = [PHP_BINARY, '-d', 'extension='.$ext, '-d', 'zendtop.trigger=', '-d', "opcache.enable_cli={$opMode}", $reuseScript];
+        [$rcR] = runShell($cmd, ['ZENDTOP_OUT' => $reuseOut]);
+        $pReuse = ProfileLoader::loadFile($reuseOut);
+        $incSeen = [];
+        $slowLine = null;
+        $fastLine = null;
+        $parentFound = false;
+        $sameLineClosureFound = false;
+        $twinLineClosures = 0;
+        foreach ($pReuse->funcs as $fn) {
+            if (preg_match('/^\{main:(inc[1-4]\.php)\}$/', $fn->name, $m)) {
+                $incSeen[$m[1]] = true;
+            }
+            if ($fn->file === realpath($reuseScript) || basename($fn->file) === 'driver.php') {
+                if ('parentSameLine' === $fn->name) {
+                    $parentFound = true;
+                } elseif (str_contains($fn->name, 'closure')) {
+                    if ($fn->line === 8) {
+                        $fastLine = $fn;
+                    } elseif ($fn->line === 11) {
+                        $slowLine = $fn;
+                    } elseif ($fn->line === 13) {
+                        $sameLineClosureFound = true;
+                    } elseif ($fn->line === 24) {
+                        $twinLineClosures++;
+                    }
+                }
+            }
+        }
+        check(
+            0 === $rcR && 4 === \count($incSeen),
+            "all 4 included files stay distinct despite op_array pointer reuse (opcache={$opMode})",
+        );
+        check(
+            null !== $fastLine && null !== $slowLine && $slowLine->inclNs >= 15_000_000 && $fastLine->inclNs < 10_000_000,
+            "slow closure is blamed on its own line, not a reused closure pointer (opcache={$opMode})",
+        );
+        check(
+            $parentFound && $sameLineClosureFound && 2 === $twinLineClosures,
+            "same-line closures stay distinct from parent and from each other (opcache={$opMode})",
+        );
+    }
+
+    // 13. Generator called once counts as 1 call, not 1,001 calls
+    $genScript = $tmpDir.'/gen_test.php';
+    $genOut = $tmpDir.'/gen_test.ztp';
+    file_put_contents($genScript, <<<'PHP'
+<?php
+function genThousand(): Generator {
+    for ($i = 0; $i < 1000; $i++) {
+        yield $i;
+    }
+}
+$sum = 0;
+foreach (genThousand() as $v) {
+    $sum += $v;
+}
+foreach (genThousand() as $v) {
+    $sum += $v;
+}
+echo $sum;
+PHP);
+    [$rcG, $outG] = runShell([PHP_BINARY, '-d', 'extension='.$ext, '-d', 'zendtop.trigger=', $genScript], ['ZENDTOP_OUT' => $genOut]);
+    $pGen = ProfileLoader::loadFile($genOut);
+    $genStat = null;
+    foreach ($pGen->funcs as $fn) {
+        if ('genThousand' === $fn->name) {
+            $genStat = $fn;
+        }
+    }
+    check(0 === $rcG && '999000' === trim($outG) && null !== $genStat && 2 === $genStat->calls, 'generator invoked twice with 1,000 yields each counts as 2 calls (not 2,002)');
+
+    // 14. SQL caller attribution skips vendor/ and wp-includes/ DB wrappers + double-quoted identifiers
+    $sqlAppDir = $tmpDir.'/sql-app';
+    mkdir($sqlAppDir.'/vendor/fake-orm', 0777, true);
+    mkdir($sqlAppDir.'/wp-includes', 0777, true);
+    mkdir($sqlAppDir.'/app', 0777, true);
+    file_put_contents($sqlAppDir.'/vendor/fake-orm/Connection.php', <<<'PHP'
+<?php
+final class FakeOrmConnection {
+    public function __construct(private PDO $pdo) {}
+    public function select(string $sql): array {
+        $stmt = $this->pdo->prepare($sql);
+        $stmt->execute();
+        return $stmt->fetchAll();
+    }
+}
+PHP);
+    file_put_contents($sqlAppDir.'/wp-includes/class-wpdb.php', <<<'PHP'
+<?php
+final class FakeWpdb {
+    public function __construct(private PDO $pdo) {}
+    public function get_results(string $sql): array {
+        return $this->pdo->query($sql)->fetchAll();
+    }
+}
+PHP);
+    file_put_contents($sqlAppDir.'/app/OrderController.php', <<<'PHP'
+<?php
+require __DIR__ . '/../vendor/fake-orm/Connection.php';
+require __DIR__ . '/../wp-includes/class-wpdb.php';
+
+$pdo = new PDO('sqlite::memory:');
+$pdo->exec('CREATE TABLE "users" ("id" INTEGER, "email" TEXT)');
+$pdo->exec('CREATE TABLE "posts" ("id" INTEGER, "user_id" INTEGER)');
+$pdo->exec("INSERT INTO \"users\" VALUES (1, 'secret-user@example.com')");
+$pdo->exec('INSERT INTO "posts" VALUES (10, 1)');
+
+$orm = new FakeOrmConnection($pdo);
+$wpdb = new FakeWpdb($pdo);
+
+function loadDashboard(FakeOrmConnection $orm, FakeWpdb $wpdb): void {
+    for ($i = 1; $i <= 5; $i++) {
+        $orm->select('SELECT * FROM "users" WHERE "users"."id" = ' . $i . " AND \"email\" = 'secret-user@example.com'");
+    }
+    for ($i = 1; $i <= 5; $i++) {
+        $wpdb->get_results('SELECT * FROM "posts" WHERE "posts"."user_id" = ' . $i);
+    }
+}
+loadDashboard($orm, $wpdb);
+PHP);
+    $sqlAppOut = $tmpDir.'/sql-app.ztp';
+    [$rcSql] = runShell([PHP_BINARY, '-d', 'extension='.$ext, '-d', 'zendtop.trigger=', $sqlAppDir.'/app/OrderController.php'], ['ZENDTOP_OUT' => $sqlAppOut]);
+    $pSqlApp = ProfileLoader::loadFile($sqlAppOut);
+    $groupsApp = $pSqlApp->sqlGroups();
+    $usersGroup = null;
+    $postsGroup = null;
+    foreach ($groupsApp as $g) {
+        if (str_contains($g->normalizedSql, '"users"') && str_contains($g->normalizedSql, 'SELECT')) {
+            $usersGroup = $g;
+        }
+        if (str_contains($g->normalizedSql, '"posts"') && str_contains($g->normalizedSql, 'SELECT')) {
+            $postsGroup = $g;
+        }
+    }
+    check(
+        0 === $rcSql
+        && null !== $usersGroup && null !== $postsGroup
+        && 'loadDashboard' === $usersGroup->caller
+        && 'OrderController.php' === basename($usersGroup->file)
+        && 'loadDashboard' === $postsGroup->caller
+        && 'OrderController.php' === basename($postsGroup->file),
+        'SQL caller skips vendor/ and wp-includes/ DB wrappers and blames app/OrderController.php',
+    );
+    check(
+        null !== $usersGroup && null !== $postsGroup
+        && 5 === $usersGroup->count && 5 === $postsGroup->count
+        && $usersGroup->normalizedSql !== $postsGroup->normalizedSql,
+        'QueryNormalizer preserves double-quoted table/column identifiers and keeps "users" and "posts" distinct',
+    );
+
+    // 15. HTML export does NOT leak raw SQL sample values (emails/passwords) and survives 350-deep recursion
+    $htmlNoLeak = HtmlFlamegraphExporter::export($pSqlApp);
+    check(
+        !str_contains($htmlNoLeak, 'secret-user@example.com') && !str_contains($htmlNoLeak, '"sample"'),
+        'HtmlFlamegraphExporter omits raw SQL sample values and never leaks query literals',
+    );
+
+    $deepScript = $tmpDir.'/deep_rec.php';
+    $deepOut = $tmpDir.'/deep_rec.ztp';
+    file_put_contents($deepScript, <<<'PHP'
+<?php
+function deepRec(int $n): int {
+    return $n <= 0 ? 1 : deepRec($n - 1);
+}
+echo deepRec(350);
+PHP);
+    [$rcDeep] = runShell([PHP_BINARY, '-d', 'extension='.$ext, '-d', 'zendtop.trigger=', $deepScript], ['ZENDTOP_OUT' => $deepOut]);
+    $pDeep = ProfileLoader::loadFile($deepOut);
+    $deepHtml = HtmlFlamegraphExporter::export($pDeep);
+    check(0 === $rcDeep && str_contains($deepHtml, '"nodes":[') && str_contains($deepHtml, 'deepRec'), 'HtmlFlamegraphExporter handles 350-deep recursion without stack depth crash');
+
+    // 16. Invalid UTF-8 bytes in SQL do not corrupt the .ztp profile
+    $badUtf8Script = $tmpDir.'/bad_utf8.php';
+    $badUtf8Out = $tmpDir.'/bad_utf8.ztp';
+    file_put_contents($badUtf8Script, <<<'PHP'
+<?php
+$pdo = new PDO('sqlite::memory:');
+$pdo->exec('CREATE TABLE blobs (val BLOB)');
+$bad = "\x80\xff\xc0\xaf\xed\xa0\x80";
+$pdo->exec("INSERT INTO blobs VALUES ('" . $bad . "')");
+PHP);
+    [$rcUtf] = runShell([PHP_BINARY, '-d', 'extension='.$ext, '-d', 'zendtop.trigger=', $badUtf8Script], ['ZENDTOP_OUT' => $badUtf8Out]);
+    $pUtf = ProfileLoader::loadFile($badUtf8Out);
+    $htmlUtf = HtmlFlamegraphExporter::export($pUtf);
+    check(0 === $rcUtf && 2 === $pUtf->totalSql && '' !== $htmlUtf, 'non-UTF-8 binary bytes in SQL produce valid readable .ztp and HTML');
+
+    // 17. Child processes spawned under `zendtop run` (like `php artisan test` -> phpunit) are profiled and merged
+    $childScript = $tmpDir.'/child_worker.php';
+    $parentScript = $tmpDir.'/parent_runner.php';
+    $childMergedOut = $tmpDir.'/child_merged.ztp';
+    file_put_contents($childScript, <<<'PHP'
+<?php
+function childHotWorker(): void {
+    $pdo = new PDO('sqlite::memory:');
+    $pdo->exec('CREATE TABLE items (id INT)');
+    for ($i = 1; $i <= 6; $i++) {
+        $pdo->query('SELECT * FROM items WHERE id = ' . $i)->fetchAll();
+    }
+}
+childHotWorker();
+echo "CHILD_OK\n";
+PHP);
+    file_put_contents($parentScript, "<?php\n\$out = [];\n\$rc = 0;\nexec(escapeshellarg(PHP_BINARY) . ' ' . escapeshellarg(" . var_export($childScript, true) . "), \$out, \$rc);\necho implode(\"\\n\", \$out) . \"\\n\";\nexit(\$rc);\n");
+    [$rcChild, $outChild] = runShell([PHP_BINARY, $bin, 'run', '--summary', '-o', $childMergedOut, '--', PHP_BINARY, $parentScript]);
+    $pChildMerged = ProfileLoader::loadFile($childMergedOut);
+    $foundChildFn = false;
+    foreach ($pChildMerged->funcs as $fn) {
+        if ('childHotWorker' === $fn->name) {
+            $foundChildFn = true;
+        }
+    }
+    check(
+        0 === $rcChild && str_contains($outChild, 'CHILD_OK') && $pChildMerged->processes >= 2 && $foundChildFn && $pChildMerged->nPlusOneCount() >= 1,
+        'CLI `zendtop run` profiles spawned PHP child processes and merges their functions and SQL N+1s',
+    );
+
+    // 18. Security: zendtop.* INI directives are PHP_INI_SYSTEM (cannot be overridden by ini_set / .user.ini)
+    [$rcIni, $outIni] = runShell([
+        PHP_BINARY, '-d', 'extension='.$ext, '-d', 'zendtop.trigger=sys-secret',
+        '-r', '$a = ini_get_all("zendtop"); $r = ini_set("zendtop.trigger", ""); echo json_encode(["ret" => $r, "val" => ini_get("zendtop.trigger"), "acc" => array_map(fn($x) => $x["access"], $a)]);',
+    ]);
+    $iniCheck = json_decode(trim($outIni), true);
+    check(
+        0 === $rcIni
+        && false === ($iniCheck['ret'] ?? true)
+        && 'sys-secret' === ($iniCheck['val'] ?? '')
+        && 4 === ($iniCheck['acc']['zendtop.trigger'] ?? 0)
+        && 4 === ($iniCheck['acc']['zendtop.output'] ?? 0)
+        && 4 === ($iniCheck['acc']['zendtop.output_dir'] ?? 0)
+        && 4 === ($iniCheck['acc']['zendtop.all_internals'] ?? 0),
+        'all zendtop.* INI settings are PHP_INI_SYSTEM (blocking .user.ini and ini_set overrides)',
+    );
+
+    // 19. Security: SHA256SUMS verification accepts valid hash and rejects tampered/missing assets
+    $fakeBytes = str_repeat("ELF-BINARY-PAYLOAD", 300);
+    $goodHash = hash('sha256', $fakeBytes);
+    $sumsDoc = "{$goodHash}  zendtop-php8.4-linux-x86_64.so\n";
+    check(
+        \ZendTop\Cli\Application::verifyAssetChecksum($fakeBytes, $sumsDoc, 'zendtop-php8.4-linux-x86_64.so')
+        && !\ZendTop\Cli\Application::verifyAssetChecksum($fakeBytes.'X', $sumsDoc, 'zendtop-php8.4-linux-x86_64.so')
+        && !\ZendTop\Cli\Application::verifyAssetChecksum($fakeBytes, $sumsDoc, 'other.so'),
+        'prebuilt binary checksum verification validates SHA256SUMS and rejects tampered or missing entries',
+    );
+
+    // 20. `zendtop serve` router handles /admin/ index.php cleanly and skips static .css files
+    $serveDoc = $tmpDir.'/serve-doc';
+    $serveOutDir = $tmpDir.'/serve-profiles';
+    mkdir($serveDoc.'/admin', 0777, true);
+    mkdir($serveOutDir, 0777, true);
+    file_put_contents($serveDoc.'/index.php', "<?php echo 'ROOT-INDEX';");
+    file_put_contents($serveDoc.'/admin/index.php', "<?php echo 'ADMIN-INDEX';");
+    file_put_contents($serveDoc.'/style.css', 'body { color: #333; }');
+    $serveRouter = $serveOutDir.'/.router.php';
+    file_put_contents($serveRouter, \ZendTop\Cli\Application::buildServeRouterCode($serveDoc, $serveDoc.'/index.php'));
+
+    $servePort = random_int(23000, 39000);
+    $serveProc = proc_open(
+        [PHP_BINARY, '-d', 'extension='.$ext, '-d', 'zendtop.output=', '-d', 'zendtop.output_dir='.$serveOutDir, '-d', 'zendtop.trigger=', '-S', "127.0.0.1:{$servePort}", '-t', $serveDoc, $serveRouter],
+        [0 => ['file', $nullDev, 'r'], 1 => ['file', $nullDev, 'w'], 2 => ['file', $nullDev, 'w']],
+        $servePipes,
+        $serveDoc,
+        array_merge(getenv(), ['ZENDTOP_OUT_DIR' => $serveOutDir]),
+    );
+    try {
+        $serveReady = false;
+        for ($try = 0; $try < 40; $try++) {
+            $sock = @fsockopen('127.0.0.1', $servePort, $errno, $errstr, 0.05);
+            if (\is_resource($sock)) {
+                fclose($sock);
+                $serveReady = true;
+                break;
+            }
+            usleep(50_000);
+        }
+        if ($serveReady) {
+            $cssBody = @file_get_contents("http://127.0.0.1:{$servePort}/style.css");
+            usleep(100_000);
+            $afterCssCount = \count(glob($serveOutDir.'/*.ztp') ?: []);
+
+            $adminBody = @file_get_contents("http://127.0.0.1:{$servePort}/admin/");
+            $prettyBody = @file_get_contents("http://127.0.0.1:{$servePort}/orders/123");
+            usleep(120_000);
+            $afterPhpCount = \count(glob($serveOutDir.'/*.ztp') ?: []);
+
+            check('body { color: #333; }' === $cssBody && 0 === $afterCssCount, '`zendtop serve` serves static .css without writing a .ztp profile');
+            check('ADMIN-INDEX' === $adminBody && 'ROOT-INDEX' === $prettyBody && 2 === $afterPhpCount, '`zendtop serve` routes /admin/ to admin/index.php and pretty URLs to root index.php');
+        } else {
+            check(false, '`zendtop serve` router test server booted');
+        }
+    } finally {
+        if (\is_resource($serveProc)) {
+            $st = proc_get_status($serveProc);
+            $pid = (int) ($st['pid'] ?? 0);
+            @proc_terminate($serveProc);
+            if ('Windows' === \PHP_OS_FAMILY && $pid > 0) {
+                @exec('taskkill /F /T /PID '.$pid.' >NUL 2>&1');
+            }
+            @proc_close($serveProc);
+        }
+    }
+
+    // 21. WatchApp stays low-memory when opening a directory with 600 profiles
+    $bulkDir = $tmpDir.'/bulk-watch';
+    mkdir($bulkDir, 0777, true);
+    $sampleZtpBytes = (string) file_get_contents($slowFile);
+    for ($i = 0; $i < 600; $i++) {
+        file_put_contents(sprintf('%s/%04d-req.ztp', $bulkDir, $i), $sampleZtpBytes);
+    }
+    $memBefore = memory_get_usage(false);
+    $bulkWatch = new WatchApp($dummyDriver, $bulkDir, 'watch', $bulkDir, 'hint');
+    $bulkAdded = $bulkWatch->pollDirectory();
+    $memDeltaMb = (memory_get_usage(false) - $memBefore) / (1024 * 1024);
+    $inspected = $bulkWatch->loadFullProfile($bulkWatch->profiles[0]);
+    check(
+        200 === $bulkAdded && 200 === \count($bulkWatch->profiles) && $memDeltaMb < 20.0 && null !== $inspected && $inspected->totalSql > 0,
+        sprintf('WatchApp loads 600-profile dir into 200 lightweight entries (%.2f MB retained) and inspects on demand', $memDeltaMb),
+    );
 
     echo "\nSummary: {$passed} passed, {$failed} failed.\n";
     exit($failed > 0 ? 1 : 0);
 } finally {
-    foreach (glob($tmpDir.'/*') ?: [] as $f) {
-        @unlink($f);
-    }
-    @rmdir($tmpDir);
+    $rmRec = static function (string $dir) use (&$rmRec): void {
+        if (!is_dir($dir)) {
+            return;
+        }
+        foreach (scandir($dir) ?: [] as $entry) {
+            if ('.' === $entry || '..' === $entry) {
+                continue;
+            }
+            $p = $dir.\DIRECTORY_SEPARATOR.$entry;
+            if (is_dir($p) && !is_link($p)) {
+                $rmRec($p);
+            } else {
+                @unlink($p);
+            }
+        }
+        @rmdir($dir);
+    };
+    $rmRec($tmpDir);
 }

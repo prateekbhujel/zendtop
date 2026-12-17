@@ -1,0 +1,74 @@
+<?php
+
+declare(strict_types=1);
+
+namespace ZendTop\Tui;
+
+use ZendTop\Profile\Profile;
+
+/**
+ * Lightweight summary kept in memory for each captured request in WatchApp.
+ * Full call trees and SQL arrays stay on disk in the .ztp file until inspected.
+ */
+final readonly class WatchEntry
+{
+    public function __construct(
+        public string $sourcePath,
+        public string $script,
+        public int $startedAt,
+        public int $wallNs,
+        public int $peakMemBytes,
+        public int $totalCalls,
+        public int $totalSql,
+        public int $totalSqlNs,
+        public string $httpMethod,
+        public string $httpUri,
+        public int $httpStatus,
+        public int $nPlusOneCount,
+        public ?string $topFinding,
+    ) {}
+
+    public static function fromProfile(Profile $p): self
+    {
+        $diags = $p->diagnostics();
+        $top = $diags[0] ?? null;
+        $topFinding = null !== $top
+            ? "[{$top->badge}] {$top->title} ({$top->impact}) · {$top->shortLocation()}"
+            : null;
+
+        return new self(
+            sourcePath: $p->sourcePath,
+            script: $p->script,
+            startedAt: $p->startedAt,
+            wallNs: $p->wallNs,
+            peakMemBytes: $p->peakMemBytes,
+            totalCalls: $p->totalCalls,
+            totalSql: $p->totalSql,
+            totalSqlNs: $p->totalSqlNs,
+            httpMethod: $p->httpMethod,
+            httpUri: $p->httpUri,
+            httpStatus: $p->httpStatus,
+            nPlusOneCount: $p->nPlusOneCount(),
+            topFinding: $topFinding,
+        );
+    }
+
+    public function displayScript(): string
+    {
+        if ('' !== $this->httpMethod && '' !== $this->httpUri) {
+            return $this->httpMethod.' '.$this->httpUri;
+        }
+
+        return '' !== $this->script ? basename($this->script) : basename($this->sourcePath);
+    }
+
+    public function isHttp(): bool
+    {
+        return '' !== $this->httpMethod && '' !== $this->httpUri;
+    }
+
+    public function nPlusOneCount(): int
+    {
+        return $this->nPlusOneCount;
+    }
+}

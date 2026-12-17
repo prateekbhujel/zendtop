@@ -40,6 +40,7 @@ final class Profile
         public readonly string $httpMethod = '',
         public readonly string $httpUri = '',
         public readonly int $httpStatus = 0,
+        public readonly int $processes = 1,
     ) {}
 
     public function totalMetric(string $mode): int

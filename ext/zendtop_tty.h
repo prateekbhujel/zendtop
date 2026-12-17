@@ -531,6 +531,7 @@ static PHP_FUNCTION(zendtop_tty_enter) {
 }
 
 static PHP_FUNCTION(zendtop_tty_leave) {
+    (void)return_value;
     ZEND_PARSE_PARAMETERS_NONE();
     zt_tty_leave_native();
 }
@@ -559,13 +560,5 @@ static PHP_FUNCTION(zendtop_tty_read_key) {
     }
     RETURN_STR(key);
 }
-
-static const zend_function_entry zendtop_functions[] = {
-    PHP_FE(zendtop_tty_enter, arginfo_zendtop_tty_enter)
-    PHP_FE(zendtop_tty_leave, arginfo_zendtop_tty_leave)
-    PHP_FE(zendtop_tty_size, arginfo_zendtop_tty_size)
-    PHP_FE(zendtop_tty_read_key, arginfo_zendtop_tty_read_key)
-    PHP_FE_END
-};
 
 #endif /* ZENDTOP_TTY_H */

@@ -5,18 +5,31 @@ declare(strict_types=1);
 namespace ZendTop\Export;
 
 use ZendTop\Format;
-use ZendTop\Profile\CallNode;
 use ZendTop\Profile\Profile;
 
 final class HtmlFlamegraphExporter
 {
     public static function export(Profile $profile): string
     {
-        $tree = [];
-        foreach ($profile->roots as $r) {
-            $tree[] = self::serializeNode($r);
+        // Emit flat nodes (constant JSON depth = 3) so arbitrarily deep recursion (300+ / 5000+)
+        // never hits PHP's json_encode depth limit or PHP/JS call-stack recursion limits.
+        $nodes = [];
+        foreach ($profile->nodes as $n) {
+            $nodes[] = [
+                'id' => $n->id,
+                'parent' => $n->parentId,
+                'name' => $n->func->name,
+                'loc' => $n->func->shortLocation(),
+                'internal' => $n->func->internal,
+                'calls' => $n->calls,
+                'selfNs' => $n->selfNs,
+                'inclNs' => $n->inclNs,
+                'selfAlloc' => $n->selfAlloc,
+                'inclAlloc' => $n->inclAlloc,
+            ];
         }
 
+        // Only export normalized SQL (never raw SQL literals such as emails, tokens, or passwords).
         $sqlGroups = [];
         foreach ($profile->sqlGroups() as $g) {
             $sqlGroups[] = [
@@ -26,7 +39,6 @@ final class HtmlFlamegraphExporter
                 'avgNs' => $g->avgNs(),
                 'callsite' => $g->shortCallsite(),
                 'sql' => $g->normalizedSql,
-                'sample' => $g->sampleSql,
             ];
         }
 
@@ -41,9 +53,9 @@ final class HtmlFlamegraphExporter
                 'sqlNs' => $profile->totalSqlNs,
                 'nPlusOne' => $profile->nPlusOneCount(),
             ],
-            'roots' => $tree,
+            'nodes' => $nodes,
             'sql' => $sqlGroups,
-        ], \JSON_THROW_ON_ERROR | \JSON_HEX_TAG | \JSON_HEX_AMP);
+        ], \JSON_THROW_ON_ERROR | \JSON_HEX_TAG | \JSON_HEX_AMP | \JSON_INVALID_UTF8_SUBSTITUTE);
 
         $nPlusOne = $profile->nPlusOneCount();
         $template = <<<'HTML'
@@ -103,6 +115,20 @@ final class HtmlFlamegraphExporter
 <div id="sql-wrap"></div>
 <script>
 const DATA = {{PAYLOAD}};
+const esc = s => String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
+const byId = new Map();
+const ROOTS = [];
+for (const n of DATA.nodes) {
+  n.children = [];
+  byId.set(n.id, n);
+}
+for (const n of DATA.nodes) {
+  if (n.parent >= 0 && byId.has(n.parent)) {
+    byId.get(n.parent).children.push(n);
+  } else {
+    ROOTS.push(n);
+  }
+}
 let mode = 'time', zoomNode = null, query = '';
 const fmtNs = n => n >= 1e9 ? (n/1e9).toFixed(2)+'s' : n >= 1e6 ? (n/1e6).toFixed(2)+'ms' : n >= 1e3 ? (n/1e3).toFixed(1)+'us' : n+'ns';
 const fmtB = b => b >= 1048576 ? (b/1048576).toFixed(2)+' MB' : b >= 1024 ? (b/1024).toFixed(1)+' KB' : b+' B';
@@ -110,37 +136,46 @@ const metric = n => mode === 'memory' ? n.inclAlloc : n.inclNs;
 function colorFor(name, internal) {
   let h = 0; for (let i = 0; i < name.length; i++) h = ((h << 5) - h + name.charCodeAt(i)) | 0;
   h = Math.abs(h);
-  if (name.startsWith('PDO') || name.includes('Repository')) return ['#149488','#0d808c','#18a296'][h%3];
+  if (name.startsWith('PDO') || name.startsWith('mysqli') || name.includes('Repository')) return ['#149488','#0d808c','#18a296'][h%3];
   if (mode === 'memory') return ['#7c3aed','#8b5cf6','#6d28d9','#a855f7'][h%4];
   if (internal) return ['#3b82f6','#2563eb','#4f46e5'][h%3];
   return ['#d94638','#e45c2f','#ea762a','#d63e4a','#ca522a','#e68a2e'][h%6];
 }
 function render() {
-  const roots = zoomNode ? [zoomNode] : DATA.roots;
+  const roots = zoomNode ? [zoomNode] : ROOTS;
   const total = roots.reduce((s, r) => s + metric(r), 0) || 1;
   const W = Math.max(960, document.getElementById('chart').clientWidth - 26);
   const rowH = 22, gap = 2;
   const rects = [];
   let maxD = 0;
-  function walk(node, depth, x, w) {
-    if (w < 1.5) return;
-    maxD = Math.max(maxD, depth);
-    rects.push({node, depth, x, w});
+  const stack = [];
+  const sortedRoots = [...roots].sort((a,b) => metric(b) - metric(a));
+  let rx = 0;
+  const rootJobs = [];
+  for (const r of sortedRoots) {
+    const rw = (metric(r) / total) * W;
+    if (rw >= 1.5) rootJobs.push({node: r, depth: 0, x: rx, w: rw});
+    rx += rw;
+  }
+  for (let i = rootJobs.length - 1; i >= 0; i--) stack.push(rootJobs[i]);
+  while (stack.length > 0) {
+    const item = stack.pop();
+    const {node, depth, x, w} = item;
+    if (w < 1.5) continue;
+    if (depth > maxD) maxD = depth;
+    rects.push(item);
+    if (!node.children.length) continue;
     const m = metric(node);
     const children = [...node.children].sort((a,b) => metric(b) - metric(a));
     const denom = Math.max(m, children.reduce((s, c) => s + metric(c), 0)) || 1;
     let cx = x;
+    const childJobs = [];
     for (const c of children) {
       const cw = (metric(c) / denom) * w;
-      if (cw >= 1.5) walk(c, depth + 1, cx, cw);
+      if (cw >= 1.5) childJobs.push({node: c, depth: depth + 1, x: cx, w: cw});
       cx += cw;
     }
-  }
-  let rx = 0;
-  for (const r of [...roots].sort((a,b) => metric(b) - metric(a))) {
-    const rw = (metric(r) / total) * W;
-    walk(r, 0, rx, rw);
-    rx += rw;
+    for (let i = childJobs.length - 1; i >= 0; i--) stack.push(childJobs[i]);
   }
   const H = (maxD + 1) * (rowH + gap) + 12;
   const q = query.toLowerCase();
@@ -152,7 +187,6 @@ function render() {
     const fg = hit ? '#0d1117' : '#ffffff';
     const pct = ((metric(r.node) / total) * 100).toFixed(1) + '%';
     const label = r.w > 48 ? `${r.node.name} (${pct})` : '';
-    const esc = s => s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/"/g,'&quot;');
     svgParts.push(`<g class="frame" data-i="${idx}"><rect x="${r.x.toFixed(1)}" y="${y}" width="${Math.max(1,r.w-1).toFixed(1)}" height="${rowH}" rx="3" fill="${fill}"/><clipPath id="c${idx}"><rect x="${r.x.toFixed(1)}" y="${y}" width="${Math.max(1,r.w-6).toFixed(1)}" height="${rowH}"/></clipPath><text x="${(r.x+5).toFixed(1)}" y="${y+15}" fill="${fg}" font-size="11" clip-path="url(#c${idx})">${esc(label)}</text></g>`);
   });
   svgParts.push('</svg>');
@@ -162,14 +196,14 @@ function render() {
     const item = rects[Number(el.dataset.i)];
     el.addEventListener('mouseenter', () => {
       const n = item.node;
-      document.getElementById('details').innerHTML = `<b>${n.name}</b> (${n.loc}) &nbsp;|&nbsp; Incl: <b>${fmtNs(n.inclNs)}</b> &nbsp;|&nbsp; Self: <b>${fmtNs(n.selfNs)}</b> &nbsp;|&nbsp; Incl Mem: <b>${fmtB(n.inclAlloc)}</b> &nbsp;|&nbsp; Calls: <b>${n.calls}</b>`;
+      document.getElementById('details').innerHTML = `<b>${esc(n.name)}</b> (${esc(n.loc)}) &nbsp;|&nbsp; Incl: <b>${fmtNs(n.inclNs)}</b> &nbsp;|&nbsp; Self: <b>${fmtNs(n.selfNs)}</b> &nbsp;|&nbsp; Incl Mem: <b>${fmtB(n.inclAlloc)}</b> &nbsp;|&nbsp; Calls: <b>${n.calls}</b>`;
     });
     el.addEventListener('click', () => { zoomNode = item.node; render(); });
   });
 }
 function renderSql() {
   if (!DATA.sql.length) return;
-  const rows = DATA.sql.map(g => `<tr><td><span class="sev-${g.severity}">${g.severity.toUpperCase()}</span></td><td>${g.count}x</td><td>${fmtNs(g.totalNs)}</td><td>${fmtNs(g.avgNs)}</td><td>${g.callsite}</td><td>${g.sql.replace(/</g,'&lt;')}</td></tr>`).join('');
+  const rows = DATA.sql.map(g => `<tr><td><span class="sev-${esc(g.severity)}">${esc(g.severity.toUpperCase())}</span></td><td>${g.count}x</td><td>${fmtNs(g.totalNs)}</td><td>${fmtNs(g.avgNs)}</td><td>${esc(g.callsite)}</td><td>${esc(g.sql)}</td></tr>`).join('');
   document.getElementById('sql-wrap').innerHTML = `<table><thead><tr><th>Status</th><th>Count</th><th>Total</th><th>Avg</th><th>Callsite</th><th>Normalized SQL</th></tr></thead><tbody>${rows}</tbody></table>`;
 }
 document.getElementById('btn-time').onclick = () => { mode='time'; document.getElementById('btn-time').classList.add('active'); document.getElementById('btn-mem').classList.remove('active'); render(); };
@@ -191,26 +225,5 @@ HTML;
             '{{N_PLUS_ONE_BADGE}}' => $nPlusOne > 0 ? "<span class=\"badge-red\">N+1: {$nPlusOne}</span>" : '',
             '{{PAYLOAD}}' => $payload,
         ]);
-    }
-
-    /** @return array<string, mixed> */
-    private static function serializeNode(CallNode $node): array
-    {
-        $children = [];
-        foreach ($node->children as $child) {
-            $children[] = self::serializeNode($child);
-        }
-
-        return [
-            'name' => $node->func->name,
-            'loc' => $node->func->shortLocation(),
-            'internal' => $node->func->internal,
-            'calls' => $node->calls,
-            'selfNs' => $node->selfNs,
-            'inclNs' => $node->inclNs,
-            'selfAlloc' => $node->selfAlloc,
-            'inclAlloc' => $node->inclAlloc,
-            'children' => $children,
-        ];
     }
 }

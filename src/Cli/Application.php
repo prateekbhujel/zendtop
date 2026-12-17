@@ -40,7 +40,14 @@ final class Application
                 $env = getenv();
                 unset($env['ZENDTOP_OUT'], $env['ZENDTOP_OUT_DIR'], $env['ZENDTOP_TRIGGER']);
                 $env['ZENDTOP_TUI_REEXEC'] = '1';
-                $reexecCmd = [PHP_BINARY, '-d', 'extension='.$extPath, '-d', 'zendtop.trigger=', ...$argv];
+                $reexecCmd = [
+                    PHP_BINARY,
+                    '-d', 'extension='.$extPath,
+                    '-d', 'zendtop.output=',
+                    '-d', 'zendtop.output_dir=',
+                    '-d', 'zendtop.trigger=',
+                    ...$argv,
+                ];
                 $proc = proc_open($reexecCmd, [0 => \STDIN, 1 => \STDOUT, 2 => \STDERR], $pipes, getcwd() ?: null, $env);
                 if (\is_resource($proc)) {
                     return proc_close($proc);
@@ -130,38 +137,87 @@ final class Application
             return 1;
         }
 
+        $runDir = sys_get_temp_dir().\DIRECTORY_SEPARATOR.'zendtop-run-'.getmypid().'-'.bin2hex(random_bytes(4));
+        $iniDir = $runDir.\DIRECTORY_SEPARATOR.'ini';
+        mkdir($iniDir, 0700, true);
+
         $tempFile = false;
         if (null === $outPath) {
-            $outPath = sys_get_temp_dir().'/zendtop-'.getmypid().'-'.bin2hex(random_bytes(4)).'.ztp';
+            $outPath = $runDir.\DIRECTORY_SEPARATOR.'merged.ztp';
             $tempFile = true;
         }
 
-        $execCmd = $this->injectPhpFlags($cmdTokens, $extPath);
+        // Write a temporary scan-dir INI so BOTH the parent command AND spawned PHP child
+        // processes (e.g. `php artisan test` -> `vendor/bin/phpunit`) inherit zendtop cleanly.
+        $iniLines = [];
+        if (null !== $extPath) {
+            $iniLines[] = 'extension="'.str_replace('"', '', $extPath).'"';
+        }
+        $iniLines[] = 'zendtop.output=""';
+        $iniLines[] = 'zendtop.output_dir="'.str_replace('"', '', $runDir).'"';
+        $iniLines[] = 'zendtop.trigger=""';
+        if ($allInternals) {
+            $iniLines[] = 'zendtop.all_internals=1';
+        }
+        file_put_contents($iniDir.\DIRECTORY_SEPARATOR.'99-zendtop.ini', implode("\n", $iniLines)."\n");
+
+        $usesNoIni = self::hasNoIniFlag($cmdTokens);
+        $execCmd = $this->buildRunCommand($cmdTokens, $usesNoIni ? $extPath : null, $usesNoIni ? $runDir : null, $usesNoIni && $allInternals);
 
         $env = getenv();
-        unset($env['ZENDTOP_TRIGGER']);
-        $env['ZENDTOP_OUT'] = $outPath;
+        unset($env['ZENDTOP_OUT'], $env['ZENDTOP_TRIGGER']);
+        $env['ZENDTOP_OUT_DIR'] = $runDir;
+        $existingScan = $env['PHP_INI_SCAN_DIR'] ?? null;
+        if (\is_string($existingScan) && '' !== $existingScan) {
+            $env['PHP_INI_SCAN_DIR'] = $existingScan.\PATH_SEPARATOR.$iniDir;
+        } else {
+            // Leading PATH_SEPARATOR preserves PHP's compiled-in PHP_CONFIG_FILE_SCAN_DIR
+            $env['PHP_INI_SCAN_DIR'] = \PATH_SEPARATOR.$iniDir;
+        }
         if ($allInternals) {
             $env['ZENDTOP_ALL_INTERNALS'] = '1';
         }
 
-        $descriptors = [0 => \STDIN, 1 => \STDOUT, 2 => \STDERR];
-        $proc = proc_open($execCmd, $descriptors, $pipes, getcwd() ?: null, $env);
-        if (!\is_resource($proc)) {
-            fwrite(\STDERR, "Failed to launch target command.\n");
-
-            return 1;
-        }
-        $exitCode = proc_close($proc);
-
-        if (!is_file($outPath)) {
-            fwrite(\STDERR, "Target finished (exit {$exitCode}) but no profile was written to {$outPath}.\n");
-
-            return $exitCode ?: 1;
-        }
-
         try {
-            $profile = ProfileLoader::loadFile($outPath);
+            $t0 = hrtime(true);
+            $descriptors = [0 => \STDIN, 1 => \STDOUT, 2 => \STDERR];
+            $proc = proc_open($execCmd, $descriptors, $pipes, getcwd() ?: null, $env);
+            if (!\is_resource($proc)) {
+                fwrite(\STDERR, "Failed to launch target command.\n");
+
+                return 1;
+            }
+            $exitCode = proc_close($proc);
+            $cmdWallNs = max(0, hrtime(true) - $t0);
+
+            $captured = glob($runDir.\DIRECTORY_SEPARATOR.'*.ztp') ?: [];
+            sort($captured);
+
+            if ([] === $captured) {
+                fwrite(\STDERR, "Target finished (exit {$exitCode}) but no profile was written.\n");
+
+                return $exitCode ?: 1;
+            }
+
+            if (1 === \count($captured)) {
+                $loadPath = $captured[0];
+                if (!$tempFile) {
+                    if (!@rename($captured[0], $outPath)) {
+                        copy($captured[0], $outPath);
+                    }
+                    $loadPath = $outPath;
+                }
+            } else {
+                $mergedCount = ProfileLoader::mergeFilesToFile($captured, $outPath, $cmdWallNs);
+                if (0 === $mergedCount) {
+                    fwrite(\STDERR, "Target finished (exit {$exitCode}) but captured profiles could not be parsed.\n");
+
+                    return $exitCode ?: 1;
+                }
+                $loadPath = $outPath;
+            }
+
+            $profile = ProfileLoader::loadFile($loadPath);
 
             if (null !== $htmlPath) {
                 file_put_contents($htmlPath, HtmlFlamegraphExporter::export($profile));
@@ -175,9 +231,7 @@ final class Application
                 $app->run($profile, null, $initialTab);
             }
         } finally {
-            if ($tempFile && is_file($outPath)) {
-                @unlink($outPath);
-            }
+            self::removeDirRecursive($runDir);
         }
 
         return $exitCode;
@@ -237,17 +291,7 @@ final class Application
         $tempRouter = null;
         if (null === $router && is_file($docroot.'/index.php')) {
             $tempRouter = $watchDir.'/.router.php';
-            $indexReal = var_export(realpath($docroot.'/index.php') ?: $docroot.'/index.php', true);
-            $docReal = var_export(realpath($docroot) ?: $docroot, true);
-            file_put_contents($tempRouter, <<<PHP
-<?php
-\$uri = urldecode(parse_url(\$_SERVER['REQUEST_URI'] ?? '/', PHP_URL_PATH) ?: '/');
-\$target = {$docReal} . \$uri;
-if ('/' !== \$uri && is_file(\$target)) {
-    return false;
-}
-require {$indexReal};
-PHP);
+            file_put_contents($tempRouter, self::buildServeRouterCode($docroot, $docroot.'/index.php'));
             $router = $tempRouter;
         }
 
@@ -257,7 +301,15 @@ PHP);
             $serverCmd[] = 'extension='.$extPath;
         }
         $serverCmd[] = '-d';
+        $serverCmd[] = 'zendtop.output=';
+        $serverCmd[] = '-d';
+        $serverCmd[] = 'zendtop.output_dir='.$watchDir;
+        $serverCmd[] = '-d';
         $serverCmd[] = 'zendtop.trigger=';
+        if ($allInternals) {
+            $serverCmd[] = '-d';
+            $serverCmd[] = 'zendtop.all_internals=1';
+        }
         $serverCmd[] = '-S';
         $serverCmd[] = "{$host}:{$port}";
         $serverCmd[] = '-t';
@@ -267,7 +319,7 @@ PHP);
         }
 
         $env = getenv();
-        unset($env['ZENDTOP_TRIGGER']);
+        unset($env['ZENDTOP_OUT'], $env['ZENDTOP_TRIGGER']);
         $env['ZENDTOP_OUT_DIR'] = $watchDir;
         if ($allInternals) {
             $env['ZENDTOP_ALL_INTERNALS'] = '1';
@@ -533,10 +585,10 @@ PHP);
         for ($i = 0; $i < $runs; $i++) {
             $rawTimes[] = $this->timeCommand($cmdTokens, getenv());
             $envIdle = getenv();
-            unset($envIdle['ZENDTOP_OUT']);
+            unset($envIdle['ZENDTOP_OUT'], $envIdle['ZENDTOP_OUT_DIR']);
             $idleTimes[] = $this->timeCommand($profCmd, $envIdle);
             $envActive = getenv();
-            unset($envActive['ZENDTOP_TRIGGER']);
+            unset($envActive['ZENDTOP_TRIGGER'], $envActive['ZENDTOP_OUT_DIR']);
             $envActive['ZENDTOP_OUT'] = $tmp;
             $activeTimes[] = $this->timeCommand($profCmd, $envActive);
         }
@@ -657,14 +709,16 @@ TEXT);
             $p->displayScript(),
             $p->phpVersion,
         ));
+        $procSuffix = $p->processes > 1 ? sprintf(' | Procs: %d', $p->processes) : '';
         fwrite(\STDOUT, sprintf(
-            "   Wall: %s | Peak RAM: %s | Calls: %s | SQL: %d (%s) | N+1: %d\n\n",
+            "   Wall: %s | Peak RAM: %s | Calls: %s | SQL: %d (%s) | N+1: %d%s\n\n",
             Format::ns($p->wallNs),
             Format::bytes($p->peakMemBytes),
             Format::count($p->totalCalls),
             $p->totalSql,
             Format::ns($p->totalSqlNs),
             $p->nPlusOneCount(),
+            $procSuffix,
         ));
 
         fwrite(\STDOUT, "Top Hotspots (by Self Time):\n");
@@ -857,11 +911,19 @@ TEXT);
             return null;
         }
 
-        $url = sprintf('https://github.com/prateekbhujel/zendtop/releases/download/v%s/%s', self::VERSION, $asset);
+        $baseUrl = sprintf('https://github.com/prateekbhujel/zendtop/releases/download/v%s', self::VERSION);
+        $url = $baseUrl.'/'.$asset;
         fwrite(\STDERR, "Downloading prebuilt {$asset}...\n");
 
         $bin = self::fetchUrl($url);
         if (null === $bin || \strlen($bin) < 4096 || !self::looksLikeSharedLibrary($bin)) {
+            return null;
+        }
+
+        $sums = self::fetchUrl($baseUrl.'/SHA256SUMS.txt') ?? self::fetchUrl($baseUrl.'/SHA256SUMS');
+        if (null === $sums || !self::verifyAssetChecksum($bin, $sums, $asset)) {
+            fwrite(\STDERR, "Checksum verification failed for {$asset}; refusing to install unverified binary.\n");
+
             return null;
         }
 
@@ -877,6 +939,83 @@ TEXT);
         }
 
         return $dest;
+    }
+
+    public static function parseSha256Sums(string $content, string $asset): ?string
+    {
+        foreach (preg_split('/\r?\n/', $content) ?: [] as $line) {
+            $line = trim($line);
+            if ('' === $line || str_starts_with($line, '#')) {
+                continue;
+            }
+            if (preg_match('/^([0-9a-fA-F]{64})\s+\*?(.+)$/', $line, $m)) {
+                $name = basename(trim($m[2]));
+                if ($name === $asset) {
+                    return strtolower($m[1]);
+                }
+            }
+        }
+
+        return null;
+    }
+
+    public static function verifyAssetChecksum(string $bytes, string $sumsContent, string $asset): bool
+    {
+        $expected = self::parseSha256Sums($sumsContent, $asset);
+        if (null === $expected) {
+            return false;
+        }
+
+        return hash_equals($expected, hash('sha256', $bytes));
+    }
+
+    public static function buildServeRouterCode(string $docroot, string $indexFile): string
+    {
+        $docReal = var_export(realpath($docroot) ?: $docroot, true);
+        $indexReal = var_export(realpath($indexFile) ?: $indexFile, true);
+
+        return <<<PHP
+<?php
+\$docReal = {$docReal};
+\$indexReal = {$indexReal};
+\$uri = rawurldecode((string) (parse_url(\$_SERVER['REQUEST_URI'] ?? '/', PHP_URL_PATH) ?: '/'));
+\$candidate = \$docReal . DIRECTORY_SEPARATOR . ltrim(\$uri, '/');
+\$realTarget = realpath(\$candidate);
+\$insideDocroot = false !== \$realTarget
+    && (\$realTarget === \$docReal || str_starts_with(\$realTarget, \$docReal . DIRECTORY_SEPARATOR));
+
+if (\$insideDocroot) {
+    if (is_file(\$realTarget)) {
+        \$ext = strtolower(pathinfo(\$realTarget, PATHINFO_EXTENSION));
+        if ('php' !== \$ext) {
+            if (function_exists('zendtop_discard')) {
+                zendtop_discard();
+            }
+            return false;
+        }
+        return false;
+    }
+    if (is_dir(\$realTarget) && \$realTarget !== \$docReal) {
+        if (is_file(\$realTarget . DIRECTORY_SEPARATOR . 'index.php')) {
+            if (!str_ends_with(\$uri, '/')) {
+                if (function_exists('zendtop_discard')) {
+                    zendtop_discard();
+                }
+            }
+            return false;
+        }
+        if (is_file(\$realTarget . DIRECTORY_SEPARATOR . 'index.html')) {
+            if (function_exists('zendtop_discard')) {
+                zendtop_discard();
+            }
+            return false;
+        }
+    }
+}
+
+\$_SERVER['SCRIPT_FILENAME'] = \$indexReal;
+require \$indexReal;
+PHP;
     }
 
     private static function fetchUrl(string $url): ?string
@@ -938,8 +1077,49 @@ TEXT);
             $flags[] = 'extension='.$extPath;
         }
         $flags[] = '-d';
+        $flags[] = 'zendtop.output=';
+        $flags[] = '-d';
+        $flags[] = 'zendtop.output_dir=';
+        $flags[] = '-d';
         $flags[] = 'zendtop.trigger=';
 
+        return self::prependPhpFlags($cmd, $flags);
+    }
+
+    /**
+     * @param list<string> $cmd
+     * @return list<string>
+     */
+    private function buildRunCommand(array $cmd, ?string $extPath, ?string $outDir, bool $allInternals): array
+    {
+        $flags = [];
+        if (null !== $extPath) {
+            $flags[] = '-d';
+            $flags[] = 'extension='.$extPath;
+        }
+        if (null !== $outDir) {
+            $flags[] = '-d';
+            $flags[] = 'zendtop.output=';
+            $flags[] = '-d';
+            $flags[] = 'zendtop.output_dir='.$outDir;
+            $flags[] = '-d';
+            $flags[] = 'zendtop.trigger=';
+            if ($allInternals) {
+                $flags[] = '-d';
+                $flags[] = 'zendtop.all_internals=1';
+            }
+        }
+
+        return self::prependPhpFlags($cmd, $flags);
+    }
+
+    /**
+     * @param list<string> $cmd
+     * @param list<string> $flags
+     * @return list<string>
+     */
+    private static function prependPhpFlags(array $cmd, array $flags): array
+    {
         $first = $cmd[0];
         $base = strtolower(basename($first));
         if ('php' === $base || 'php.exe' === $base) {
@@ -950,6 +1130,50 @@ TEXT);
         }
 
         return [PHP_BINARY, ...$flags, ...$cmd];
+    }
+
+    /** @param list<string> $cmd */
+    private static function hasNoIniFlag(array $cmd): bool
+    {
+        $start = 0;
+        $base = strtolower(basename($cmd[0] ?? ''));
+        if ('php' === $base || 'php.exe' === $base || str_starts_with($base, 'php8') || str_starts_with($base, 'php@')) {
+            $start = 1;
+        }
+
+        for ($i = $start, $n = \count($cmd); $i < $n; $i++) {
+            $tok = $cmd[$i];
+            if ('--' === $tok || !str_starts_with($tok, '-')) {
+                break;
+            }
+            if ('-n' === $tok) {
+                return true;
+            }
+            if (\in_array($tok, ['-c', '-d', '-f', '-r', '-B', '-R', '-F', '-E', '-z'], true)) {
+                $i++;
+            }
+        }
+
+        return false;
+    }
+
+    private static function removeDirRecursive(string $dir): void
+    {
+        if (!is_dir($dir)) {
+            return;
+        }
+        foreach (scandir($dir) ?: [] as $entry) {
+            if ('.' === $entry || '..' === $entry) {
+                continue;
+            }
+            $path = $dir.\DIRECTORY_SEPARATOR.$entry;
+            if (is_dir($path) && !is_link($path)) {
+                self::removeDirRecursive($path);
+            } else {
+                @unlink($path);
+            }
+        }
+        @rmdir($dir);
     }
 
     private function parseTab(string $name): int

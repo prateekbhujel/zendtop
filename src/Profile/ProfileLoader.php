@@ -22,7 +22,7 @@ final class ProfileLoader
 
     public static function fromJson(string $json, string $sourcePath = '<memory>'): Profile
     {
-        $data = json_decode($json, true, 512, \JSON_THROW_ON_ERROR);
+        $data = json_decode($json, true, 512, \JSON_THROW_ON_ERROR | \JSON_INVALID_UTF8_SUBSTITUTE);
         if (!\is_array($data) || 1 !== ($data['version'] ?? null)) {
             throw new \RuntimeException(sprintf('Unsupported zendtop profile format in "%s".', $sourcePath));
         }
@@ -103,6 +103,161 @@ final class ProfileLoader
             httpMethod: (string) ($meta['http_method'] ?? ''),
             httpUri: (string) ($meta['http_uri'] ?? ''),
             httpStatus: (int) ($meta['http_status'] ?? 0),
+            processes: max(1, (int) ($meta['processes'] ?? 1)),
         );
+    }
+
+    /**
+     * Merges multiple .ztp profile files (e.g. parent + spawned child PHP processes such as
+     * `php artisan test` -> `vendor/bin/phpunit`) into a single valid v1 .ztp file.
+     *
+     * @param list<string> $paths
+     */
+    public static function mergeFilesToFile(array $paths, string $outPath, int $wallNs = 0): int
+    {
+        $mergedFuncs = [];
+        /** @var array<string, int> $funcKeyToId */
+        $funcKeyToId = [];
+        $mergedNodes = [];
+        $mergedSql = [];
+
+        $primaryMeta = null;
+        $maxWallNs = max(0, $wallNs);
+        $maxPeakMem = 0;
+        $totalCalls = 0;
+        $totalSql = 0;
+        $sqlDropped = 0;
+        $totalSqlNs = 0;
+        $procCount = 0;
+
+        foreach ($paths as $path) {
+            if (!is_file($path) || !is_readable($path)) {
+                continue;
+            }
+            $raw = @file_get_contents($path);
+            if (!\is_string($raw) || '' === $raw) {
+                continue;
+            }
+            try {
+                $data = json_decode($raw, true, 512, \JSON_THROW_ON_ERROR | \JSON_INVALID_UTF8_SUBSTITUTE);
+            } catch (\Throwable) {
+                continue;
+            }
+            if (!\is_array($data) || 1 !== ($data['version'] ?? null)) {
+                continue;
+            }
+
+            $meta = \is_array($data['meta'] ?? null) ? $data['meta'] : [];
+            if (null === $primaryMeta) {
+                $primaryMeta = $meta;
+            }
+
+            $procCount++;
+            $maxWallNs = max($maxWallNs, (int) ($meta['wall_ns'] ?? 0));
+            $maxPeakMem = max($maxPeakMem, (int) ($meta['peak_mem_bytes'] ?? 0));
+            $totalCalls += (int) ($meta['total_calls'] ?? 0);
+            $totalSql += (int) ($meta['total_sql'] ?? 0);
+            $sqlDropped += (int) ($meta['sql_dropped'] ?? 0);
+            $totalSqlNs += (int) ($meta['total_sql_ns'] ?? 0);
+
+            /** @var array<int, int> $localToGlobalFunc */
+            $localToGlobalFunc = [];
+            foreach ($data['funcs'] ?? [] as $f) {
+                $oldId = (int) $f['id'];
+                $name = (string) ($f['name'] ?? '{unknown}');
+                $file = (string) ($f['file'] ?? '');
+                $line = (int) ($f['line'] ?? 0);
+                $internal = (bool) ($f['internal'] ?? false);
+                $key = $name."\0".$file."\0".$line."\0".($internal ? '1' : '0');
+
+                if (!isset($funcKeyToId[$key])) {
+                    $newId = \count($mergedFuncs);
+                    $funcKeyToId[$key] = $newId;
+                    $mergedFuncs[] = [
+                        'id' => $newId,
+                        'name' => $name,
+                        'file' => $file,
+                        'line' => $line,
+                        'internal' => $internal,
+                        'calls' => 0,
+                        'self_ns' => 0,
+                        'incl_ns' => 0,
+                        'self_alloc' => 0,
+                        'incl_alloc' => 0,
+                    ];
+                }
+
+                $gid = $funcKeyToId[$key];
+                $localToGlobalFunc[$oldId] = $gid;
+                $mergedFuncs[$gid]['calls'] += (int) ($f['calls'] ?? 0);
+                $mergedFuncs[$gid]['self_ns'] += (int) ($f['self_ns'] ?? 0);
+                $mergedFuncs[$gid]['incl_ns'] += (int) ($f['incl_ns'] ?? 0);
+                $mergedFuncs[$gid]['self_alloc'] += (int) ($f['self_alloc'] ?? 0);
+                $mergedFuncs[$gid]['incl_alloc'] += (int) ($f['incl_alloc'] ?? 0);
+            }
+
+            /** @var array<int, int> $localToGlobalNode */
+            $localToGlobalNode = [];
+            $nodeBase = \count($mergedNodes);
+            $rawNodes = $data['nodes'] ?? [];
+            foreach ($rawNodes as $idx => $n) {
+                $localToGlobalNode[(int) $n['id']] = $nodeBase + $idx;
+            }
+            foreach ($rawNodes as $idx => $n) {
+                $oldParent = (int) ($n['parent'] ?? -1);
+                $newParent = ($oldParent >= 0 && isset($localToGlobalNode[$oldParent]))
+                    ? $localToGlobalNode[$oldParent]
+                    : -1;
+                $mergedNodes[] = [
+                    'id' => $nodeBase + $idx,
+                    'parent' => $newParent,
+                    'func' => $localToGlobalFunc[(int) ($n['func'] ?? 0)] ?? 0,
+                    'calls' => (int) ($n['calls'] ?? 0),
+                    'self_ns' => (int) ($n['self_ns'] ?? 0),
+                    'incl_ns' => (int) ($n['incl_ns'] ?? 0),
+                    'self_alloc' => (int) ($n['self_alloc'] ?? 0),
+                    'incl_alloc' => (int) ($n['incl_alloc'] ?? 0),
+                ];
+            }
+
+            foreach ($data['sql'] ?? [] as $s) {
+                $mergedSql[] = $s;
+            }
+        }
+
+        if (0 === $procCount) {
+            return 0;
+        }
+
+        $outMeta = [
+            'php_version' => (string) ($primaryMeta['php_version'] ?? PHP_VERSION),
+            'sapi' => (string) ($primaryMeta['sapi'] ?? 'cli'),
+            'script' => (string) ($primaryMeta['script'] ?? ''),
+            'started_at' => (int) ($primaryMeta['started_at'] ?? time()),
+            'wall_ns' => $maxWallNs,
+            'peak_mem_bytes' => $maxPeakMem,
+            'total_calls' => $totalCalls,
+            'total_sql' => $totalSql,
+            'sql_dropped' => $sqlDropped,
+            'total_sql_ns' => $totalSqlNs,
+            'processes' => $procCount,
+        ];
+        if (!empty($primaryMeta['http_method'])) {
+            $outMeta['http_method'] = (string) $primaryMeta['http_method'];
+            $outMeta['http_uri'] = (string) ($primaryMeta['http_uri'] ?? '');
+            $outMeta['http_status'] = (int) ($primaryMeta['http_status'] ?? 200);
+        }
+
+        $json = json_encode([
+            'version' => 1,
+            'meta' => $outMeta,
+            'funcs' => $mergedFuncs,
+            'nodes' => $mergedNodes,
+            'sql' => $mergedSql,
+        ], \JSON_THROW_ON_ERROR | \JSON_INVALID_UTF8_SUBSTITUTE);
+
+        file_put_contents($outPath, $json."\n");
+
+        return $procCount;
     }
 }
