@@ -23,7 +23,7 @@ If neither exists, ask the user before installing, or suggest:
 - Linux / macOS: `curl -fsSL https://raw.githubusercontent.com/prateekbhujel/zendtop/main/install.sh | sh`
 - Per-project (Linux / macOS / Windows): `composer require --dev prateekbhujel/zendtop`
 
-Verify the binary and extension path with `$ZT doctor`.
+On a fresh install, run `$ZT run --summary -- php -r "echo PHP_VERSION, PHP_EOL;"` to fetch the extension. Then verify the path with `$ZT doctor`.
 
 ## 2. Choose the right mode
 

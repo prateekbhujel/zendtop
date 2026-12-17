@@ -155,7 +155,7 @@ jobs:
           cd ext
           call phpize
           call configure --enable-zendtop=shared --with-prefix=${{ steps.setup-php-sdk.outputs.prefix }}
-          nmake
+          nmake || exit /b 1
           if not exist modules mkdir modules
           if exist x64\Release\php_zendtop.dll copy /Y x64\Release\php_zendtop.dll modules\php_zendtop.dll
           if exist x64\Release_TS\php_zendtop.dll copy /Y x64\Release_TS\php_zendtop.dll modules\php_zendtop.dll
@@ -165,7 +165,7 @@ jobs:
           echo extension_dir=ext > "%PHP_PREFIX%\php.ini"
           echo extension=pdo_sqlite >> "%PHP_PREFIX%\php.ini"
           echo extension=mbstring >> "%PHP_PREFIX%\php.ini"
-          "%PHP_PREFIX%\php.exe" tests\run_tests.php
+          "%PHP_PREFIX%\php.exe" tests\run_tests.php || exit /b 1
           if not exist dist mkdir dist
           copy /Y ext\modules\php_zendtop.dll "dist\php_zendtop-php${{ matrix.php }}-win-x64-${{ matrix.ts }}.dll"
 
@@ -197,6 +197,7 @@ jobs:
         run: |
           cd dist
           sha256sum *.so *.dll > SHA256SUMS.txt
+          test "$(wc -l < SHA256SUMS.txt)" -eq 21
           cat SHA256SUMS.txt
 
       - name: Create GitHub Release
@@ -210,36 +211,38 @@ jobs:
             found { print }
           ' CHANGELOG.md > changelog-section.md
 
+          test -s changelog-section.md
           {
-            if [ -s changelog-section.md ]; then
-              cat changelog-section.md
-              echo ""
-            fi
+            cat changelog-section.md
+            echo
+            echo '### Install'
+            echo
+            echo 'Linux and macOS'
+            echo
+            echo '```sh'
+            echo "curl -fsSL https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/${GITHUB_REF_NAME}/install.sh | sh"
+            echo '```'
             cat <<'EOF'
-          ### Prebuilt C extension binaries (verified against `SHA256SUMS.txt`)
-          - Linux glibc x86_64 (PHP 8.2, 8.3, 8.4, 8.5, 8.6)
-          - Alpine Linux musl x86_64 (PHP 8.2, 8.3, 8.4, 8.5)
-          - macOS arm64 (PHP 8.2, 8.3, 8.4, 8.5)
-          - Windows x64 NTS and TS (PHP 8.2, 8.3, 8.4, 8.5)
 
-          ### Install on Linux, Ubuntu, or macOS
-          ```sh
-          curl -fsSL https://raw.githubusercontent.com/prateekbhujel/zendtop/main/install.sh | sh
-          zendtop serve
-          zendtop run -- php your-script.php
-          ```
+          Composer on Windows, Linux and macOS
 
-          ### Install with Composer
           ```sh
-          composer global require prateekbhujel/zendtop
-          # or per-project (Windows / Linux / macOS):
           composer require --dev prateekbhujel/zendtop
           ./vendor/bin/zendtop serve
           ```
+
+          ### Prebuilt extensions
+
+          | Platform | PHP versions |
+          | --- | --- |
+          | Linux x86_64 (glibc) | 8.2 to 8.6 |
+          | Alpine Linux x86_64 (musl) | 8.2 to 8.5 |
+          | macOS arm64 | 8.2 to 8.5 |
+          | Windows x64 (NTS and TS) | 8.2 to 8.5 |
           EOF
           } > release-notes.md
 
-          gh release create "${GITHUB_REF_NAME}" dist/* \
+          gh release create "${GITHUB_REF_NAME}" dist/* --verify-tag \
             --repo "${GITHUB_REPOSITORY}" \
             --title "zendtop ${GITHUB_REF_NAME}" \
             --notes-file release-notes.md

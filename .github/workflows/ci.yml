@@ -10,14 +10,8 @@ on:
       - '.github/workflows/pages.yml'
       - 'README.md'
       - 'llms.txt'
+  # Required checks must also run on documentation pull requests.
   pull_request:
-    paths-ignore:
-      - 'docs/**'
-      - 'skills/**'
-      - 'scripts/build-docs.php'
-      - '.github/workflows/pages.yml'
-      - 'README.md'
-      - 'llms.txt'
 
 jobs:
   unix:

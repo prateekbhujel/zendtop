@@ -4,8 +4,8 @@ This guide covers installing `zendtop` and running your first profile on Ubuntu/
 
 ## Requirements
 
-- PHP 8.2, 8.3, 8.4, 8.5, or 8.6 (64-bit)
-- Composer (or Git + `phpize` if you prefer building from source)
+- 64-bit PHP 8.2 through 8.6 (Windows binaries cover PHP 8.2 through 8.5)
+- `curl` for the standalone installer on Linux and macOS, or Composer for a global or per-project install
 - No `php.ini` edits required for local profiling
 
 ## Install on Ubuntu, Debian, or macOS
@@ -16,11 +16,12 @@ Run the installer script:
 curl -fsSL https://raw.githubusercontent.com/prateekbhujel/zendtop/main/install.sh | sh
 ```
 
-The script downloads the standalone release into `~/.zendtop` (no Composer required) and symlinks `zendtop` into `/usr/local/bin` or `~/.local/bin` so you can run `zendtop` from any folder. On the first run, `zendtop` downloads and SHA-256 verifies the matching prebuilt `zendtop.so` for your PHP version.
+The installer puts `zendtop` in `~/.zendtop` and links it into `/usr/local/bin` or `~/.local/bin`. If the installer prints an `export PATH` command, run it in your shell.
 
-Check the installation:
+Profile a short PHP command to download and verify the matching extension. Then use `doctor` to see its path.
 
 ```sh
+zendtop run --summary -- php -r "echo PHP_VERSION, PHP_EOL;"
 zendtop doctor
 ```
 
@@ -39,6 +40,7 @@ If you do not want to touch `PATH` at all, install per project instead:
 ```sh
 cd /path/to/your-project
 composer require --dev prateekbhujel/zendtop
+./vendor/bin/zendtop run --summary -- php -r "echo PHP_VERSION, PHP_EOL;"
 ./vendor/bin/zendtop doctor
 ```
 
@@ -49,6 +51,7 @@ On Windows (PowerShell or Command Prompt), the simplest path is a per-project de
 ```powershell
 cd C:\path\to\your-project
 composer require --dev prateekbhujel/zendtop
+.\vendor\bin\zendtop.bat run --summary -- php -r "echo PHP_VERSION, PHP_EOL;"
 .\vendor\bin\zendtop.bat doctor
 ```
 
@@ -56,6 +59,7 @@ Or install globally:
 
 ```powershell
 composer global require prateekbhujel/zendtop
+zendtop run --summary -- php -r "echo PHP_VERSION, PHP_EOL;"
 zendtop doctor
 ```
 
