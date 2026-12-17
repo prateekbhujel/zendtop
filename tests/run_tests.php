@@ -648,7 +648,7 @@ PHP);
 
     $servePort = random_int(23000, 39000);
     $serveProc = proc_open(
-        [PHP_BINARY, '-d', 'extension='.$ext, '-d', 'zendtop.output=', '-d', 'zendtop.output_dir='.$serveOutDir, '-d', 'zendtop.trigger=', '-S', "127.0.0.1:{$servePort}", '-t', $serveDoc, $serveRouter],
+        [PHP_BINARY, '-d', 'extension="'.$ext.'"', '-d', 'zendtop.output=', '-d', 'zendtop.output_dir="'.$serveOutDir.'"', '-d', 'zendtop.trigger=', '-S', "127.0.0.1:{$servePort}", '-t', $serveDoc, $serveRouter],
         [0 => ['file', $nullDev, 'r'], 1 => ['file', $nullDev, 'w'], 2 => ['file', $nullDev, 'w']],
         $servePipes,
         $serveDoc,

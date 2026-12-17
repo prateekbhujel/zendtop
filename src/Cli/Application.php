@@ -42,7 +42,7 @@ final class Application
                 $env['ZENDTOP_TUI_REEXEC'] = '1';
                 $reexecCmd = [
                     PHP_BINARY,
-                    '-d', 'extension='.$extPath,
+                    '-d', self::iniSetting('extension', $extPath),
                     '-d', 'zendtop.output=',
                     '-d', 'zendtop.output_dir=',
                     '-d', 'zendtop.trigger=',
@@ -298,12 +298,12 @@ final class Application
         $serverCmd = [PHP_BINARY];
         if (null !== $extPath) {
             $serverCmd[] = '-d';
-            $serverCmd[] = 'extension='.$extPath;
+            $serverCmd[] = self::iniSetting('extension', $extPath);
         }
         $serverCmd[] = '-d';
         $serverCmd[] = 'zendtop.output=';
         $serverCmd[] = '-d';
-        $serverCmd[] = 'zendtop.output_dir='.$watchDir;
+        $serverCmd[] = self::iniSetting('zendtop.output_dir', $watchDir);
         $serverCmd[] = '-d';
         $serverCmd[] = 'zendtop.trigger=';
         if ($allInternals) {
@@ -1074,7 +1074,7 @@ PHP;
         $flags = [];
         if (null !== $extPath) {
             $flags[] = '-d';
-            $flags[] = 'extension='.$extPath;
+            $flags[] = self::iniSetting('extension', $extPath);
         }
         $flags[] = '-d';
         $flags[] = 'zendtop.output=';
@@ -1095,13 +1095,13 @@ PHP;
         $flags = [];
         if (null !== $extPath) {
             $flags[] = '-d';
-            $flags[] = 'extension='.$extPath;
+            $flags[] = self::iniSetting('extension', $extPath);
         }
         if (null !== $outDir) {
             $flags[] = '-d';
             $flags[] = 'zendtop.output=';
             $flags[] = '-d';
-            $flags[] = 'zendtop.output_dir='.$outDir;
+            $flags[] = self::iniSetting('zendtop.output_dir', $outDir);
             $flags[] = '-d';
             $flags[] = 'zendtop.trigger=';
             if ($allInternals) {
@@ -1111,6 +1111,11 @@ PHP;
         }
 
         return self::prependPhpFlags($cmd, $flags);
+    }
+
+    private static function iniSetting(string $key, string $value): string
+    {
+        return $key.'="'.str_replace('"', '', $value).'"';
     }
 
     /**
