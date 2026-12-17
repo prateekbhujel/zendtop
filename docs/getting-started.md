@@ -59,9 +59,7 @@ composer global require prateekbhujel/zendtop
 zendtop doctor
 ```
 
-On the first `zendtop run` or `zendtop serve`, `zendtop` detects your PHP version (8.2 to 8.5) and thread safety mode (NTS or TS) and downloads the matching `php_zendtop.dll` into `%LOCALAPPDATA%\zendtop\`. You do not need Visual Studio or `phpize`.
-
-For single-keypress navigation without pressing Enter on Windows Console, enable `extension=ffi` in `php.ini` (or run inside WSL).
+On the first `zendtop run` or `zendtop serve`, `zendtop` detects your PHP version (8.2 to 8.5) and thread safety mode (NTS or TS) and downloads the matching `php_zendtop.dll` into `%LOCALAPPDATA%\zendtop\`. You do not need Visual Studio, `phpize`, `ext-ffi`, or `ext-mbstring` — `php_zendtop.dll` includes native Win32 raw console, UTF-8 box drawing, and resize support out of the box on `cmd.exe`, PowerShell, and Windows Terminal.
 
 ## Your first profile on a real project
 

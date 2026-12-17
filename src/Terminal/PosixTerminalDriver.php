@@ -7,18 +7,33 @@ namespace ZendTop\Terminal;
 final class PosixTerminalDriver implements TerminalDriver
 {
     private ?string $savedStty = null;
+    private string $sttyTarget = '<&0';
+    private string $inBuf = '';
+    /** @var array{cols: int, rows: int}|null */
+    private ?array $cachedSize = null;
+    private float $lastSizeCheck = 0.0;
 
     public function backendName(): string
     {
-        return 'posix-tty (fallback)';
+        return 'posix-tty';
     }
 
     public function enter(): void
     {
-        $saved = @shell_exec('stty -g < /dev/tty 2>/dev/null');
+        $saved = @shell_exec('stty -g <&0 2>/dev/null');
         if (\is_string($saved) && '' !== trim($saved)) {
+            $this->sttyTarget = '<&0';
             $this->savedStty = trim($saved);
-            @shell_exec('stty -icanon -echo min 0 time 0 < /dev/tty 2>/dev/null');
+        } else {
+            $saved = @shell_exec('stty -g < /dev/tty 2>/dev/null');
+            if (\is_string($saved) && '' !== trim($saved)) {
+                $this->sttyTarget = '< /dev/tty';
+                $this->savedStty = trim($saved);
+            }
+        }
+
+        if (null !== $this->savedStty) {
+            @shell_exec('stty -icanon -echo -isig min 0 time 0 '.$this->sttyTarget.' 2>/dev/null');
         }
         stream_set_blocking(\STDIN, false);
         fwrite(\STDOUT, "\e[?1049h\e[?25l\e[2J\e[H");
@@ -30,21 +45,31 @@ final class PosixTerminalDriver implements TerminalDriver
         fwrite(\STDOUT, "\e[0m\e[?25h\e[?1049l");
         fflush(\STDOUT);
         if (null !== $this->savedStty) {
-            @shell_exec('stty '.escapeshellarg($this->savedStty).' < /dev/tty 2>/dev/null');
+            @shell_exec('stty '.escapeshellarg($this->savedStty).' '.$this->sttyTarget.' 2>/dev/null');
             $this->savedStty = null;
         }
+        $this->inBuf = '';
     }
 
     public function size(): array
     {
-        $out = @shell_exec('stty size < /dev/tty 2>/dev/null');
+        $now = microtime(true);
+        if (null !== $this->cachedSize && ($now - $this->lastSizeCheck) < 0.30) {
+            return $this->cachedSize;
+        }
+        $this->lastSizeCheck = $now;
+
+        $out = @shell_exec('stty size '.$this->sttyTarget.' 2>/dev/null');
+        if ((!\is_string($out) || '' === trim($out)) && '<&0' !== $this->sttyTarget) {
+            $out = @shell_exec('stty size <&0 2>/dev/null');
+        }
         if (\is_string($out) && preg_match('/^(\d+)\s+(\d+)/', trim($out), $m)) {
-            return ['cols' => max(40, (int) $m[2]), 'rows' => max(16, (int) $m[1])];
+            return $this->cachedSize = ['cols' => max(1, (int) $m[2]), 'rows' => max(1, (int) $m[1])];
         }
         $cols = (int) (getenv('COLUMNS') ?: 120);
         $rows = (int) (getenv('LINES') ?: 36);
 
-        return ['cols' => max(40, $cols), 'rows' => max(16, $rows)];
+        return $this->cachedSize = ['cols' => max(1, $cols), 'rows' => max(1, $rows)];
     }
 
     public function supportsTrueColor(): bool
@@ -68,34 +93,109 @@ final class PosixTerminalDriver implements TerminalDriver
 
     public function readKey(float $timeoutSec = 0.05): ?string
     {
+        if ('' === $this->inBuf) {
+            $this->fillBuffer($timeoutSec);
+        }
+
+        while ('' !== $this->inBuf) {
+            $b = $this->inBuf[0];
+
+            if ("\e" === $b) {
+                if (1 === \strlen($this->inBuf)) {
+                    $this->fillBuffer(0.015);
+                }
+                if (1 === \strlen($this->inBuf)) {
+                    $this->inBuf = '';
+
+                    return 'escape';
+                }
+                $b1 = $this->inBuf[1];
+                if ('[' === $b1) {
+                    if (\strlen($this->inBuf) < 3) {
+                        $this->fillBuffer(0.015);
+                    }
+                    $len = \strlen($this->inBuf);
+                    $end = 2;
+                    while ($end < $len && (\ord($this->inBuf[$end]) < 0x40 || \ord($this->inBuf[$end]) > 0x7E)) {
+                        $end++;
+                    }
+                    if ($end < $len) {
+                        $seq = substr($this->inBuf, 0, $end + 1);
+                        $this->inBuf = substr($this->inBuf, $end + 1);
+                        $mapped = match ($seq) {
+                            "\e[A" => 'up',
+                            "\e[B" => 'down',
+                            "\e[C" => 'right',
+                            "\e[D" => 'left',
+                            "\e[H", "\e[1~", "\e[7~" => 'home',
+                            "\e[F", "\e[4~", "\e[8~" => 'end',
+                            "\e[5~" => 'pageup',
+                            "\e[6~" => 'pagedown',
+                            "\e[3~" => 'delete',
+                            "\e[Z" => 'backtab',
+                            default => null,
+                        };
+                        if (null !== $mapped) {
+                            return $mapped;
+                        }
+                        continue;
+                    }
+                } elseif ('O' === $b1) {
+                    if (\strlen($this->inBuf) < 3) {
+                        $this->fillBuffer(0.015);
+                    }
+                    if (\strlen($this->inBuf) >= 3) {
+                        $seq = substr($this->inBuf, 0, 3);
+                        $this->inBuf = substr($this->inBuf, 3);
+                        $mapped = match ($seq) {
+                            "\eOA" => 'up',
+                            "\eOB" => 'down',
+                            "\eOC" => 'right',
+                            "\eOD" => 'left',
+                            "\eOH" => 'home',
+                            "\eOF" => 'end',
+                            default => null,
+                        };
+                        if (null !== $mapped) {
+                            return $mapped;
+                        }
+                        continue;
+                    }
+                }
+                $this->inBuf = substr($this->inBuf, 1);
+
+                return 'escape';
+            }
+
+            $this->inBuf = substr($this->inBuf, 1);
+
+            return match ($b) {
+                "\r", "\n" => 'enter',
+                "\x7f", "\x08" => 'backspace',
+                "\t" => 'tab',
+                default => $b,
+            };
+        }
+
+        return null;
+    }
+
+    private function fillBuffer(float $timeoutSec): void
+    {
         $read = [\STDIN];
         $write = null;
         $except = null;
-        $sec = (int) floor($timeoutSec);
-        $usec = (int) (($timeoutSec - $sec) * 1_000_000);
+        $sec = (int) floor(max(0.0, $timeoutSec));
+        $usec = (int) ((max(0.0, $timeoutSec) - $sec) * 1_000_000);
 
         $ready = @stream_select($read, $write, $except, $sec, $usec);
         if (!$ready) {
-            return null;
+            return;
         }
 
-        $buf = fread(\STDIN, 16);
-        if (false === $buf || '' === $buf) {
-            return null;
+        $chunk = fread(\STDIN, 64);
+        if (\is_string($chunk) && '' !== $chunk) {
+            $this->inBuf .= $chunk;
         }
-
-        return match ($buf) {
-            "\e[A", "\eOA" => 'up',
-            "\e[B", "\eOB" => 'down',
-            "\e[C", "\eOC" => 'right',
-            "\e[D", "\eOD" => 'left',
-            "\e[5~" => 'pageup',
-            "\e[6~" => 'pagedown',
-            "\r", "\n" => 'enter',
-            "\x7f", "\x08" => 'backspace',
-            "\e" => 'escape',
-            "\t" => 'tab',
-            default => $buf[0],
-        };
     }
 }

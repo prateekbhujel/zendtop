@@ -40,6 +40,7 @@ final class WatchApp
 
         try {
             $dirty = true;
+            $clearNext = false;
             $lastSize = $this->driver->size();
             $lastPoll = 0.0;
 
@@ -56,15 +57,23 @@ final class WatchApp
                 if ($size !== $lastSize) {
                     $lastSize = $size;
                     $dirty = true;
+                    $clearNext = true;
                 }
 
                 if ($dirty) {
-                    $this->driver->write($this->renderFrame($size['cols'], $size['rows']));
+                    $this->driver->write($this->renderFrame($size['cols'], $size['rows'], $clearNext));
                     $dirty = false;
+                    $clearNext = false;
                 }
 
                 $key = $this->driver->readKey(0.05);
                 if (null === $key) {
+                    continue;
+                }
+                if ('resize' === $key) {
+                    $lastSize = $this->driver->size();
+                    $dirty = true;
+                    $clearNext = true;
                     continue;
                 }
 
@@ -76,12 +85,14 @@ final class WatchApp
                     $app = new App($this->driver);
                     $app->run($this->profiles[$this->cursor], null, AppState::TAB_OVERVIEW, false);
                     $this->driver->setTitle('zendtop '.$this->modeTitle.' - '.$this->targetLabel);
+                    $clearNext = true;
                 } elseif ('diff' === $action && null !== $this->baseline && isset($this->profiles[$this->cursor])) {
                     $selected = $this->profiles[$this->cursor];
                     $diff = ProfileDiff::compare($this->baseline, $selected);
                     $app = new App($this->driver);
                     $app->run($selected, $diff, AppState::TAB_DIFF, false);
                     $this->driver->setTitle('zendtop '.$this->modeTitle.' - '.$this->targetLabel);
+                    $clearNext = true;
                 }
                 $dirty = true;
             }
@@ -140,6 +151,15 @@ final class WatchApp
             }
         } elseif ('up' === $key || 'k' === $key) {
             $this->cursor = max(0, $this->cursor - 1);
+        } elseif ('pagedown' === $key) {
+            $this->cursor = min(max(0, \count($this->profiles) - 1), $this->cursor + 8);
+        } elseif ('pageup' === $key) {
+            $this->cursor = max(0, $this->cursor - 8);
+        } elseif ('home' === $key) {
+            $this->cursor = 0;
+            $this->scroll = 0;
+        } elseif ('end' === $key) {
+            $this->cursor = max(0, \count($this->profiles) - 1);
         } elseif ('enter' === $key) {
             if (isset($this->profiles[$this->cursor])) {
                 return 'inspect';
@@ -166,12 +186,16 @@ final class WatchApp
         return 'stay';
     }
 
-    public function renderFrame(int $cols, int $rows): string
+    public function renderFrame(int $cols, int $rows, bool $clearScreen = false): string
     {
-        $cols = max(80, $cols);
-        $rows = max(22, $rows);
+        $cols = max(1, $cols);
+        $rows = max(1, $rows);
 
-        $out = "\e[H".Ansi::style(Theme::TEXT, Theme::BG);
+        $out = "\e[?2026h".($clearScreen ? "\e[2J" : '')."\e[H".Ansi::style(Theme::TEXT, Theme::BG);
+        if ($cols < 80 || $rows < 22) {
+            return $out.DashboardRenderer::renderTooSmall($cols, $rows)."\e[J".Ansi::RESET."\e[?2026l";
+        }
+
         $lines = [];
         $lines[] = $this->renderTopBar($cols);
 
@@ -192,7 +216,7 @@ final class WatchApp
             $out .= "\e[{$rowNum};1H".$line."\e[K";
         }
 
-        return $out.Ansi::RESET;
+        return $out."\e[J".Ansi::RESET."\e[?2026l";
     }
 
     private function renderTopBar(int $cols): string
@@ -243,11 +267,12 @@ final class WatchApp
 
         // 2. Main Live Requests Table + Bottom Selected Preview
         $previewH = 5;
-        $tableH = max(8, $height - 4 - $previewH);
+        $tableH = max(6, $height - 4 - $previewH);
         $listH = max(2, $tableH - 3);
         $innerW = $cols - 2;
 
         $this->cursor = $count > 0 ? max(0, min($this->cursor, $count - 1)) : 0;
+        $this->scroll = max(0, min($this->scroll, max(0, $count - $listH)));
         if ($this->cursor < $this->scroll) {
             $this->scroll = $this->cursor;
         } elseif ($this->cursor >= $this->scroll + $listH) {

@@ -66,18 +66,41 @@ final class Format
         return number_format($n);
     }
 
+    public static function strLen(string $s): int
+    {
+        if (\function_exists('mb_strlen')) {
+            return mb_strlen($s, 'UTF-8');
+        }
+        $n = @preg_match_all('/./us', $s);
+
+        return false !== $n ? $n : \strlen($s);
+    }
+
+    public static function strSub(string $s, int $start, ?int $length = null): string
+    {
+        if (\function_exists('mb_substr')) {
+            return mb_substr($s, $start, $length, 'UTF-8');
+        }
+        $chars = @preg_split('//u', $s, -1, \PREG_SPLIT_NO_EMPTY);
+        if (!\is_array($chars)) {
+            return null === $length ? substr($s, $start) : substr($s, $start, $length);
+        }
+
+        return implode('', \array_slice($chars, $start, $length));
+    }
+
     public static function truncate(string $s, int $max): string
     {
         if ($max <= 0) {
             return '';
         }
-        if (mb_strlen($s) <= $max) {
+        if (self::strLen($s) <= $max) {
             return $s;
         }
         if ($max <= 1) {
-            return mb_substr($s, 0, $max);
+            return self::strSub($s, 0, $max);
         }
 
-        return mb_substr($s, 0, $max - 1).'…';
+        return self::strSub($s, 0, $max - 1).'…';
     }
 }

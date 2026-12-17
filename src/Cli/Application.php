@@ -15,6 +15,7 @@ use ZendTop\Terminal\NativeTerminalDriver;
 use ZendTop\Terminal\PosixTerminalDriver;
 use ZendTop\Terminal\TerminalDriver;
 use ZendTop\Terminal\WindowsTerminalDriver;
+use ZendTop\Terminal\ZendTopTerminalDriver;
 use ZendTop\Tui\App;
 use ZendTop\Tui\AppState;
 use ZendTop\Tui\WatchApp;
@@ -32,6 +33,20 @@ final class Application
     {
         $cmd = $argv[1] ?? 'help';
         $args = \array_slice($argv, 2);
+
+        if ($this->shouldReexecForNativeTty($cmd, $args)) {
+            $extPath = $this->ensureExtensionPath();
+            if (null !== $extPath) {
+                $env = getenv();
+                unset($env['ZENDTOP_OUT'], $env['ZENDTOP_OUT_DIR'], $env['ZENDTOP_TRIGGER']);
+                $env['ZENDTOP_TUI_REEXEC'] = '1';
+                $reexecCmd = [PHP_BINARY, '-d', 'extension='.$extPath, '-d', 'zendtop.trigger=', ...$argv];
+                $proc = proc_open($reexecCmd, [0 => \STDIN, 1 => \STDOUT, 2 => \STDERR], $pipes, getcwd() ?: null, $env);
+                if (\is_resource($proc)) {
+                    return proc_close($proc);
+                }
+            }
+        }
 
         return match ($cmd) {
             'run' => $this->cmdRun($args),
@@ -107,7 +122,7 @@ final class Application
             return 2;
         }
 
-        $preloaded = \extension_loaded('zendtop');
+        $preloaded = $this->isPreloadedGlobally();
         $extPath = $preloaded ? null : $this->ensureExtensionPath();
         if (!$preloaded && null === $extPath) {
             fwrite(\STDERR, "zendtop.so not found and could not be downloaded or built. Run `zendtop build`.\n");
@@ -208,7 +223,7 @@ final class Application
             return 2;
         }
 
-        $preloaded = \extension_loaded('zendtop');
+        $preloaded = $this->isPreloadedGlobally();
         $extPath = $preloaded ? null : $this->ensureExtensionPath();
         if (!$preloaded && null === $extPath) {
             fwrite(\STDERR, "zendtop extension not found and could not be downloaded or built. Run `zendtop build`.\n");
@@ -321,7 +336,12 @@ PHP);
             return 0;
         } finally {
             if (\is_resource($proc)) {
+                $st = proc_get_status($proc);
+                $pid = (int) ($st['pid'] ?? 0);
                 @proc_terminate($proc);
+                if ('Windows' === \PHP_OS_FAMILY && $pid > 0) {
+                    @exec('taskkill /F /T /PID '.$pid.' >NUL 2>&1');
+                }
                 @proc_close($proc);
             }
             foreach (scandir($watchDir) ?: [] as $entry) {
@@ -557,11 +577,15 @@ PHP);
 
     private function cmdDoctor(): int
     {
-        $extPath = \extension_loaded('zendtop') ? 'loaded via php.ini' : $this->resolveExtensionPath();
+        $extPath = $this->isPreloadedGlobally() ? 'loaded via php.ini' : $this->resolveExtensionPath();
         $hasTerm = NativeTerminalDriver::isAvailable();
-        $tuiLabel = $hasTerm
-            ? 'ext-terminal (Io\\Terminal native C)'
-            : ('Windows' === \PHP_OS_FAMILY ? 'windows-con (enable ext-ffi or ext-terminal for raw keys)' : 'posix-tty (install ext-terminal for native raw/events)');
+        $hasNativeTty = ZendTopTerminalDriver::isAvailable();
+        $tuiLabel = match (true) {
+            $hasTerm => 'ext-terminal (Io\\Terminal native C)',
+            $hasNativeTty => ('Windows' === \PHP_OS_FAMILY ? 'zendtop-win32 (built-in native Win32 console)' : 'zendtop-tty (built-in native C tty)'),
+            null !== $extPath => ('Windows' === \PHP_OS_FAMILY ? 'zendtop-win32 (built-in native Win32 console on TUI launch)' : 'zendtop-tty (built-in native C tty on TUI launch)'),
+            default => ('Windows' === \PHP_OS_FAMILY ? 'windows-con (native Win32 console auto-enabled once extension downloads)' : 'posix-tty (native C tty auto-enabled once extension downloads)'),
+        };
 
         fwrite(\STDOUT, "zendtop v".self::VERSION." doctor\n");
         fwrite(\STDOUT, "  PHP version    : ".PHP_VERSION." (".PHP_SAPI.")\n");
@@ -684,11 +708,38 @@ TEXT);
         if (NativeTerminalDriver::isAvailable()) {
             return new NativeTerminalDriver();
         }
+        if (ZendTopTerminalDriver::isAvailable()) {
+            return new ZendTopTerminalDriver();
+        }
         if ('Windows' === \PHP_OS_FAMILY) {
             return new WindowsTerminalDriver();
         }
 
         return new PosixTerminalDriver();
+    }
+
+    private function isPreloadedGlobally(): bool
+    {
+        return \extension_loaded('zendtop') && '1' !== getenv('ZENDTOP_TUI_REEXEC');
+    }
+
+    /** @param list<string> $args */
+    private function shouldReexecForNativeTty(string $cmd, array $args): bool
+    {
+        if ('1' === getenv('ZENDTOP_TUI_REEXEC') || '1' === getenv('ZENDTOP_NO_REEXEC')) {
+            return false;
+        }
+        if (NativeTerminalDriver::isAvailable() || ZendTopTerminalDriver::isAvailable()) {
+            return false;
+        }
+        if (!\in_array($cmd, ['run', 'serve', 'watch', 'view', 'diff'], true)) {
+            return false;
+        }
+        if (\in_array('--summary', $args, true) || \in_array('--markdown', $args, true) || \in_array('--md', $args, true)) {
+            return false;
+        }
+
+        return stream_isatty(\STDIN) && stream_isatty(\STDOUT);
     }
 
     public function resolveExtensionPath(): ?string

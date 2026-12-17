@@ -42,14 +42,14 @@ final class UiBox
 
         $rightPlainLen = null !== $rightTitleAnsi
             ? Ansi::visibleLen($rightTitleAnsi)
-            : (null !== $rightTitle ? mb_strlen($rightTitle) + 2 : 0);
+            : (null !== $rightTitle ? Format::strLen($rightTitle) + 2 : 0);
 
         $maxTitleW = max(4, $width - 5 - ($rightPlainLen > 0 ? $rightPlainLen + 2 : 0));
         $clippedTitle = Format::truncate($title, $maxTitleW);
 
         if ('' !== $clippedTitle) {
             $top .= Ansi::style($titleRgb, Theme::BG, true).' '.$clippedTitle.' ';
-            $used += mb_strlen($clippedTitle) + 2;
+            $used += Format::strLen($clippedTitle) + 2;
         }
 
         $rightBlock = '';
@@ -57,9 +57,9 @@ final class UiBox
         if (null !== $rightTitleAnsi && $rightPlainLen + $used + 5 <= $width) {
             $rightBlock = ' '.$rightTitleAnsi.$border.' ─╮';
             $rightBlockLen = $rightPlainLen + 4;
-        } elseif (null !== $rightTitle && '' !== $rightTitle && mb_strlen($rightTitle) + $used + 5 <= $width) {
+        } elseif (null !== $rightTitle && '' !== $rightTitle && Format::strLen($rightTitle) + $used + 5 <= $width) {
             $rightBlock = Ansi::style(Theme::MUTED, Theme::BG).' '.$rightTitle.' '.$border.'─╮';
-            $rightBlockLen = mb_strlen($rightTitle) + 4;
+            $rightBlockLen = Format::strLen($rightTitle) + 4;
         } else {
             $rightBlock = $border.'╮';
             $rightBlockLen = 1;
@@ -94,7 +94,7 @@ final class UiBox
     {
         $rule = Ansi::style(Theme::BORDER, $bg);
         $lbl = Format::truncate($label, max(4, $innerW - 6));
-        $used = 2 + mb_strlen($lbl) + 2;
+        $used = 2 + Format::strLen($lbl) + 2;
         $tail = max(0, $innerW - $used);
 
         return $rule.'──'.Ansi::style(Theme::MUTED, $bg, true).' '.$lbl.' '.$rule.str_repeat('─', $tail);

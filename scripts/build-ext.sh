@@ -11,7 +11,7 @@ mkdir -p "${OUT_DIR}"
 BUILD_DIR="$(mktemp -d "${TMPDIR:-/tmp}/zendtop-build.XXXXXX")"
 trap 'rm -rf "${BUILD_DIR}"' EXIT
 
-cp "${EXT_SRC}/config.m4" "${EXT_SRC}/php_zendtop.h" "${EXT_SRC}/zendtop.c" "${BUILD_DIR}/"
+cp "${EXT_SRC}/config.m4" "${EXT_SRC}/"*.h "${EXT_SRC}/"*.c "${BUILD_DIR}/"
 
 JOBS="$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 2)"
 

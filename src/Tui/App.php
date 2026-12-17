@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace ZendTop\Tui;
 
 use ZendTop\Export\HtmlFlamegraphExporter;
+use ZendTop\Format;
 use ZendTop\Profile\Diagnostic;
 use ZendTop\Profile\FunctionStat;
 use ZendTop\Profile\Profile;
@@ -28,6 +29,7 @@ final class App
 
         try {
             $dirty = true;
+            $clearNext = !$manageTerminal;
             $lastSize = $this->driver->size();
 
             while (true) {
@@ -35,15 +37,23 @@ final class App
                 if ($size !== $lastSize) {
                     $lastSize = $size;
                     $dirty = true;
+                    $clearNext = true;
                 }
 
                 if ($dirty) {
-                    $this->driver->write(DashboardRenderer::renderFrame($state, $size['cols'], $size['rows']));
+                    $this->driver->write(DashboardRenderer::renderFrame($state, $size['cols'], $size['rows'], $clearNext));
                     $dirty = false;
+                    $clearNext = false;
                 }
 
                 $key = $this->driver->readKey(0.05);
                 if (null === $key) {
+                    continue;
+                }
+                if ('resize' === $key) {
+                    $lastSize = $this->driver->size();
+                    $dirty = true;
+                    $clearNext = true;
                     continue;
                 }
 
@@ -67,6 +77,7 @@ final class App
             if ('escape' === $key) {
                 $state->searching = false;
                 $state->searchQuery = '';
+                $this->resetListScroll($state);
 
                 return true;
             }
@@ -76,12 +87,14 @@ final class App
                 return true;
             }
             if ('backspace' === $key) {
-                $state->searchQuery = mb_substr($state->searchQuery, 0, max(0, mb_strlen($state->searchQuery) - 1));
+                $state->searchQuery = Format::strSub($state->searchQuery, 0, max(0, Format::strLen($state->searchQuery) - 1));
+                $this->resetListScroll($state);
 
                 return true;
             }
             if (1 === \strlen($key) && \ord($key) >= 32 && \ord($key) < 127) {
                 $state->searchQuery .= $key;
+                $this->resetListScroll($state);
             }
 
             return true;
@@ -123,6 +136,12 @@ final class App
 
             return true;
         }
+        if ('backtab' === $key) {
+            $maxTab = null !== $state->diff ? AppState::TAB_DIFF : AppState::TAB_SQL;
+            $state->tab = 1 === $state->tab ? $maxTab : $state->tab - 1;
+
+            return true;
+        }
 
         if ('m' === $key && AppState::TAB_FLAME === $state->tab) {
             $state->toggleMetricMode();
@@ -144,8 +163,12 @@ final class App
         }
 
         if ('e' === $key) {
-            $outPath = getcwd().'/zendtop-flamegraph.html';
-            file_put_contents($outPath, HtmlFlamegraphExporter::export($state->profile));
+            $html = HtmlFlamegraphExporter::export($state->profile);
+            $outPath = (getcwd() ?: sys_get_temp_dir()).\DIRECTORY_SEPARATOR.'zendtop-flamegraph.html';
+            if (false === @file_put_contents($outPath, $html)) {
+                $outPath = sys_get_temp_dir().\DIRECTORY_SEPARATOR.'zendtop-flamegraph-'.getmypid().'.html';
+                @file_put_contents($outPath, $html);
+            }
             $state->flashMessage = 'Exported HTML flamegraph -> '.$outPath;
 
             return true;
@@ -164,8 +187,18 @@ final class App
                 $state->sqlCursor++;
             } elseif ('up' === $key || 'k' === $key) {
                 $state->sqlCursor = max(0, $state->sqlCursor - 1);
+            } elseif ('pagedown' === $key) {
+                $state->sqlCursor += 8;
+            } elseif ('pageup' === $key) {
+                $state->sqlCursor = max(0, $state->sqlCursor - 8);
+            } elseif ('home' === $key) {
+                $state->sqlCursor = 0;
+                $state->sqlScroll = 0;
+            } elseif ('end' === $key) {
+                $state->sqlCursor = PHP_INT_MAX;
             } elseif ('escape' === $key) {
                 $state->searchQuery = '';
+                $this->resetListScroll($state);
             }
 
             return true;
@@ -176,12 +209,32 @@ final class App
                 $state->diffCursor++;
             } elseif ('up' === $key || 'k' === $key) {
                 $state->diffCursor = max(0, $state->diffCursor - 1);
+            } elseif ('pagedown' === $key) {
+                $state->diffCursor += 8;
+            } elseif ('pageup' === $key) {
+                $state->diffCursor = max(0, $state->diffCursor - 8);
+            } elseif ('home' === $key) {
+                $state->diffCursor = 0;
+                $state->diffScroll = 0;
+            } elseif ('end' === $key) {
+                $state->diffCursor = PHP_INT_MAX;
             } elseif ('escape' === $key) {
                 $state->searchQuery = '';
+                $this->resetListScroll($state);
             }
         }
 
         return true;
+    }
+
+    private function resetListScroll(AppState $state): void
+    {
+        $state->overviewCursor = 0;
+        $state->overviewFuncScroll = 0;
+        $state->sqlCursor = 0;
+        $state->sqlScroll = 0;
+        $state->diffCursor = 0;
+        $state->diffScroll = 0;
     }
 
     private function handleOverviewKey(AppState $state, string $key): bool
@@ -194,8 +247,14 @@ final class App
             $state->overviewCursor += 8;
         } elseif ('pageup' === $key) {
             $state->overviewCursor = max(0, $state->overviewCursor - 8);
+        } elseif ('home' === $key) {
+            $state->overviewCursor = 0;
+            $state->overviewFuncScroll = 0;
+        } elseif ('end' === $key) {
+            $state->overviewCursor = PHP_INT_MAX;
         } elseif ('escape' === $key) {
             $state->searchQuery = '';
+            $this->resetListScroll($state);
         } elseif ('enter' === $key) {
             $p = $state->profile;
             $query = strtolower($state->searchQuery);

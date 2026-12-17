@@ -10,6 +10,7 @@
 #include "zend_exceptions.h"
 #include "zend_fibers.h"
 #include "php_zendtop.h"
+#include "zendtop_tty.h"
 
 #include <stdint.h>
 #include <stdbool.h>
@@ -25,8 +26,12 @@
 #elif defined(PHP_WIN32)
 #include <windows.h>
 #include <process.h>
+#ifndef strcasecmp
 #define strcasecmp _stricmp
+#endif
+#ifndef getpid
 #define getpid _getpid
+#endif
 #else
 #include <strings.h>
 #include <unistd.h>
@@ -837,9 +842,16 @@ static void zt_flush_profile(void) {
         http_status = 200;
     }
 
+    const char *runtime_php_ver = PHP_VERSION;
+    zval *php_ver_const = zend_get_constant_str("PHP_VERSION", sizeof("PHP_VERSION") - 1);
+    if (php_ver_const && Z_TYPE_P(php_ver_const) == IS_STRING) {
+        runtime_php_ver = Z_STRVAL_P(php_ver_const);
+    }
+
     fprintf(fp, "{\"version\":1,\"meta\":{");
-    fprintf(fp, "\"php_version\":\"%s\",", PHP_VERSION);
-    fprintf(fp, "\"sapi\":");
+    fprintf(fp, "\"php_version\":");
+    zt_json_write_escaped(fp, runtime_php_ver);
+    fprintf(fp, ",\"sapi\":");
     zt_json_write_escaped(fp, sapi_module.name ? sapi_module.name : "unknown");
     fprintf(fp, ",\"script\":");
     zt_json_write_escaped(fp, script_name);
@@ -1136,6 +1148,7 @@ static PHP_RINIT_FUNCTION(zendtop) {
 static PHP_RSHUTDOWN_FUNCTION(zendtop) {
     (void)type;
     (void)module_number;
+    zt_tty_leave_native();
     if (ZTG(active)) {
         ZTG(active) = false;
         zt_flush_profile();
@@ -1157,7 +1170,7 @@ static PHP_MINFO_FUNCTION(zendtop) {
 zend_module_entry zendtop_module_entry = {
     STANDARD_MODULE_HEADER,
     "zendtop",
-    NULL,
+    zendtop_functions,
     PHP_MINIT(zendtop),
     PHP_MSHUTDOWN(zendtop),
     PHP_RINIT(zendtop),

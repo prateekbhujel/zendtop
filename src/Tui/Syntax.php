@@ -51,7 +51,7 @@ final class Syntax
                 $out .= Ansi::style([165, 214, 167], $bg).$tok;
             } elseif (str_starts_with($tok, '$')) {
                 $out .= Ansi::style([121, 192, 255], $bg).$tok;
-            } elseif (ctype_digit($tok[0])) {
+            } elseif ($tok[0] >= '0' && $tok[0] <= '9') {
                 $out .= Ansi::style(Theme::AMBER, $bg).$tok;
             } elseif (isset(self::PHP_KEYWORDS[$tok])) {
                 $out .= Ansi::style(Theme::PURPLE, $bg).$tok;

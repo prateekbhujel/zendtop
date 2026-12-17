@@ -13,12 +13,16 @@ use ZendTop\Profile\SqlGroup;
 
 final class DashboardRenderer
 {
-    public static function renderFrame(AppState $state, int $cols, int $rows): string
+    public static function renderFrame(AppState $state, int $cols, int $rows, bool $clearScreen = false): string
     {
-        $cols = max(80, $cols);
-        $rows = max(22, $rows);
+        $cols = max(1, $cols);
+        $rows = max(1, $rows);
 
-        $out = "\e[H".Ansi::style(Theme::TEXT, Theme::BG);
+        $out = "\e[?2026h".($clearScreen ? "\e[2J" : '')."\e[H".Ansi::style(Theme::TEXT, Theme::BG);
+        if ($cols < 80 || $rows < 22) {
+            return $out.self::renderTooSmall($cols, $rows)."\e[J".Ansi::RESET."\e[?2026l";
+        }
+
         $lines = [];
 
         // Row 1: Unified top navigation bar
@@ -49,7 +53,30 @@ final class DashboardRenderer
             $out .= "\e[{$rowNum};1H".$line."\e[K";
         }
 
-        return $out.Ansi::RESET;
+        return $out."\e[J".Ansi::RESET."\e[?2026l";
+    }
+
+    public static function renderTooSmall(int $cols, int $rows): string
+    {
+        $msg1 = 'zendtop: terminal too small ('.$cols.'x'.$rows.')';
+        $msg2 = 'Resize to at least 80x22 · press q to quit';
+        $mid = max(1, intdiv($rows, 2));
+        $out = '';
+        for ($r = 1; $r <= $rows; $r++) {
+            $text = '';
+            if ($r === $mid) {
+                $t = Format::truncate($msg1, $cols);
+                $pad = max(0, intdiv($cols - Format::strLen($t), 2));
+                $text = str_repeat(' ', $pad).Ansi::style(Theme::AMBER, Theme::BG, true).$t;
+            } elseif ($r === $mid + 1) {
+                $t = Format::truncate($msg2, $cols);
+                $pad = max(0, intdiv($cols - Format::strLen($t), 2));
+                $text = str_repeat(' ', $pad).Ansi::style(Theme::MUTED, Theme::BG).$t;
+            }
+            $out .= "\e[{$r};1H".Ansi::fitAnsi($text, $cols, Theme::BG)."\e[K";
+        }
+
+        return $out;
     }
 
     private static function renderTopBar(AppState $state, int $cols): string
@@ -146,9 +173,9 @@ final class DashboardRenderer
         $lines = UiBox::hstack($cards, 1);
 
         // 2. Main Split Workspace
-        $mainHeight = max(12, $height - 4);
-        $leftW = max(46, (int) round(($cols - 1) * 0.54));
-        $rightW = max(32, $cols - 1 - $leftW);
+        $mainHeight = max(10, $height - 4);
+        $leftW = min($cols - 33, max(42, (int) round(($cols - 1) * 0.55)));
+        $rightW = $cols - 1 - $leftW;
 
         // Build filtered functions list
         $funcs = $p->sortedFuncs($state->sortBy);
@@ -178,7 +205,7 @@ final class DashboardRenderer
 
         // Left Top: Diagnostics box (compact, exact fit)
         $leftPanels = [];
-        $diagBoxH = $diagCount > 0 ? min(8, $diagCount + 2) : 0;
+        $diagBoxH = $diagCount > 0 ? min(8, $diagCount + 2, max(4, $mainHeight - 6)) : 0;
         if ($diagBoxH > 0) {
             $diagInnerW = $leftW - 2;
             $diagRows = [];
@@ -188,7 +215,7 @@ final class DashboardRenderer
                 $gutter = $sel ? Ansi::style(Theme::ACCENT, $rowBg, true).'┃' : Ansi::style(Theme::BG, $rowBg).' ';
                 [$pillFg, $pillBg] = self::diagPillColors($d->kind);
                 $pill = Ansi::style($pillFg, $pillBg, true).' '.Ansi::pad($d->badge, 3).' '.Ansi::bgRgb($rowBg);
-                $impactW = min(16, max(10, mb_strlen($d->impact) + 1));
+                $impactW = min(16, max(10, Format::strLen($d->impact) + 1));
                 $titleW = max(10, $diagInnerW - 1 - 1 - 5 - 1 - $impactW - 1);
                 $titleColor = $sel ? Theme::TEXT_BRIGHT : Theme::TEXT;
                 $impactColor = match ($d->kind) {
@@ -213,10 +240,13 @@ final class DashboardRenderer
         }
 
         // Left Bottom: Top Functions box
-        $funcBoxH = max(6, $mainHeight - $diagBoxH);
+        $funcBoxH = max(5, $mainHeight - $diagBoxH);
         $funcInnerW = $leftW - 2;
         $listRowsH = max(1, $funcBoxH - 3); // 2 border + 1 header
 
+        $funcCount = \count($funcs);
+        $maxFuncScroll = max(0, $funcCount - $listRowsH);
+        $state->overviewFuncScroll = max(0, min($state->overviewFuncScroll, $maxFuncScroll));
         if ($selectedFuncIdx >= 0) {
             if ($selectedFuncIdx < $state->overviewFuncScroll) {
                 $state->overviewFuncScroll = $selectedFuncIdx;
@@ -225,18 +255,19 @@ final class DashboardRenderer
             }
         }
 
-        $barW = $funcInnerW >= 62 ? 8 : 6;
-        $callsW = 6;
+        $barW = $funcInnerW >= 48 ? ($funcInnerW >= 62 ? 8 : 5) : 0;
+        $callsW = $funcInnerW >= 48 ? 6 : 5;
         $selfW = 8;
-        $memW = 8;
-        $nameW = max(14, $funcInnerW - 2 - $callsW - $selfW - $barW - $memW - 5);
+        $memW = 7;
+        $fixedCols = 2 + 1 + $callsW + 1 + $selfW + ($barW > 0 ? 1 + $barW : 0) + 1 + $memW;
+        $nameW = max(10, $funcInnerW - $fixedCols);
 
         $funcRows = [];
         $funcRows[] = Ansi::style(Theme::MUTED, Theme::BG, true)
             .'  '.Ansi::pad('Function', $nameW)
             .' '.sprintf('%'.$callsW.'s', 'Calls')
             .' '.sprintf('%'.$selfW.'s', 'Self')
-            .' '.Ansi::pad('Share', $barW)
+            .($barW > 0 ? ' '.Ansi::pad('Share', $barW) : '')
             .' '.sprintf('%'.$memW.'s', 'Mem');
 
         $maxMetric = 1;
@@ -270,7 +301,7 @@ final class DashboardRenderer
                 .Ansi::style($nameColor, $rowBg, $sel).Ansi::pad(Format::truncate($nameDisplay, $nameW), $nameW)
                 .' '.Ansi::style(Theme::MUTED, $rowBg).sprintf('%'.$callsW.'s', self::compactCount($f->calls))
                 .' '.Ansi::style($f->selfNs / $totalWall >= 0.20 ? Theme::RED : Theme::TEXT, $rowBg, $sel).sprintf('%'.$selfW.'s', Format::ns($f->selfNs))
-                .' '.Ansi::slimBar($ratio, $barW, $barColor, $rowBg)
+                .($barW > 0 ? ' '.Ansi::slimBar($ratio, $barW, $barColor, $rowBg) : '')
                 .' '.Ansi::style($f->inclAlloc >= 1024 * 1024 ? Theme::PURPLE : Theme::MUTED, $rowBg).sprintf('%'.$memW.'s', self::compactBytes($f->inclAlloc));
         }
 
@@ -413,9 +444,9 @@ final class DashboardRenderer
         $probeRows = FlamegraphLayout::build($roots, $state->metricMode, $spanAreaW, max(4, $maxCapTopH - 5));
         $actualLevels = [] === $probeRows ? 1 : (max(array_keys($probeRows)) + 1);
 
-        // Adapt flamegraph box height tightly to call depth so there is never wasted empty void
-        $topH = min($maxCapTopH, max(9, $actualLevels + 5));
-        $bottomH = max(10, $height - $topH);
+        // Adapt flamegraph box height tightly to call depth without ever overflowing $height
+        $topH = min($maxCapTopH, max(7, $actualLevels + 5), max(7, $height - 8));
+        $bottomH = max(6, $height - $topH);
 
         $chartInnerH = $topH - 2;
         $maxFlameRows = max(3, $chartInnerH - 3); // reserve 1 breathing row + 1 ruler + 1 legend
@@ -483,7 +514,7 @@ final class DashboardRenderer
                 if ($drawW >= 5) {
                     $pct = sprintf(' %.0f%%', $span->ratio * 100);
                     $avail = $drawW - 2;
-                    if (mb_strlen($shortName) + mb_strlen($pct) <= $avail) {
+                    if (Format::strLen($shortName) + Format::strLen($pct) <= $avail) {
                         $label = $shortName.$pct;
                     } else {
                         $label = Format::truncate($shortName, $avail);
@@ -529,8 +560,8 @@ final class DashboardRenderer
         );
 
         // Bottom Split: Selected Frame & Direct Children (Left) + Live Source (Right)
-        $leftW = max(46, (int) round(($cols - 1) * 0.54));
-        $rightW = max(32, $cols - 1 - $leftW);
+        $leftW = min($cols - 33, max(42, (int) round(($cols - 1) * 0.55)));
+        $rightW = $cols - 1 - $leftW;
 
         $bottomLeft = self::renderFlameDetailPanel($state, $selectedSpan?->node, $leftW, $bottomH);
         $bottomRight = self::renderFlameSourcePanel($state, $selectedSpan?->node, $rightW, $bottomH);
@@ -579,10 +610,10 @@ final class DashboardRenderer
             $rows[] = ' '.Ansi::style(Theme::MUTED, Theme::BG).'Leaf frame (no child function calls).';
         } else {
             $parentM = max(1, $node->metric($state->metricMode));
-            $barW = 10;
-            $valW = 9;
-            $pctW = 6;
-            $cNameW = max(12, $innerW - 3 - $barW - $valW - $pctW - 3);
+            $barW = $innerW >= 50 ? 10 : 6;
+            $valW = 8;
+            $pctW = 5;
+            $cNameW = max(10, $innerW - 1 - 1 - $barW - 1 - $valW - 1 - $pctW);
             $isMem = 'memory' === $state->metricMode;
 
             foreach (\array_slice($children, 0, $childBudget) as $child) {
@@ -661,11 +692,12 @@ final class DashboardRenderer
         }
 
         $count = \count($groups);
-        $topH = max(8, min(14, (int) round($height * 0.46)));
-        $bottomH = max(10, $height - $topH);
+        $topH = max(6, min(14, (int) round($height * 0.45), max(6, $height - 8)));
+        $bottomH = max(6, $height - $topH);
 
         $listH = max(2, $topH - 3);
         $state->sqlCursor = $count > 0 ? max(0, min($state->sqlCursor, $count - 1)) : 0;
+        $state->sqlScroll = max(0, min($state->sqlScroll, max(0, $count - $listH)));
         if ($state->sqlCursor < $state->sqlScroll) {
             $state->sqlScroll = $state->sqlCursor;
         } elseif ($state->sqlCursor >= $state->sqlScroll + $listH) {
@@ -740,8 +772,8 @@ final class DashboardRenderer
         );
 
         // Bottom Split: Query Details & Fix (Left) + Callsite PHP Source (Right)
-        $leftW = max(46, (int) round(($cols - 1) * 0.54));
-        $rightW = max(32, $cols - 1 - $leftW);
+        $leftW = min($cols - 33, max(42, (int) round(($cols - 1) * 0.55)));
+        $rightW = $cols - 1 - $leftW;
         $selGroup = $groups[$state->sqlCursor] ?? null;
 
         if (null === $selGroup) {
@@ -867,7 +899,7 @@ final class DashboardRenderer
         ));
 
         // 3. Function Deltas Table (remaining height)
-        $tableH = max(8, $height - \count($lines));
+        $tableH = max(6, $height - \count($lines));
         $listH = max(2, $tableH - 3);
         $innerW = $cols - 2;
 
@@ -882,6 +914,7 @@ final class DashboardRenderer
 
         $count = \count($fns);
         $state->diffCursor = $count > 0 ? max(0, min($state->diffCursor, $count - 1)) : 0;
+        $state->diffScroll = max(0, min($state->diffScroll, max(0, $count - $listH)));
         if ($state->diffCursor < $state->diffScroll) {
             $state->diffScroll = $state->diffCursor;
         } elseif ($state->diffCursor >= $state->diffScroll + $listH) {
@@ -1022,9 +1055,18 @@ final class DashboardRenderer
      */
     private static function renderMetricGrid(array $pairs, int $innerW): array
     {
+        $rows = [];
+        if ($innerW < 44) {
+            foreach ($pairs as [$label, $val]) {
+                $rows[] = ' '.Ansi::style(Theme::MUTED, Theme::BG).Ansi::pad($label, 11).' '
+                    .Ansi::style(Theme::TEXT_BRIGHT, Theme::BG, true).Format::truncate($val, max(6, $innerW - 14));
+            }
+
+            return $rows;
+        }
+
         $leftW = max(14, intdiv($innerW - 2, 2));
         $rightW = max(14, $innerW - $leftW - 1);
-        $rows = [];
         for ($i = 0, $n = \count($pairs); $i < $n; $i += 2) {
             $left = $pairs[$i];
             $right = $pairs[$i + 1] ?? null;
@@ -1090,10 +1132,11 @@ final class DashboardRenderer
         $marks = [0 => '0%', 25 => '25%', 50 => '50%', 75 => '75%', 100 => '100%'];
         $buf = array_fill(0, max(10, $width), '─');
         foreach ($marks as $pct => $lbl) {
-            $pos = (int) round(($pct / 100.0) * ($width - mb_strlen($lbl)));
-            for ($k = 0; $k < mb_strlen($lbl); $k++) {
+            $lblLen = Format::strLen($lbl);
+            $pos = (int) round(($pct / 100.0) * ($width - $lblLen));
+            for ($k = 0; $k < $lblLen; $k++) {
                 if (isset($buf[$pos + $k])) {
-                    $buf[$pos + $k] = mb_substr($lbl, $k, 1);
+                    $buf[$pos + $k] = Format::strSub($lbl, $k, 1);
                 }
             }
         }

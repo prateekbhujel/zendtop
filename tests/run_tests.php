@@ -288,7 +288,12 @@ PHP;
         }
     } finally {
         if (\is_resource($srvProc)) {
+            $st = proc_get_status($srvProc);
+            $pid = (int) ($st['pid'] ?? 0);
             @proc_terminate($srvProc);
+            if ('Windows' === \PHP_OS_FAMILY && $pid > 0) {
+                @exec('taskkill /F /T /PID '.$pid.' >NUL 2>&1');
+            }
             @proc_close($srvProc);
         }
         foreach (scandir($httpDir) ?: [] as $f) {
@@ -298,6 +303,45 @@ PHP;
         }
         @rmdir($httpDir);
     }
+
+    // 11. Layout overflow, narrow terminal, search scroll reset, Windows mode con clamp, and native TTY exports
+    $tooSmall = DashboardRenderer::renderFrame($state, 65, 18);
+    check(str_contains($tooSmall, 'terminal too small (65x18)'), 'narrow terminal (<80x22) renders clean too-small notice instead of wrapping');
+    $tooSmallSync = str_contains($tooSmall, "\e[?2026h") && str_contains($tooSmall, "\e[?2026l") && str_contains($tooSmall, "\e[J");
+    check($tooSmallSync, 'TUI frames wrap synchronized output (?2026h/l) and clear trailing rows');
+
+    $allFit80 = true;
+    foreach ([AppState::TAB_OVERVIEW, AppState::TAB_FLAME, AppState::TAB_SQL, AppState::TAB_DIFF] as $t) {
+        $state->tab = $t;
+        $f80 = DashboardRenderer::renderFrame($state, 80, 22);
+        preg_match_all('/\e\[(\d+);1H([^\e]*(?:\e\[[^HJK]*)*)\e\[K/', $f80, $rowsMatch, \PREG_SET_ORDER);
+        if (\count($rowsMatch) > 22) {
+            $allFit80 = false;
+        }
+        foreach ($rowsMatch as $rm) {
+            if (\ZendTop\Tui\Ansi::visibleLen($rm[2]) > 80) {
+                $allFit80 = false;
+            }
+        }
+    }
+    check($allFit80, 'all 4 TUI tabs fit strictly within 80x22 without line wrapping or bottom clipping');
+
+    $state->tab = AppState::TAB_OVERVIEW;
+    $state->overviewCursor = 10;
+    $state->overviewFuncScroll = 10;
+    $app->handleKey($state, '/', 120, 36);
+    $app->handleKey($state, 'o', 120, 36);
+    check(0 === $state->overviewCursor && 0 === $state->overviewFuncScroll, 'typing in / search resets cursor and scroll to top');
+    $app->handleKey($state, 'escape', 120, 36);
+    $state->flashMessage = 'keep-me';
+    $app->handleKey($state, 'backtab', 120, 36);
+    check(AppState::TAB_DIFF === $state->tab, 'Shift+Tab (backtab) cycles tabs backward');
+
+    $scrollbackSize = WindowsTerminalDriver::parseModeConSize("Lines: 9001\nColumns: 120\n");
+    check(null !== $scrollbackSize && 120 === $scrollbackSize['cols'] && 30 === $scrollbackSize['rows'], 'WindowsTerminalDriver clamps classic 9001-line scrollback buffer to sane viewport height');
+
+    [, $ttyFnsOut] = runShell([PHP_BINARY, '-d', 'extension='.$ext, '-r', 'echo (int)(function_exists("zendtop_tty_enter") && function_exists("zendtop_tty_leave") && function_exists("zendtop_tty_size") && function_exists("zendtop_tty_read_key"));']);
+    check('1' === trim($ttyFnsOut), 'zendtop C extension exports native zendtop_tty_* terminal primitives');
 
     echo "\nSummary: {$passed} passed, {$failed} failed.\n";
     exit($failed > 0 ? 1 : 0);

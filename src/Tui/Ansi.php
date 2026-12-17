@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace ZendTop\Tui;
 
+use ZendTop\Format;
+
 final class Ansi
 {
     public const RESET = "\e[0m";
@@ -107,7 +109,7 @@ final class Ansi
 
     public static function visibleLen(string $s): int
     {
-        return mb_strlen(self::strip($s));
+        return Format::strLen(self::strip($s));
     }
 
     public static function pad(string $text, int $width): string
@@ -115,9 +117,9 @@ final class Ansi
         if ($width <= 0) {
             return '';
         }
-        $len = mb_strlen($text);
+        $len = Format::strLen($text);
         if ($len >= $width) {
-            return mb_substr($text, 0, $width);
+            return Format::strSub($text, 0, $width);
         }
 
         return $text.str_repeat(' ', $width - $len);
@@ -256,15 +258,15 @@ final class Ansi
 
         foreach ($words as $w) {
             if ('' === $current) {
-                $current = mb_strlen($w) > $width ? mb_substr($w, 0, $width - 1).'…' : $w;
-            } elseif (mb_strlen($current) + 1 + mb_strlen($w) <= $width) {
+                $current = Format::strLen($w) > $width ? Format::strSub($w, 0, $width - 1).'…' : $w;
+            } elseif (Format::strLen($current) + 1 + Format::strLen($w) <= $width) {
                 $current .= ' '.$w;
             } else {
                 $lines[] = $current;
                 if (\count($lines) >= $maxLines) {
                     return $lines;
                 }
-                $current = mb_strlen($w) > $width ? mb_substr($w, 0, $width - 1).'…' : $w;
+                $current = Format::strLen($w) > $width ? Format::strSub($w, 0, $width - 1).'…' : $w;
             }
         }
 

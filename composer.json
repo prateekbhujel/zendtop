@@ -13,10 +13,10 @@
     ],
     "require": {
         "php": ">=8.2",
-        "ext-json": "*",
-        "ext-mbstring": "*"
+        "ext-json": "*"
     },
     "suggest": {
+        "ext-mbstring": "Faster UTF-8 width calculations in the terminal UI (falls back to PCRE automatically)",
         "ext-terminal": "Enables native raw mode, truecolor detection, and low-level keyboard/resize events via Io\\Terminal"
     },
     "autoload": {

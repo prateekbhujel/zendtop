@@ -54,7 +54,7 @@ final class NativeTerminalDriver implements TerminalDriver
             return ['cols' => 120, 'rows' => 36];
         }
 
-        return ['cols' => max(40, $size->cols), 'rows' => max(16, $size->rows)];
+        return ['cols' => max(1, $size->cols), 'rows' => max(1, $size->rows)];
     }
 
     public function supportsTrueColor(): bool
