@@ -256,7 +256,19 @@ final class ProfileLoader
             'sql' => $mergedSql,
         ], \JSON_THROW_ON_ERROR | \JSON_INVALID_UTF8_SUBSTITUTE);
 
-        file_put_contents($outPath, $json."\n");
+        // Publish a complete profile with the same permissions as the native writer.
+        $tmp = tempnam(\dirname($outPath), '.zendtop-');
+        if (false === $tmp) {
+            return 0;
+        }
+        if (\strlen($json) + 1 !== file_put_contents($tmp, $json."\n")
+            || ('Windows' !== \PHP_OS_FAMILY && !chmod($tmp, 0640 & ~umask()))
+            || !@rename($tmp, $outPath)
+        ) {
+            unlink($tmp);
+
+            return 0;
+        }
 
         return $procCount;
     }

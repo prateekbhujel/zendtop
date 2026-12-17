@@ -129,9 +129,11 @@ final class Application
             return 2;
         }
 
+        $usesNoIni = self::hasNoIniFlag($cmdTokens);
         $preloaded = $this->isPreloadedGlobally();
-        $extPath = $preloaded ? null : $this->ensureExtensionPath();
-        if (!$preloaded && null === $extPath) {
+        $needsExtension = !$preloaded || $usesNoIni;
+        $extPath = $needsExtension ? $this->ensureExtensionPath() : null;
+        if ($needsExtension && null === $extPath) {
             fwrite(\STDERR, "zendtop.so not found and could not be downloaded or built. Run `zendtop build`.\n");
 
             return 1;
@@ -150,7 +152,7 @@ final class Application
         // Write a temporary scan-dir INI so BOTH the parent command AND spawned PHP child
         // processes (e.g. `php artisan test` -> `vendor/bin/phpunit`) inherit zendtop cleanly.
         $iniLines = [];
-        if (null !== $extPath) {
+        if (!$preloaded) {
             $iniLines[] = 'extension="'.str_replace('"', '', $extPath).'"';
         }
         $iniLines[] = 'zendtop.output=""';
@@ -161,7 +163,6 @@ final class Application
         }
         file_put_contents($iniDir.\DIRECTORY_SEPARATOR.'99-zendtop.ini', implode("\n", $iniLines)."\n");
 
-        $usesNoIni = self::hasNoIniFlag($cmdTokens);
         $execCmd = $this->buildRunCommand($cmdTokens, $usesNoIni ? $extPath : null, $usesNoIni ? $runDir : null, $usesNoIni && $allInternals);
 
         $env = getenv();
@@ -210,7 +211,7 @@ final class Application
             } else {
                 $mergedCount = ProfileLoader::mergeFilesToFile($captured, $outPath, $cmdWallNs);
                 if (0 === $mergedCount) {
-                    fwrite(\STDERR, "Target finished (exit {$exitCode}) but captured profiles could not be parsed.\n");
+                    fwrite(\STDERR, "Target finished (exit {$exitCode}) but could not merge captured profiles into {$outPath}.\n");
 
                     return $exitCode ?: 1;
                 }
@@ -341,7 +342,7 @@ final class Application
         }
 
         try {
-            // Wait up to 1.5s for server to bind and fail fast if port is taken
+            // A socket probe can succeed against a different server already on this port.
             $bound = false;
             $deadline = microtime(true) + 1.5;
             while (microtime(true) < $deadline) {
@@ -356,9 +357,7 @@ final class Application
 
                     return 1;
                 }
-                $sock = @fsockopen($host, $port, $errno, $errstr, 0.05);
-                if (\is_resource($sock)) {
-                    fclose($sock);
+                if (str_contains((string) file_get_contents($errLog), 'Development Server (')) {
                     $bound = true;
                     break;
                 }
@@ -369,7 +368,7 @@ final class Application
             if (!stream_isatty(\STDOUT) || !stream_isatty(\STDIN)) {
                 fwrite(\STDOUT, "zendtop serve listening at {$url} (docroot: {$docroot}, dir: {$watchDir})\n");
                 if (!$bound) {
-                    fwrite(\STDERR, "Warning: server socket probe timed out on {$url}.\n");
+                    fwrite(\STDERR, "Warning: timed out waiting for PHP to confirm startup at {$url}.\n");
                 }
                 while (proc_get_status($proc)['running']) {
                     usleep(100_000);
@@ -997,11 +996,6 @@ if (\$insideDocroot) {
     }
     if (is_dir(\$realTarget) && \$realTarget !== \$docReal) {
         if (is_file(\$realTarget . DIRECTORY_SEPARATOR . 'index.php')) {
-            if (!str_ends_with(\$uri, '/')) {
-                if (function_exists('zendtop_discard')) {
-                    zendtop_discard();
-                }
-            }
             return false;
         }
         if (is_file(\$realTarget . DIRECTORY_SEPARATOR . 'index.html')) {
