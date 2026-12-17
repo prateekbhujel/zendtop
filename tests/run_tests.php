@@ -709,6 +709,35 @@ PHP);
         sprintf('WatchApp loads 600-profile dir into 200 lightweight entries (%.2f MB retained) and inspects on demand', $memDeltaMb),
     );
 
+    // 22. UI visibility regressions: 256-color fallback (macOS Terminal.app) and 80x24 no-clipping across all screens
+    \ZendTop\Tui\Ansi::setTrueColor(false);
+    $state->tab = AppState::TAB_OVERVIEW;
+    $frame256 = DashboardRenderer::renderFrame($state, 120, 34);
+    \ZendTop\Tui\Ansi::setTrueColor(true);
+    check(
+        str_contains($frame256, "\e[38;5;") && str_contains($frame256, "\e[48;5;") && !str_contains($frame256, '38;2;') && !str_contains($frame256, '48;2;'),
+        'Ansi 256-color fallback emits only 38;5/48;5 sequences for non-TrueColor terminals (macOS Terminal.app)',
+    );
+
+    $state->tab = AppState::TAB_OVERVIEW;
+    $state->overviewCursor = 0;
+    $ov80 = \ZendTop\Tui\Ansi::strip(DashboardRenderer::renderFrame($state, 80, 24));
+    $state->tab = AppState::TAB_FLAME;
+    $fl80 = \ZendTop\Tui\Ansi::strip(DashboardRenderer::renderFrame($state, 80, 24));
+    $state->tab = AppState::TAB_SQL;
+    $sq80 = \ZendTop\Tui\Ansi::strip(DashboardRenderer::renderFrame($state, 80, 24));
+    $state->tab = AppState::TAB_DIFF;
+    $df80 = \ZendTop\Tui\Ansi::strip(DashboardRenderer::renderFrame($state, 80, 24));
+    $wa80 = \ZendTop\Tui\Ansi::strip($bulkWatch->renderFrame(80, 24));
+    check(
+        str_contains($ov80, 'Executed 300x') && str_contains($ov80, 'Quit')
+        && str_contains($fl80, 'Quit')
+        && str_contains($sq80, 'N+1 loop:') && str_contains($sq80, 'Quit')
+        && str_contains($df80, 'Alloc Δ') && str_contains($df80, 'Quit')
+        && str_contains($wa80, 'Issues') && str_contains($wa80, 'N+1(2)') && str_contains($wa80, 'Quit'),
+        'all 5 TUI screens keep Recommendation, Diagnosis, Alloc Δ, Issues badge, and q Quit visible at 80x24',
+    );
+
     echo "\nSummary: {$passed} passed, {$failed} failed.\n";
     exit($failed > 0 ? 1 : 0);
 } finally {

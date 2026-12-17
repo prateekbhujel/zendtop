@@ -59,6 +59,10 @@ final class NativeTerminalDriver implements TerminalDriver
 
     public function supportsTrueColor(): bool
     {
+        if ('Apple_Terminal' === (string) getenv('TERM_PROGRAM')) {
+            return false;
+        }
+
         return $this->term->supportsTrueColor();
     }
 

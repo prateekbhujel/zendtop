@@ -53,11 +53,21 @@ final class ZendTopTerminalDriver implements TerminalDriver
     public function supportsTrueColor(): bool
     {
         if ('Windows' === \PHP_OS_FAMILY) {
-            return true;
+            return '' !== (string) getenv('WT_SESSION')
+                || 'truecolor' === strtolower((string) getenv('COLORTERM'))
+                || '24bit' === strtolower((string) getenv('COLORTERM'))
+                || '' !== (string) getenv('TERM_PROGRAM');
         }
         $ct = strtolower((string) getenv('COLORTERM'));
+        if (str_contains($ct, 'truecolor') || str_contains($ct, '24bit')) {
+            return true;
+        }
+        $tp = (string) getenv('TERM_PROGRAM');
+        if ('Apple_Terminal' === $tp) {
+            return false;
+        }
 
-        return str_contains($ct, 'truecolor') || str_contains($ct, '24bit') || '' !== (string) getenv('TERM_PROGRAM');
+        return \in_array($tp, ['iTerm.app', 'WezTerm', 'ghostty', 'vscode', 'Hyper', 'WarpTerminal', 'Alacritty', 'kitty'], true);
     }
 
     public function write(string $data): void

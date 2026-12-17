@@ -22,6 +22,7 @@ final class App
     {
         $state = new AppState($profile, $diff, $this->driver->backendName(), $initialTab);
 
+        Ansi::setTrueColor($this->driver->supportsTrueColor());
         $this->driver->setTitle('zendtop - '.$profile->displayScript());
         if ($manageTerminal) {
             $this->driver->enter();

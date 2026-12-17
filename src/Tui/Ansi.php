@@ -12,30 +12,107 @@ final class Ansi
     public const BOLD = "\e[1m";
     public const DIM = "\e[2m";
 
+    private static bool $trueColor = true;
+
+    /** @var array<int, int> */
+    private static array $color256Cache = [];
+
+    public static function setTrueColor(bool $enabled): void
+    {
+        self::$trueColor = $enabled;
+    }
+
+    public static function isTrueColor(): bool
+    {
+        return self::$trueColor;
+    }
+
+    /**
+     * Maps an RGB triple to its closest xterm 256-color palette index (16-255)
+     * for terminals without 24-bit TrueColor support (e.g. macOS Terminal.app).
+     */
+    public static function rgbTo256(int $r, int $g, int $b): int
+    {
+        $key = ($r << 16) | ($g << 8) | $b;
+        if (isset(self::$color256Cache[$key])) {
+            return self::$color256Cache[$key];
+        }
+
+        // 6x6x6 RGB cube levels (indices 16..231)
+        static $levels = [0, 95, 135, 175, 215, 255];
+        $ri = self::nearestLevel($r, $levels);
+        $gi = self::nearestLevel($g, $levels);
+        $bi = self::nearestLevel($b, $levels);
+        $cubeIdx = 16 + (36 * $ri) + (6 * $gi) + $bi;
+        $dr = $r - $levels[$ri];
+        $dg = $g - $levels[$gi];
+        $db = $b - $levels[$bi];
+        $cubeDist = ($dr * $dr) + ($dg * $dg) + ($db * $db);
+
+        // 24-step grayscale ramp (indices 232..255: 8, 18, ..., 238)
+        $grayAvg = (int) round(($r + $g + $b) / 3);
+        $grayStep = max(0, min(23, (int) round(($grayAvg - 8) / 10)));
+        $grayVal = 8 + ($grayStep * 10);
+        $gr = $r - $grayVal;
+        $gg = $g - $grayVal;
+        $gb = $b - $grayVal;
+        $grayDist = ($gr * $gr) + ($gg * $gg) + ($gb * $gb);
+
+        return self::$color256Cache[$key] = ($grayDist < $cubeDist) ? (232 + $grayStep) : $cubeIdx;
+    }
+
+    /** @param list<int> $levels */
+    private static function nearestLevel(int $v, array $levels): int
+    {
+        $best = 0;
+        $bestDist = 1000;
+        foreach ($levels as $idx => $lv) {
+            $d = abs($v - $lv);
+            if ($d < $bestDist) {
+                $bestDist = $d;
+                $best = $idx;
+            }
+        }
+
+        return $best;
+    }
+
     public static function fg(int $r, int $g, int $b): string
     {
+        if (!self::$trueColor) {
+            return "\e[38;5;".self::rgbTo256($r, $g, $b).'m';
+        }
+
         return "\e[38;2;{$r};{$g};{$b}m";
     }
 
     public static function bg(int $r, int $g, int $b): string
     {
+        if (!self::$trueColor) {
+            return "\e[48;5;".self::rgbTo256($r, $g, $b).'m';
+        }
+
         return "\e[48;2;{$r};{$g};{$b}m";
     }
 
     /** @param array{0: int, 1: int, 2: int} $rgb */
     public static function fgRgb(array $rgb): string
     {
-        return "\e[38;2;{$rgb[0]};{$rgb[1]};{$rgb[2]}m";
+        return self::fg($rgb[0], $rgb[1], $rgb[2]);
     }
 
     /** @param array{0: int, 1: int, 2: int} $rgb */
     public static function bgRgb(array $rgb): string
     {
-        return "\e[48;2;{$rgb[0]};{$rgb[1]};{$rgb[2]}m";
+        return self::bg($rgb[0], $rgb[1], $rgb[2]);
     }
 
     public static function fgBg(int $fr, int $fg, int $fb, int $br, int $bg, int $bb): string
     {
+        if (!self::$trueColor) {
+            return "\e[38;5;".self::rgbTo256($fr, $fg, $fb).';48;5;'.self::rgbTo256($br, $bg, $bb).'m';
+        }
+
         return "\e[38;2;{$fr};{$fg};{$fb};48;2;{$br};{$bg};{$bb}m";
     }
 
@@ -45,11 +122,15 @@ final class Ansi
      */
     public static function style(array $fg, array $bg, bool $bold = false): string
     {
+        if (!self::$trueColor) {
+            return ($bold ? self::BOLD : '')."\e[38;5;".self::rgbTo256($fg[0], $fg[1], $fg[2]).';48;5;'.self::rgbTo256($bg[0], $bg[1], $bg[2]).'m';
+        }
+
         return ($bold ? self::BOLD : '')."\e[38;2;{$fg[0]};{$fg[1]};{$fg[2]};48;2;{$bg[0]};{$bg[1]};{$bg[2]}m";
     }
 
     /**
-     * Muted, cohesive flamegraph palette with legible contrast.
+     * Rich, high-contrast flamegraph palette (>= 5:1 contrast with white TEXT_BRIGHT labels).
      *
      * @return array{0: int, 1: int, 2: int}
      */
@@ -57,12 +138,12 @@ final class Ansi
     {
         $h = abs(crc32($funcName));
 
-        if (str_starts_with($funcName, 'PDO') || str_contains($funcName, 'Query') || str_contains($funcName, 'Repository') || str_contains($funcName, 'Database')) {
+        if (str_starts_with($funcName, 'PDO') || str_starts_with($funcName, 'mysqli') || str_contains($funcName, 'Query') || str_contains($funcName, 'Repository') || str_contains($funcName, 'Database')) {
             $palette = [
-                [22, 125, 118],
-                [20, 108, 120],
-                [28, 138, 128],
-                [18, 98, 104],
+                [16, 108, 102],
+                [15, 96, 110],
+                [20, 116, 106],
+                [14, 88, 96],
             ];
 
             return $palette[$h % \count($palette)];
@@ -70,11 +151,11 @@ final class Ansi
 
         if ('memory' === $mode) {
             $palette = [
-                [108, 66, 186],
-                [124, 78, 202],
-                [92, 62, 168],
-                [138, 86, 194],
-                [88, 82, 188],
+                [98, 56, 174],
+                [112, 66, 186],
+                [84, 54, 158],
+                [122, 72, 178],
+                [78, 70, 174],
             ];
 
             return $palette[$h % \count($palette)];
@@ -82,21 +163,21 @@ final class Ansi
 
         if ($isInternal) {
             $palette = [
-                [52, 98, 174],
-                [46, 86, 156],
-                [64, 92, 168],
+                [42, 86, 162],
+                [38, 76, 146],
+                [52, 80, 154],
             ];
 
             return $palette[$h % \count($palette)];
         }
 
         $palette = [
-            [186, 78, 62],
-            [196, 98, 56],
-            [174, 72, 74],
-            [194, 116, 52],
-            [168, 82, 54],
-            [184, 104, 62],
+            [162, 58, 46],
+            [168, 72, 38],
+            [154, 52, 62],
+            [156, 84, 34],
+            [148, 64, 42],
+            [160, 78, 46],
         ];
 
         return $palette[$h % \count($palette)];

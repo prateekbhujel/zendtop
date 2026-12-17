@@ -136,10 +136,10 @@ const metric = n => mode === 'memory' ? n.inclAlloc : n.inclNs;
 function colorFor(name, internal) {
   let h = 0; for (let i = 0; i < name.length; i++) h = ((h << 5) - h + name.charCodeAt(i)) | 0;
   h = Math.abs(h);
-  if (name.startsWith('PDO') || name.startsWith('mysqli') || name.includes('Repository')) return ['#149488','#0d808c','#18a296'][h%3];
-  if (mode === 'memory') return ['#7c3aed','#8b5cf6','#6d28d9','#a855f7'][h%4];
-  if (internal) return ['#3b82f6','#2563eb','#4f46e5'][h%3];
-  return ['#d94638','#e45c2f','#ea762a','#d63e4a','#ca522a','#e68a2e'][h%6];
+  if (name.startsWith('PDO') || name.startsWith('mysqli') || name.includes('Repository')) return ['#106c66','#0f606e','#14746a'][h%3];
+  if (mode === 'memory') return ['#6238ae','#7042ba','#54369e','#7a48b2'][h%4];
+  if (internal) return ['#2a56a2','#264c92','#34509a'][h%3];
+  return ['#a23a2e','#a84826','#9a343e','#9c5422','#94402a','#a04e2e'][h%6];
 }
 function render() {
   const roots = zoomNode ? [zoomNode] : ROOTS;
