@@ -214,7 +214,13 @@ PHP;
     check(
         0 === $cdoc
         && (str_contains($odoc, 'zendtop.so') || str_contains($odoc, 'php_zendtop.dll'))
-        && (str_contains($odoc, 'ext-terminal') || str_contains($odoc, 'posix-tty') || str_contains($odoc, 'windows-con')),
+        && (
+            str_contains($odoc, 'ext-terminal')
+            || str_contains($odoc, 'zendtop-tty')
+            || str_contains($odoc, 'zendtop-win32')
+            || str_contains($odoc, 'posix-tty')
+            || str_contains($odoc, 'windows-con')
+        ),
         'CLI `zendtop doctor` verifies extension and TUI backend',
     );
     $winSize = WindowsTerminalDriver::parseModeConSize("Status for device CON:\n    Lines:          40\n    Columns:        140\n");
