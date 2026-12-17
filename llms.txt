@@ -8,7 +8,8 @@ Profile before reading large codebases. One `zendtop run --summary` call returns
 
 | Task | Command to run |
 | :--- | :--- |
-| Check install and `.so`/`.dll` path | `zendtop doctor` |
+| Fetch the extension on first use | `zendtop run --summary -- php -r "echo PHP_VERSION, PHP_EOL;"` |
+| Check the installed `.so`/`.dll` path | `zendtop doctor` |
 | Profile a CLI script, Artisan, Symfony Console, queue job, or PHPUnit test | `zendtop run --summary -- php <script-or-test>` |
 | Save baseline before editing code | `zendtop run --summary -o /tmp/before.ztp -- <cmd>` |
 | Save after fix and verify exact speedup | `zendtop run --summary -o /tmp/after.ztp -- <cmd>` |

@@ -29,7 +29,7 @@ final class HtmlFlamegraphExporter
             ];
         }
 
-        // Only export normalized SQL (never raw SQL literals such as emails, tokens, or passwords).
+        // Omit raw samples. Normalized SQL can still contain identifiers and comments.
         $sqlGroups = [];
         foreach ($profile->sqlGroups() as $g) {
             $sqlGroups[] = [

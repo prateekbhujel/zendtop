@@ -8,6 +8,8 @@ Runs on Linux (glibc and Alpine musl), macOS, and Windows (cmd, PowerShell, and 
 
 ![zendtop demo](demo/zendtop-demo.gif)
 
+[Documentation](https://prateekbhujel.github.io/zendtop/) · [Latest release](https://github.com/prateekbhujel/zendtop/releases/latest) · [Packagist](https://packagist.org/packages/prateekbhujel/zendtop)
+
 ## Install
 
 Linux, Ubuntu, and macOS (standalone install into `~/.zendtop`, no Composer required):
@@ -35,7 +37,7 @@ composer require --dev prateekbhujel/zendtop
 ./vendor/bin/zendtop run -- php your-script.php
 ```
 
-The first time you run `zendtop`, it downloads the matching prebuilt C extension binary from GitHub Releases (Linux glibc x86_64, Alpine musl x86_64, macOS arm64, Windows x64 NTS and TS), verifies it against the release `SHA256SUMS.txt`, or compiles it locally with `phpize`. You do not need to edit `php.ini` for local use.
+The first time you use `zendtop run` or `zendtop serve`, it downloads the matching prebuilt C extension binary from GitHub Releases (Linux glibc x86_64, Alpine musl x86_64, macOS arm64, Windows x64 NTS and TS), verifies it against the release `SHA256SUMS.txt`, or compiles it locally with `phpize`. You do not need to edit `php.ini` for local use.
 
 From source:
 
@@ -87,7 +89,7 @@ zendtop run -- vendor/bin/phpunit tests/Controller/OrderControllerTest.php
 
 ### Production VPS and PHP-FPM
 
-For live HTTP traffic, load the extension in PHP-FPM's `conf.d` (for example `/etc/php/8.4/fpm/conf.d/99-zendtop.ini`) with a secret trigger token. Run `zendtop doctor` to print the path to `zendtop.so`.
+For live HTTP traffic, load the extension in PHP-FPM's `conf.d` (for example `/etc/php/8.4/fpm/conf.d/99-zendtop.ini`) with a secret trigger token. Follow the [PHP-FPM setup guide](docs/production.md) to download the extension and locate `zendtop.so` with `zendtop doctor`.
 
 ```ini
 extension=/path/to/zendtop.so

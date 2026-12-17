@@ -30,10 +30,10 @@ To profile one slow request on a production web server without affecting other u
 
 ### Step 1: Locate `zendtop.so`
 
-Install `zendtop` on the server and run `zendtop doctor` to get the path to `zendtop.so` (if it is not downloaded yet, run `zendtop run --summary -- php -v` once so it fetches the binary for your server's PHP version):
+Install `zendtop` on the server. Make sure the CLI uses the same PHP minor version and thread safety mode as PHP-FPM. Profile a short command to fetch the extension, then use `doctor` to find its path.
 
 ```sh
-zendtop run --summary -- php -v
+zendtop run --summary -- php -r "echo PHP_VERSION, PHP_EOL;"
 zendtop doctor
 ```
 

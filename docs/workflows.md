@@ -90,11 +90,13 @@ Example output:
 | N+1 Patterns | 2 | 0 | **-2** |
 ```
 
-If a teammate does not have `zendtop` installed, export a standalone interactive HTML flamegraph file and attach or share it:
+Teammates can open an exported flamegraph in their browser without installing `zendtop`.
 
 ```sh
 zendtop html before.ztp -o before.html
 ```
+
+Review the HTML before sharing it. The export omits raw SQL samples, but normalized SQL can contain quoted values and comments. Request URLs can include query parameters.
 
 ## 5. Measure profiler overhead on your workload
 

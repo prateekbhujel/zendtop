@@ -382,6 +382,15 @@ unset($c2);
 parentSameLine();
 $t1 = static fn(): int => fastH(); $t2 = static fn(): int => slowH();
 $t1(); unset($t1); $t2(); unset($t2);
+
+for ($i = 0; $i < 2; $i++) {
+    $encode = json_encode(...);
+    $json = $encode([$i]);
+    unset($encode);
+    $decode = json_decode(...);
+    $decode($json);
+    unset($decode);
+}
 PHP);
 
     $opcacheModes = [0];
@@ -430,6 +439,11 @@ PHP);
         check(
             $parentFound && $sameLineClosureFound && 2 === $twinLineClosures,
             "same-line closures stay distinct from parent and from each other (opcache={$opMode})",
+        );
+        $calls = array_column($pReuse->funcs, 'calls', 'name');
+        check(
+            2 === ($calls['json_encode'] ?? 0) && 2 === ($calls['json_decode'] ?? 0),
+            "first-class internal callables keep separate call counts after pointer reuse (opcache={$opMode})",
         );
     }
 
@@ -541,11 +555,11 @@ PHP);
         'QueryNormalizer preserves double-quoted table/column identifiers and keeps "users" and "posts" distinct',
     );
 
-    // 15. HTML export does NOT leak raw SQL sample values (emails/passwords) and survives 350-deep recursion
+    // 15. HTML export omits raw SQL samples and handles 350-deep recursion
     $htmlNoLeak = HtmlFlamegraphExporter::export($pSqlApp);
     check(
         !str_contains($htmlNoLeak, 'secret-user@example.com') && !str_contains($htmlNoLeak, '"sample"'),
-        'HtmlFlamegraphExporter omits raw SQL sample values and never leaks query literals',
+        'HtmlFlamegraphExporter omits raw SQL samples and masks single-quoted literals',
     );
 
     $deepScript = $tmpDir.'/deep_rec.php';
@@ -594,7 +608,12 @@ childHotWorker();
 echo "CHILD_OK\n";
 PHP);
     file_put_contents($parentScript, "<?php\n\$out = [];\n\$rc = 0;\nexec(escapeshellarg(PHP_BINARY) . ' ' . escapeshellarg(" . var_export($childScript, true) . "), \$out, \$rc);\necho implode(\"\\n\", \$out) . \"\\n\";\nexit(\$rc);\n");
-    [$rcChild, $outChild] = runShell([PHP_BINARY, $bin, 'run', '--summary', '-o', $childMergedOut, '--', PHP_BINARY, $parentScript]);
+    $oldUmask = umask(0022);
+    try {
+        [$rcChild, $outChild] = runShell([PHP_BINARY, $bin, 'run', '--summary', '-o', $childMergedOut, '--', PHP_BINARY, $parentScript]);
+    } finally {
+        umask($oldUmask);
+    }
     $pChildMerged = ProfileLoader::loadFile($childMergedOut);
     $foundChildFn = false;
     foreach ($pChildMerged->funcs as $fn) {
@@ -606,6 +625,37 @@ PHP);
         0 === $rcChild && str_contains($outChild, 'CHILD_OK') && $pChildMerged->processes >= 2 && $foundChildFn && $pChildMerged->nPlusOneCount() >= 1,
         'CLI `zendtop run` profiles spawned PHP child processes and merges their functions and SQL N+1s',
     );
+    if ('Windows' !== \PHP_OS_FAMILY) {
+        check(0640 === (fileperms($childMergedOut) & 0777), 'merged profile uses the same 0640 mode as native profiles');
+        $oldUmask = umask(0077);
+        try {
+            ProfileLoader::mergeFilesToFile([$edgeFile, $sqlAppOut], $childMergedOut);
+        } finally {
+            umask($oldUmask);
+        }
+        clearstatcache(true, $childMergedOut);
+        check(0600 === (fileperms($childMergedOut) & 0777), 'replacing a merged profile respects a stricter umask');
+    }
+
+    $badOutput = $tmpDir.'/output-directory';
+    mkdir($badOutput);
+    $beforeSave = scandir($tmpDir);
+    [$rcSave, , $errSave] = runShell([PHP_BINARY, $bin, 'run', '--summary', '-o', $badOutput, '--', PHP_BINARY, $parentScript]);
+    check(
+        1 === $rcSave && str_contains($errSave, 'could not merge captured profiles') && $beforeSave === scandir($tmpDir),
+        'CLI reports failed profile saves and removes the temporary file',
+    );
+
+    // A target run with -n ignores the INI file that loaded zendtop for the CLI.
+    $scanDir = $tmpDir.'/preloaded';
+    mkdir($scanDir);
+    file_put_contents($scanDir.'/zendtop.ini', 'extension="'.$ext.'"');
+    $noIniOut = $tmpDir.'/no-ini.ztp';
+    [$rcNoIni] = runShell(
+        [PHP_BINARY, $bin, 'run', '--summary', '-o', $noIniOut, '--', PHP_BINARY, '-n', '-r', 'echo PHP_VERSION;'],
+        ['PHP_INI_SCAN_DIR' => $scanDir],
+    );
+    check(0 === $rcNoIni && is_file($noIniOut), 'run loads zendtop for php -n even when the CLI has it in php.ini');
 
     // 18. Security: zendtop.* INI directives are PHP_INI_SYSTEM (cannot be overridden by ini_set / .user.ini)
     [$rcIni, $outIni] = runShell([
@@ -634,6 +684,21 @@ PHP);
         && !\ZendTop\Cli\Application::verifyAssetChecksum($fakeBytes, $sumsDoc, 'other.so'),
         'prebuilt binary checksum verification validates SHA256SUMS and rejects tampered or missing entries',
     );
+
+    // Winsock can let the development server reuse another listener's port.
+    if ('Windows' !== \PHP_OS_FAMILY) {
+        $listener = stream_socket_server('tcp://127.0.0.1:0');
+        try {
+            $occupiedPort = parse_url('tcp://'.stream_socket_get_name($listener, false), PHP_URL_PORT);
+            [$rcBusy, $outBusy, $errBusy] = runShell([PHP_BINARY, $bin, 'serve', '--port='.$occupiedPort]);
+            check(
+                1 === $rcBusy && !str_contains($outBusy, 'listening') && str_contains($errBusy, 'failed to start'),
+                '`zendtop serve` reports an occupied port instead of announcing a different server',
+            );
+        } finally {
+            fclose($listener);
+        }
+    }
 
     // 20. `zendtop serve` router handles /admin/ index.php cleanly and skips static .css files
     $serveDoc = $tmpDir.'/serve-doc';
@@ -670,13 +735,15 @@ PHP);
             usleep(100_000);
             $afterCssCount = \count(glob($serveOutDir.'/*.ztp') ?: []);
 
+            $noSlashBody = @file_get_contents("http://127.0.0.1:{$servePort}/admin");
             $adminBody = @file_get_contents("http://127.0.0.1:{$servePort}/admin/");
             $prettyBody = @file_get_contents("http://127.0.0.1:{$servePort}/orders/123");
             usleep(120_000);
             $afterPhpCount = \count(glob($serveOutDir.'/*.ztp') ?: []);
 
             check('body { color: #333; }' === $cssBody && 0 === $afterCssCount, '`zendtop serve` serves static .css without writing a .ztp profile');
-            check('ADMIN-INDEX' === $adminBody && 'ROOT-INDEX' === $prettyBody && 2 === $afterPhpCount, '`zendtop serve` routes /admin/ to admin/index.php and pretty URLs to root index.php');
+            check('ADMIN-INDEX' === $noSlashBody && 'ADMIN-INDEX' === $adminBody && 'ROOT-INDEX' === $prettyBody, '`zendtop serve` routes /admin and /admin/ to admin/index.php and pretty URLs to root index.php');
+            check(3 === $afterPhpCount, '`zendtop serve` profiles PHP directory indexes with and without a trailing slash');
         } else {
             check(false, '`zendtop serve` router test server booted');
         }

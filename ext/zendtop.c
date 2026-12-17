@@ -287,8 +287,9 @@ static char *zt_memdup_z(const char *src, size_t len) {
 }
 
 static inline bool zt_is_persistent_internal(const zend_function *func) {
+    /* First-class callables wrap internal functions in temporary closures. */
     return func->type == ZEND_INTERNAL_FUNCTION
-        && !(func->common.fn_flags & ZEND_ACC_CALL_VIA_TRAMPOLINE);
+        && !(func->common.fn_flags & (ZEND_ACC_CALL_VIA_TRAMPOLINE | ZEND_ACC_CLOSURE));
 }
 
 static inline uintptr_t zt_closure_disc(const zend_function *func) {
