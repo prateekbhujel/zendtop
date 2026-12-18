@@ -123,6 +123,11 @@ final class WatchApp
         $files = glob(rtrim($this->watchDir, '/\\').'/*.ztp') ?: [];
         sort($files);
 
+        // Prune deleted/rotated files so seenFiles never grows unbounded in long-running watch sessions.
+        if ([] !== $this->seenFiles) {
+            $this->seenFiles = array_intersect_key($this->seenFiles, array_flip($files));
+        }
+
         $unseen = [];
         foreach ($files as $file) {
             if (!isset($this->seenFiles[$file])) {
