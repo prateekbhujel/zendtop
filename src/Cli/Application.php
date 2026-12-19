@@ -77,6 +77,7 @@ final class Application
         $htmlPath = null;
         $summaryOnly = false;
         $allInternals = false;
+        $extraInternals = [];
         $initialTab = null;
         $cmdTokens = [];
 
@@ -115,6 +116,20 @@ final class Application
                 $allInternals = true;
                 continue;
             }
+            if ('--internals' === $a) {
+                $val = $args[++$i] ?? '';
+                if ('' !== $val) {
+                    $extraInternals[] = $val;
+                }
+                continue;
+            }
+            if (str_starts_with($a, '--internals=')) {
+                $val = substr($a, 12);
+                if ('' !== $val) {
+                    $extraInternals[] = $val;
+                }
+                continue;
+            }
             if (str_starts_with($a, '--tab=')) {
                 $initialTab = $this->parseTab(substr($a, 6));
                 continue;
@@ -122,6 +137,8 @@ final class Application
             $cmdTokens[] = $a;
             $inCmd = true;
         }
+
+        $internalsSpec = implode(',', $extraInternals);
 
         if ([] === $cmdTokens) {
             fwrite(\STDERR, "Usage: zendtop run [--out=file.ztp] [--summary] [--html=flame.html] -- php <script.php> [args...]\n");
@@ -161,12 +178,15 @@ final class Application
         if ($allInternals) {
             $iniLines[] = 'zendtop.all_internals=1';
         }
+        if ('' !== $internalsSpec) {
+            $iniLines[] = 'zendtop.internals="'.str_replace('"', '', $internalsSpec).'"';
+        }
         file_put_contents($iniDir.\DIRECTORY_SEPARATOR.'99-zendtop.ini', implode("\n", $iniLines)."\n");
 
-        $execCmd = $this->buildRunCommand($cmdTokens, $usesNoIni ? $extPath : null, $usesNoIni ? $runDir : null, $usesNoIni && $allInternals);
+        $execCmd = $this->buildRunCommand($cmdTokens, $usesNoIni ? $extPath : null, $usesNoIni ? $runDir : null, $usesNoIni && $allInternals, $usesNoIni ? $internalsSpec : '');
 
         $env = getenv();
-        unset($env['ZENDTOP_OUT'], $env['ZENDTOP_TRIGGER']);
+        unset($env['ZENDTOP_OUT'], $env['ZENDTOP_TRIGGER'], $env['ZENDTOP_INTERNALS'], $env['ZENDTOP_ALL_INTERNALS']);
         $env['ZENDTOP_OUT_DIR'] = $runDir;
         $existingScan = $env['PHP_INI_SCAN_DIR'] ?? null;
         if (\is_string($existingScan) && '' !== $existingScan) {
@@ -177,6 +197,9 @@ final class Application
         }
         if ($allInternals) {
             $env['ZENDTOP_ALL_INTERNALS'] = '1';
+        }
+        if ('' !== $internalsSpec) {
+            $env['ZENDTOP_INTERNALS'] = $internalsSpec;
         }
 
         try {
@@ -248,6 +271,7 @@ final class Application
         $docroot = null;
         $router = null;
         $allInternals = false;
+        $extraInternals = [];
 
         for ($i = 0, $n = \count($args); $i < $n; $i++) {
             $a = $args[$i];
@@ -265,10 +289,21 @@ final class Application
                 $docroot = substr($a, 10);
             } elseif ('--all-internals' === $a) {
                 $allInternals = true;
+            } elseif ('--internals' === $a) {
+                $val = $args[++$i] ?? '';
+                if ('' !== $val) {
+                    $extraInternals[] = $val;
+                }
+            } elseif (str_starts_with($a, '--internals=')) {
+                $val = substr($a, 12);
+                if ('' !== $val) {
+                    $extraInternals[] = $val;
+                }
             } elseif (null === $router && !str_starts_with($a, '-')) {
                 $router = $a;
             }
         }
+        $internalsSpec = implode(',', $extraInternals);
 
         $cwd = getcwd() ?: '.';
         if (null === $docroot) {
@@ -313,6 +348,10 @@ final class Application
             $serverCmd[] = '-d';
             $serverCmd[] = 'zendtop.all_internals=1';
         }
+        if ('' !== $internalsSpec) {
+            $serverCmd[] = '-d';
+            $serverCmd[] = self::iniSetting('zendtop.internals', $internalsSpec);
+        }
         $serverCmd[] = '-S';
         $serverCmd[] = "{$host}:{$port}";
         $serverCmd[] = '-t';
@@ -322,10 +361,13 @@ final class Application
         }
 
         $env = getenv();
-        unset($env['ZENDTOP_OUT'], $env['ZENDTOP_TRIGGER']);
+        unset($env['ZENDTOP_OUT'], $env['ZENDTOP_TRIGGER'], $env['ZENDTOP_INTERNALS'], $env['ZENDTOP_ALL_INTERNALS']);
         $env['ZENDTOP_OUT_DIR'] = $watchDir;
         if ($allInternals) {
             $env['ZENDTOP_ALL_INTERNALS'] = '1';
+        }
+        if ('' !== $internalsSpec) {
+            $env['ZENDTOP_INTERNALS'] = $internalsSpec;
         }
 
         $nullDev = 'Windows' === \PHP_OS_FAMILY ? 'NUL' : '/dev/null';
@@ -692,7 +734,7 @@ Quick examples (run from inside any PHP / Laravel / Symfony / WordPress folder):
   zendtop watch /tmp/zendtop          Stream live PHP-FPM / Docker / VPS profiles
 
 Commands:
-  zendtop serve [--host=127.0.0.1] [--port=8000] [--docroot=public] [router.php]
+  zendtop serve [--host=127.0.0.1] [--port=8000] [--docroot=public] [--internals=<list>] [router.php]
       Launch PHP's dev server with zendtop attached and stream every HTTP request live.
 
   zendtop watch [dir]
@@ -705,6 +747,7 @@ Commands:
         -o, --out=<file.ztp>   Save profile to disk
         --html=<file.html>     Also export a standalone interactive HTML flamegraph
         --summary              Print CLI summary instead of launching TUI
+        --internals=<list>     Also observe selected internal functions (e.g. ob_start,ob_get_clean,ob_*,PDO::prepare)
         --all-internals        Observe every internal PHP function (higher overhead)
         --tab=overview|flame|sql|diff
 
@@ -737,7 +780,7 @@ TEXT);
         ));
         $procSuffix = $p->processes > 1 ? sprintf(' | Procs: %d', $p->processes) : '';
         fwrite(\STDOUT, sprintf(
-            "   Wall: %s | Peak RAM: %s | Calls: %s | SQL: %d (%s) | N+1: %d%s\n\n",
+            "   Wall: %s | Peak RAM: %s | Calls: %s | SQL: %d (%s) | N+1: %d%s\n",
             Format::ns($p->wallNs),
             Format::bytes($p->peakMemBytes),
             Format::count($p->totalCalls),
@@ -746,6 +789,12 @@ TEXT);
             $p->nPlusOneCount(),
             $procSuffix,
         ));
+        $internalsNote = match ($p->internalsMode) {
+            'all' => 'all PHP internals observed',
+            'custom' => 'SQL/IO/JSON + '.implode(', ', $p->extraInternals).' (unobserved internals roll into caller self)',
+            default => 'SQL/IO/JSON only (other PHP internals roll into caller self; pass --internals=fn1,fn2)',
+        };
+        fwrite(\STDOUT, "   Internals: {$internalsNote}\n\n");
 
         fwrite(\STDOUT, "Top Hotspots (by Self Time):\n");
         foreach (\array_slice($p->sortedFuncs('self_ns'), 0, 10) as $f) {
@@ -1161,7 +1210,7 @@ PHP;
      * @param list<string> $cmd
      * @return list<string>
      */
-    private function buildRunCommand(array $cmd, ?string $extPath, ?string $outDir, bool $allInternals): array
+    private function buildRunCommand(array $cmd, ?string $extPath, ?string $outDir, bool $allInternals, string $internalsSpec = ''): array
     {
         $flags = [];
         if (null !== $extPath) {
@@ -1178,6 +1227,10 @@ PHP;
             if ($allInternals) {
                 $flags[] = '-d';
                 $flags[] = 'zendtop.all_internals=1';
+            }
+            if ('' !== $internalsSpec) {
+                $flags[] = '-d';
+                $flags[] = self::iniSetting('zendtop.internals', $internalsSpec);
             }
         }
 

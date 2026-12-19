@@ -84,6 +84,16 @@ final class ProfileLoader
             );
         }
 
+        $extraInternals = [];
+        if (\is_array($meta['extra_internals'] ?? null)) {
+            foreach ($meta['extra_internals'] as $pat) {
+                if (\is_string($pat) && '' !== $pat) {
+                    $extraInternals[] = $pat;
+                }
+            }
+        }
+        $internalsMode = (string) ($meta['internals_mode'] ?? ([] !== $extraInternals ? 'custom' : 'default'));
+
         return new Profile(
             sourcePath: $sourcePath,
             phpVersion: (string) ($meta['php_version'] ?? PHP_VERSION),
@@ -104,6 +114,8 @@ final class ProfileLoader
             httpUri: (string) ($meta['http_uri'] ?? ''),
             httpStatus: (int) ($meta['http_status'] ?? 0),
             processes: max(1, (int) ($meta['processes'] ?? 1)),
+            internalsMode: $internalsMode,
+            extraInternals: $extraInternals,
         );
     }
 
@@ -241,7 +253,14 @@ final class ProfileLoader
             'sql_dropped' => $sqlDropped,
             'total_sql_ns' => $totalSqlNs,
             'processes' => $procCount,
+            'internals_mode' => (string) ($primaryMeta['internals_mode'] ?? 'default'),
         ];
+        if ('all' !== $outMeta['internals_mode']) {
+            $outMeta['unobserved_internals_attribution'] = 'caller_self';
+        }
+        if (\is_array($primaryMeta['extra_internals'] ?? null) && [] !== $primaryMeta['extra_internals']) {
+            $outMeta['extra_internals'] = array_values($primaryMeta['extra_internals']);
+        }
         if (!empty($primaryMeta['http_method'])) {
             $outMeta['http_method'] = (string) $primaryMeta['http_method'];
             $outMeta['http_uri'] = (string) ($primaryMeta['http_uri'] ?? '');

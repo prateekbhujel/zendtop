@@ -38,6 +38,14 @@ final class QueryNormalizer
         return $s;
     }
 
+    public static function isControlStatement(string $normalizedSql): bool
+    {
+        return 1 === preg_match(
+            '/^(?:BEGIN(?:\s+(?:DEFERRED|IMMEDIATE|EXCLUSIVE|WORK|TRANSACTION))?|\bSTART\s+TRANSACTION|COMMIT(?:\s+(?:WORK|TRANSACTION))?|ROLLBACK(?:\s+(?:WORK|TRANSACTION|TO\b.*))?|SAVEPOINT\b.*|RELEASE(?:\s+SAVEPOINT)?\b.*|SET\b.*|PRAGMA\b.*|USE\b.*|DEALLOCATE\b.*|PREPARE\b.*)$/i',
+            trim($normalizedSql),
+        );
+    }
+
     /**
      * @param list<SqlEvent> $events
      * @return list<SqlGroup>
@@ -75,11 +83,12 @@ final class QueryNormalizer
 
         $groups = [];
         foreach ($buckets as $b) {
-            if ($b['count'] >= $nPlusOneThreshold) {
+            $isControl = self::isControlStatement($b['normalized']);
+            if (!$isControl && $b['count'] >= $nPlusOneThreshold) {
                 $severity = SqlGroup::SEVERITY_N_PLUS_ONE;
             } elseif ($b['maxNs'] >= $slowQueryNs) {
                 $severity = SqlGroup::SEVERITY_SLOW;
-            } elseif ($b['count'] >= 2) {
+            } elseif (!$isControl && $b['count'] >= 2) {
                 $severity = SqlGroup::SEVERITY_DUP;
             } else {
                 $severity = SqlGroup::SEVERITY_OK;

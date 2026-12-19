@@ -92,6 +92,9 @@ final class Format
     /** @var array<string, string|null> */
     private static array $bladePathCache = [];
 
+    /** @var array<string, array{name: string, debugInfo: array<int, int>, sourceFile: ?string}|null> */
+    private static array $twigCache = [];
+
     public static function truncate(string $s, int $max): string
     {
         if ($max <= 0) {
@@ -150,5 +153,94 @@ final class Format
         $label = false !== $pos ? substr($orig, $pos + \strlen('/resources/views/')) : basename($orig);
 
         return self::$bladePathCache[$file] = '' !== $label ? $label : null;
+    }
+
+    /**
+     * Resolves a compiled Twig template (__TwigTemplate_*) back to its template name,
+     * mapped original Twig line number, and optional source file path on disk.
+     *
+     * @return array{name: string, line: int, sourceFile: ?string}|null
+     */
+    public static function twigTemplateCallsite(string $file, int $compiledLine): ?array
+    {
+        if ('' === $file || !str_ends_with($file, '.php')) {
+            return null;
+        }
+
+        if (!\array_key_exists($file, self::$twigCache)) {
+            if (\count(self::$twigCache) >= 64) {
+                array_shift(self::$twigCache);
+            }
+            self::$twigCache[$file] = self::parseCompiledTwig($file);
+        }
+
+        $info = self::$twigCache[$file];
+        if (null === $info) {
+            return null;
+        }
+
+        $twigLine = 0;
+        if ($compiledLine > 0 && [] !== $info['debugInfo']) {
+            foreach ($info['debugInfo'] as $phpLn => $srcLn) {
+                if ($compiledLine >= $phpLn) {
+                    $twigLine = $srcLn;
+                    break;
+                }
+            }
+        }
+
+        return [
+            'name' => $info['name'],
+            'line' => $twigLine,
+            'sourceFile' => $info['sourceFile'],
+        ];
+    }
+
+    /** @return array{name: string, debugInfo: array<int, int>, sourceFile: ?string}|null */
+    private static function parseCompiledTwig(string $file): ?array
+    {
+        if (!is_file($file) || !is_readable($file) || (int) filesize($file) > 1_000_000) {
+            return null;
+        }
+
+        $src = @file_get_contents($file);
+        if (!\is_string($src) || !str_contains($src, 'class __TwigTemplate_')) {
+            return null;
+        }
+
+        $name = null;
+        if (preg_match('/\/\*\s*(.+?)\s*\*\/\s*\r?\nclass\s+__TwigTemplate_/', $src, $m)) {
+            $name = trim($m[1]);
+        } elseif (preg_match('/function\s+getTemplateName\s*\(\)[^\{]*\{\s*return\s+["\']([^"\']+)["\']/', $src, $m)) {
+            $name = trim($m[1]);
+        }
+        if (null === $name || '' === $name) {
+            return null;
+        }
+
+        /** @var array<int, int> $debugInfo */
+        $debugInfo = [];
+        if (preg_match('/function\s+getDebugInfo\s*\(\)[^\{]*\{\s*return\s+(?:array\s*\(|\[)([^;\)]+)/s', $src, $dm)) {
+            if (preg_match_all('/(\d+)\s*=>\s*(\d+)/', $dm[1], $pairs, \PREG_SET_ORDER)) {
+                foreach ($pairs as $pair) {
+                    $debugInfo[(int) $pair[1]] = (int) $pair[2];
+                }
+                krsort($debugInfo, \SORT_NUMERIC);
+            }
+        }
+
+        $sourceFile = null;
+        if (preg_match('/new\s+Source\s*\(.*,\s*"'.preg_quote($name, '/').'"\s*,\s*"((?:[^"\\\\]|\\\\.)+)"\s*\)/s', $src, $sm)) {
+            $cand = stripcslashes($sm[1]);
+            if (is_file($cand) && is_readable($cand)) {
+                $sourceFile = $cand;
+            }
+        }
+
+        return [
+            'name' => $name,
+            'debugInfo' => $debugInfo,
+            'sourceFile' => $sourceFile,
+        ];
     }
 }

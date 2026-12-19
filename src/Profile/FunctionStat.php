@@ -27,4 +27,12 @@ final readonly class FunctionStat
 
         return basename($this->file).($this->line > 0 ? ':'.$this->line : '');
     }
+
+    public function isVendorOrCore(): bool
+    {
+        return str_contains($this->file, '/vendor/')
+            || str_contains($this->file, '\\vendor\\')
+            || str_contains($this->file, '/wp-includes/')
+            || str_contains($this->file, '\\wp-includes\\');
+    }
 }

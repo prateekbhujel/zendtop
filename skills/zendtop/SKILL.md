@@ -30,6 +30,7 @@ On a fresh install, run `$ZT run --summary -- php -r "echo PHP_VERSION, PHP_EOL;
 | Situation | What to run |
 | :--- | :--- |
 | Slow PHP script, cron, Artisan command, Symfony Console, queue worker, or PHPUnit/Pest test | `$ZT run --summary -o /tmp/zt-before.ztp -- <php command>` |
+| Isolate specific internal PHP calls (for example `ob_start`/`ob_get_clean` or `preg_*`) | `$ZT run --summary --internals=ob_*,preg_match -- <php command>` |
 | Local HTTP route (agent non-interactive shell) | Start `php -S` with `ZENDTOP_OUT_DIR`, hit route with `curl`, inspect with `$ZT view --summary` (see Section 4) |
 | User wants to browse their own web app interactively | Tell the user to run `zendtop serve` in their terminal |
 | Saved `.ztp` file from a server or teammate | `$ZT view --summary <file.ztp>` |
@@ -101,3 +102,4 @@ Note: if the project uses a custom router (for example Laravel `public/index.php
 - Never `cat` or `read_file` a raw `.ztp` JSON file into agent context.
 - Always pass `--summary` to `run` and `view`, or `--markdown` to `diff`, inside agent shells.
 - Never fabricate before/after numbers; always run `zendtop diff --markdown` on real captures.
+- Remember that unobserved internal PHP functions roll their time and allocations into their PHP caller's `self_ns` / `self_alloc` (`meta.unobserved_internals_attribution: "caller_self"`). Use `--internals=<csv>` to measure specific internals separately without `--all-internals` overhead.

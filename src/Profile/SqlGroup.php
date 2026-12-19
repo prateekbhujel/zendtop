@@ -39,8 +39,38 @@ final readonly class SqlGroup
                 return $blade;
             }
         }
+        if (str_starts_with($this->caller, '__TwigTemplate_')) {
+            $twig = Format::twigTemplateCallsite($this->file, $this->line);
+            if (null !== $twig) {
+                return $twig['name'];
+            }
+        }
 
         return $this->caller;
+    }
+
+    public function sourceFile(): string
+    {
+        if (str_starts_with($this->caller, '__TwigTemplate_')) {
+            $twig = Format::twigTemplateCallsite($this->file, $this->line);
+            if (null !== $twig && null !== $twig['sourceFile'] && $twig['line'] > 0) {
+                return $twig['sourceFile'];
+            }
+        }
+
+        return $this->file;
+    }
+
+    public function sourceLine(): int
+    {
+        if (str_starts_with($this->caller, '__TwigTemplate_')) {
+            $twig = Format::twigTemplateCallsite($this->file, $this->line);
+            if (null !== $twig && null !== $twig['sourceFile'] && $twig['line'] > 0) {
+                return $twig['line'];
+            }
+        }
+
+        return $this->line;
     }
 
     public function shortCallsite(): string
@@ -49,6 +79,16 @@ final readonly class SqlGroup
             $blade = Format::bladeViewPath($this->file);
             if (null !== $blade) {
                 return $this->line > 0 ? "{$blade} (compiled:{$this->line})" : $blade;
+            }
+        }
+        if (str_starts_with($this->caller, '__TwigTemplate_')) {
+            $twig = Format::twigTemplateCallsite($this->file, $this->line);
+            if (null !== $twig) {
+                if ($twig['line'] > 0) {
+                    return "{$twig['name']}:{$twig['line']}";
+                }
+
+                return $this->line > 0 ? "{$twig['name']} (compiled:{$this->line})" : $twig['name'];
             }
         }
 
