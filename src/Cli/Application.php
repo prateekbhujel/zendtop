@@ -22,7 +22,7 @@ use ZendTop\Tui\WatchApp;
 
 final class Application
 {
-    public const VERSION = '0.2.1';
+    public const VERSION = '0.2.2';
 
     public function __construct(
         private readonly string $rootDir,
@@ -434,9 +434,8 @@ final class Application
                 return 0;
             }
 
-            $hint = "Open {$url} in your browser (docroot: {$docroot}).\n"
-                ."Every PHP request streams here live. Static files (.css/.js/.png) are ignored.\n"
-                ."Press Enter on any slow request to inspect Flamegraph, SQL N+1s, and PHP source.";
+            $hint = "Open {$url} (docroot: {$docroot})\n"
+                ."Requests stream here live. Press Enter to inspect.";
 
             $watch = new WatchApp($this->createDriver(), $watchDir, 'serve', $url, $hint);
             $watch->run();
@@ -490,12 +489,12 @@ final class Application
             return 0;
         }
 
-        $hint = "Watching directory: {$dir}\n\n"
-            ."Point PHP-FPM / Docker / FrankenPHP / CLI at this directory:\n"
+        $hint = "Watching {$dir}\n\n"
+            ."In php.ini:\n"
             ."  zendtop.output_dir={$dir}\n"
-            ."  zendtop.trigger=my-secret   (optional: only profile requests with header X-ZendTop: my-secret)\n\n"
-            ."Trigger a single production request safely:\n"
-            ."  curl -H \"X-ZendTop: my-secret\" https://your-app.com/slow-page";
+            ."  zendtop.trigger=<secret>   (required on prod)\n\n"
+            ."Trigger one request:\n"
+            ."  curl -H \"X-ZendTop: <secret>\" https://your-app.com/slow-page";
 
         $watch = new WatchApp($this->createDriver(), $dir, 'watch', $dir, $hint);
         $watch->run();
@@ -701,15 +700,17 @@ final class Application
         $hasTerm = NativeTerminalDriver::isAvailable();
         $hasNativeTty = ZendTopTerminalDriver::isAvailable();
         $tuiLabel = match (true) {
-            $hasTerm => 'ext-terminal (Io\\Terminal native C)',
-            $hasNativeTty => ('Windows' === \PHP_OS_FAMILY ? 'zendtop-win32 (built-in native Win32 console)' : 'zendtop-tty (built-in native C tty)'),
-            null !== $extPath => ('Windows' === \PHP_OS_FAMILY ? 'zendtop-win32 (built-in native Win32 console on TUI launch)' : 'zendtop-tty (built-in native C tty on TUI launch)'),
-            default => ('Windows' === \PHP_OS_FAMILY ? 'windows-con (native Win32 console auto-enabled once extension downloads)' : 'posix-tty (native C tty auto-enabled once extension downloads)'),
+            $hasTerm => 'ext-terminal (native C)',
+            $hasNativeTty => ('Windows' === \PHP_OS_FAMILY ? 'zendtop-win32 (native Win32)' : 'zendtop-tty (native C)'),
+            null !== $extPath => ('Windows' === \PHP_OS_FAMILY ? 'zendtop-win32 (on TUI launch)' : 'zendtop-tty (on TUI launch)'),
+            default => ('Windows' === \PHP_OS_FAMILY ? 'windows-con' : 'posix-tty'),
         };
+        $iniFile = php_ini_loaded_file();
 
         fwrite(\STDOUT, "zendtop v".self::VERSION." doctor\n");
         fwrite(\STDOUT, "  PHP version    : ".PHP_VERSION." (".PHP_SAPI.")\n");
-        fwrite(\STDOUT, "  zendtop ext    : ".($extPath ?? 'NOT INSTALLED (auto-downloads on first `zendtop run`, or run `zendtop build`)')."\n");
+        fwrite(\STDOUT, "  Loaded php.ini : ".(\is_string($iniFile) && '' !== $iniFile ? $iniFile : '(none)')."\n");
+        fwrite(\STDOUT, "  zendtop ext    : ".($extPath ?? 'not installed (auto-downloads on first run, or run `zendtop build`)')."\n");
         fwrite(\STDOUT, "  TUI backend    : ".$tuiLabel."\n");
 
         return null !== $extPath ? 0 : 1;
@@ -726,45 +727,30 @@ final class Application
     {
         $ver = self::VERSION;
         fwrite(\STDOUT, <<<TEXT
-zendtop v{$ver} - Terminal profiler for PHP (zend_observer)
+zendtop v{$ver} - Terminal profiler for PHP
 
-Quick examples (run from inside any PHP / Laravel / Symfony / WordPress folder):
-  zendtop serve                       Start local server + live HTTP request profiler
-  zendtop run -- php script.php       Profile a CLI script, Artisan, Console, or PHPUnit
-  zendtop watch /tmp/zendtop          Stream live PHP-FPM / Docker / VPS profiles
+Usage:
+  zendtop serve [options] [router.php]      Local server + live HTTP request profiler
+  zendtop run [options] -- <php cmd...>     Profile a CLI script, queue job, or test
+  zendtop watch [dir]                       Watch a directory of .ztp profiles (PHP-FPM/Herd/XAMPP)
+  zendtop view <file.ztp> [options]         Open a saved profile
+  zendtop diff <before.ztp> <after.ztp>     Compare two profiles (--markdown for PR table)
+  zendtop html <file.ztp> [-o flame.html]   Export standalone HTML flamegraph
+  zendtop bench [--runs=5] -- <php cmd...>  Measure profiler overhead
+  zendtop build                             Compile the C extension locally
+  zendtop doctor                            Show PHP, php.ini, extension, and TUI backend
 
-Commands:
-  zendtop serve [--host=127.0.0.1] [--port=8000] [--docroot=public] [--internals=<list>] [router.php]
-      Launch PHP's dev server with zendtop attached and stream every HTTP request live.
+Serve options:
+  --host=127.0.0.1  --port=8000  --docroot=public
+  --internals=<csv> --all-internals
 
-  zendtop watch [dir]
-      Watch a directory of .ztp profiles (from ZENDTOP_OUT_DIR or zendtop.output_dir).
-      Safe on production VPS/PHP-FPM when paired with zendtop.trigger=<secret> (X-ZendTop header).
-
-  zendtop run [options] -- php <script.php> [args...]
-      Profile a PHP command via zend_observer and open the interactive TUI.
-      Options:
-        -o, --out=<file.ztp>   Save profile to disk
-        --html=<file.html>     Also export a standalone interactive HTML flamegraph
-        --summary              Print CLI summary instead of launching TUI
-        --internals=<list>     Also observe selected internal functions (e.g. ob_start,ob_get_clean,ob_*,PDO::prepare)
-        --all-internals        Observe every internal PHP function (higher overhead)
-        --tab=overview|flame|sql|diff
-
-  zendtop view <file.ztp> [--tab=overview|flame|sql] [--summary]
-      Open a saved .ztp profile in the interactive TUI.
-
-  zendtop diff <before.ztp> <after.ztp> [--markdown]
-      Compare two profiles in TUI diff view or print a PR-ready Markdown table.
-
-  zendtop html <file.ztp> [-o flame.html]
-      Export a zero-dependency interactive SVG/HTML flamegraph.
-
-  zendtop bench [--runs=5] -- php <script.php>
-      Measure raw PHP vs zendtop idle & active profiling overhead.
-
-  zendtop build     Build the native C extension locally from source
-  zendtop doctor    Verify PHP, zendtop extension, and TUI backend
+Run / View options:
+  -o, --out=<file.ztp>       Save profile
+  --html=<file.html>         Export HTML flamegraph
+  --summary                  Print CLI summary (no TUI)
+  --internals=<csv>          Trace extra internals (e.g. ob_*,PDO::prepare)
+  --all-internals            Trace all PHP internals
+  --tab=overview|flame|sql|diff
 
 TEXT);
 
@@ -774,7 +760,7 @@ TEXT);
     public function printSummary(Profile $p): void
     {
         fwrite(\STDOUT, sprintf(
-            "\n⚡ zendtop summary - %s (PHP %s)\n",
+            "\nzendtop summary - %s (PHP %s)\n",
             $p->displayScript(),
             $p->phpVersion,
         ));
@@ -790,9 +776,9 @@ TEXT);
             $procSuffix,
         ));
         $internalsNote = match ($p->internalsMode) {
-            'all' => 'all PHP internals observed',
-            'custom' => 'SQL/IO/JSON + '.implode(', ', $p->extraInternals).' (unobserved internals roll into caller self)',
-            default => 'SQL/IO/JSON only (other PHP internals roll into caller self; pass --internals=fn1,fn2)',
+            'all' => 'all',
+            'custom' => 'default + '.implode(', ', $p->extraInternals).' (untracked roll into caller)',
+            default => 'default (untracked roll into caller; use --internals=...)',
         };
         fwrite(\STDOUT, "   Internals: {$internalsNote}\n\n");
 

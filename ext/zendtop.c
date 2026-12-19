@@ -2234,7 +2234,7 @@ static PHP_RINIT_FUNCTION(zendtop) {
             while (dlen > 1 && (out_dir[dlen - 1] == '/' || out_dir[dlen - 1] == '\\')) {
                 dlen--;
             }
-            size_t buf_len = dlen + 96;
+            size_t buf_len = dlen + 128;
             char *tmp = (char *)malloc(buf_len);
             char *fin = (char *)malloc(buf_len);
             if (!tmp || !fin) {
@@ -2243,8 +2243,18 @@ static PHP_RINIT_FUNCTION(zendtop) {
                 ZTG(active) = false;
                 return SUCCESS;
             }
+#ifdef ZTS
+#ifdef PHP_WIN32
+            unsigned long long tid = (unsigned long long)GetCurrentThreadId();
+#else
+            unsigned long long tid = (unsigned long long)(uintptr_t)tsrm_thread_id();
+#endif
+            snprintf(tmp, buf_len, "%.*s/.ztp-%ld-%llx-%llu.tmp", (int)dlen, out_dir, pid, tid, (unsigned long long)seq);
+            snprintf(fin, buf_len, "%.*s/%lld-%ld-%llx-%06llu.ztp", (int)dlen, out_dir, ts, pid, tid, (unsigned long long)seq);
+#else
             snprintf(tmp, buf_len, "%.*s/.ztp-%ld-%llu.tmp", (int)dlen, out_dir, pid, (unsigned long long)seq);
             snprintf(fin, buf_len, "%.*s/%lld-%ld-%06llu.ztp", (int)dlen, out_dir, ts, pid, (unsigned long long)seq);
+#endif
             ZTG(output_path) = tmp;
             ZTG(output_final_path) = fin;
         }

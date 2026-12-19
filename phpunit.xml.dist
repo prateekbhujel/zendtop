@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<phpunit bootstrap="tests/bootstrap.php"
+         colors="true"
+         failOnRisky="true"
+         failOnWarning="true">
+    <testsuites>
+        <testsuite name="Extension">
+            <directory>tests/Extension</directory>
+        </testsuite>
+        <testsuite name="Sql">
+            <directory>tests/Sql</directory>
+        </testsuite>
+        <testsuite name="Profile">
+            <directory>tests/Profile</directory>
+        </testsuite>
+        <testsuite name="Cli">
+            <directory>tests/Cli</directory>
+        </testsuite>
+        <testsuite name="Tui">
+            <directory>tests/Tui</directory>
+        </testsuite>
+    </testsuites>
+</phpunit>

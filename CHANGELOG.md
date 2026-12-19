@@ -4,6 +4,29 @@ All notable changes to `zendtop` are documented in this file.
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-19
+
+Tested across Laravel 9 to 13, Symfony 8 (Doctrine + Twig), and WordPress 7.
+
+### Profiling and frameworks
+
+- Added `--internals=<csv>` and `zendtop.internals` (`PHP_INI_SYSTEM`) to trace selected internal PHP functions (exact names, `prefix*`, or `Class::method`) without `--all-internals` overhead.
+- Profiles now record `internals_mode`, `extra_internals`, and `unobserved_internals_attribution` (`caller_self`), and `--summary` prints an `Internals:` line.
+- Added faster function lookup in `ext/zendtop.c` for named user functions and methods, plus thread-safe ZTS output filenames (for Windows XAMPP/Laragon Apache `mod_php` TS).
+- Added SQL capture for native `SQLite3`, `mysqli::multi_query`, and `pg_query` / `pg_query_params`.
+- Resolved compiled Laravel Blade views (`.blade.php`) and Twig templates (`.html.twig` with mapped lines) in SQL and Diagnostics, and skipped Doctrine ORM `Proxies/` in SQL caller attribution.
+- Stopped flagging transaction/session control statements (`BEGIN`, `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `PRAGMA`, `SET`) as `N+1` or `DUP`, shortened PHP 8.4+ file-level closure paths, and included WordPress `/wp-includes/` in the `v` ("App Only") filter.
+
+### Server, CLI, and security
+
+- `zendtop serve` now serves Laravel `public/storage` symlinks while blocking path traversal and symlinked `.php` execution outside the document root, uses a `0700` temp directory, and cleans up cleanly on `SIGINT`/`SIGTERM`.
+- Enforced `PHP_INI_SYSTEM` precedence over `ZENDTOP_OUT`, `ZENDTOP_ALL_INTERNALS`, and `ZENDTOP_INTERNALS` env vars, added `O_NOFOLLOW` and write-error cleanup in the native writer, and reused destroyed fiber stack slots.
+- `zendtop doctor` now prints the loaded `php.ini` path.
+- Refreshed `SourceSnippet` cache on file edits, pruned deleted `.ztp` files from `WatchApp::$seenFiles`, and tightened TUI/CLI copy and documentation (including Laravel Herd, Laragon, and XAMPP guides).
+- Organized tests into PHPUnit suites under `tests/` while keeping zero-dependency `make test` / `php tests/run_tests.php`.
+
+[Full diff](https://github.com/prateekbhujel/zendtop/compare/v0.2.1...v0.2.2)
+
 ## [0.2.1] - 2026-12-17
 
 This release makes it easier to follow a slow request from PHP-FPM to the application code that issued a query. CLI profiles now include PHP child processes, so a command such as `php artisan test` also shows work done by the test runner.
