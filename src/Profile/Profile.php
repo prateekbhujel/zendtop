@@ -160,18 +160,19 @@ final class Profile
             }
             $isN1 = SqlGroup::SEVERITY_N_PLUS_ONE === $g->severity;
             $coveredCallers[$g->caller] = true;
+            $displayCaller = $g->displayCaller();
             $node = $this->hottestNodeByName($g->caller);
 
             $out[] = new Diagnostic(
                 kind: $isN1 ? Diagnostic::KIND_N_PLUS_ONE : Diagnostic::KIND_SQL_SLOW,
                 badge: $isN1 ? 'N+1' : 'SQL',
-                title: $g->caller,
+                title: $displayCaller,
                 impact: sprintf('%dx · %s', $g->count, Format::ns($g->totalNs)),
                 summary: $isN1
                     ? sprintf('Repeated %dx (%s of wall) at %s', $g->count, Format::pct($g->totalNs, $totalWall), $g->shortCallsite())
                     : sprintf('Slow query max %s at %s', Format::ns($g->maxNs), $g->shortCallsite()),
                 advice: $isN1
-                    ? sprintf('Executed %dx in a loop from %s. Batch with WHERE ... IN (?) or eager-load.', $g->count, $g->caller)
+                    ? sprintf('Executed %dx in a loop from %s. Batch with WHERE ... IN (?) or eager-load.', $g->count, $displayCaller)
                     : 'Single query exceeded 10ms. Check indexes and EXPLAIN plan.',
                 file: $g->file,
                 line: $g->line,
@@ -223,6 +224,7 @@ final class Profile
         }
 
         // 3. Top non-SQL CPU hotspot (userland or expensive internal)
+        $cpuDenom = $this->processes > 1 ? max(1, $this->totalMetric('time')) : $totalWall;
         foreach ($this->sortedFuncs('self_ns') as $f) {
             if (str_starts_with($f->name, '{main')) {
                 continue;
@@ -230,7 +232,7 @@ final class Profile
             if (str_starts_with($f->name, 'PDO') || isset($coveredCallers[$f->name])) {
                 continue;
             }
-            if (($f->selfNs / $totalWall) < 0.03) {
+            if (($f->selfNs / $cpuDenom) < 0.03) {
                 break;
             }
             $already = false;
@@ -249,13 +251,13 @@ final class Profile
                 badge: 'CPU',
                 title: $f->name,
                 impact: Format::ns($f->selfNs).' self',
-                summary: sprintf('%s of wall time across %s calls', Format::pct($f->selfNs, $totalWall), Format::count($f->calls)),
+                summary: sprintf('%s of %s across %s calls', Format::pct($f->selfNs, $cpuDenom), $this->processes > 1 ? 'total time' : 'wall time', Format::count($f->calls)),
                 advice: sprintf('%s spends %s in self time across %s calls (%s avg). Reduce call frequency or hoist repeated work.', $f->name, Format::ns($f->selfNs), Format::count($f->calls), Format::ns(intdiv($f->selfNs, max(1, $f->calls)))),
                 file: $f->file,
                 line: $f->line,
                 metrics: [
-                    'Self Time' => Format::ns($f->selfNs).' ('.Format::pct($f->selfNs, $totalWall).')',
-                    'Incl Time' => Format::ns($f->inclNs).' ('.Format::pct($f->inclNs, $totalWall).')',
+                    'Self Time' => Format::ns($f->selfNs).' ('.Format::pct($f->selfNs, $cpuDenom).')',
+                    'Incl Time' => Format::ns($f->inclNs).' ('.Format::pct($f->inclNs, $cpuDenom).')',
                     'Self Alloc' => Format::bytes($f->selfAlloc),
                     'Calls' => Format::count($f->calls),
                 ],

@@ -815,6 +815,332 @@ PHP);
         "version {$appVer} matches across Application.php, ext/php_zendtop.h, and install.sh",
     );
 
+    // 24. PHP_INI_SYSTEM output_dir takes precedence over ZENDTOP_OUT / ZENDTOP_ALL_INTERNALS env vars
+    $iniPrecDir = $tmpDir.'/ini-prec-dir';
+    mkdir($iniPrecDir, 0700, true);
+    $envHijackOut = $tmpDir.'/env-hijack.ztp';
+    $precEnv = getenv();
+    $precEnv['ZENDTOP_OUT'] = $envHijackOut;
+    $precEnv['ZENDTOP_ALL_INTERNALS'] = '1';
+    $precProc = proc_open(
+        [
+            PHP_BINARY,
+            '-d', 'extension="'.$ext.'"',
+            '-d', 'zendtop.output=',
+            '-d', 'zendtop.output_dir="'.$iniPrecDir.'"',
+            '-d', 'zendtop.all_internals=0',
+            '-r', '$x = strlen("hello"); echo $x;',
+        ],
+        [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
+        $precPipes,
+        $root,
+        $precEnv,
+    );
+    $precExit = -1;
+    if (\is_resource($precProc)) {
+        fclose($precPipes[0]);
+        stream_get_contents($precPipes[1]);
+        fclose($precPipes[1]);
+        stream_get_contents($precPipes[2]);
+        fclose($precPipes[2]);
+        $precExit = proc_close($precProc);
+    }
+    $iniPrecFiles = glob($iniPrecDir.'/*.ztp') ?: [];
+    $iniPrecProfile = [] !== $iniPrecFiles ? ProfileLoader::loadFile($iniPrecFiles[0]) : null;
+    $hasStrlen = false;
+    if (null !== $iniPrecProfile) {
+        foreach ($iniPrecProfile->funcs as $fn) {
+            if ('strlen' === $fn->name) {
+                $hasStrlen = true;
+                break;
+            }
+        }
+    }
+    check(
+        0 === $precExit && !is_file($envHijackOut) && 1 === \count($iniPrecFiles) && !$hasStrlen,
+        'PHP_INI_SYSTEM zendtop.output_dir blocks ZENDTOP_OUT and ZENDTOP_ALL_INTERNALS env overrides',
+    );
+
+    // 25. Native output writer refuses to follow symlinks (POSIX O_NOFOLLOW)
+    if ('Windows' !== \PHP_OS_FAMILY) {
+        $symTarget = $tmpDir.'/symlink-target.txt';
+        $symLink = $tmpDir.'/symlink-out.ztp';
+        file_put_contents($symTarget, 'ORIGINAL_SECRET');
+        symlink($symTarget, $symLink);
+        [$symCode] = runShell([
+            PHP_BINARY,
+            '-d', 'extension="'.$ext.'"',
+            '-d', 'zendtop.output="'.$symLink.'"',
+            '-r', 'echo "ok";',
+        ]);
+        check(
+            0 === $symCode && 'ORIGINAL_SECRET' === file_get_contents($symTarget),
+            'native output writer refuses to overwrite files through symlinks (O_NOFOLLOW)',
+        );
+    }
+
+    // 26. Destroyed fiber slots are reused cleanly without O(N^2) blowup
+    $fiberOut = $tmpDir.'/fiber-reuse.ztp';
+    $fiberScript = $tmpDir.'/fiber_reuse.php';
+    file_put_contents($fiberScript, <<<'PHP'
+<?php
+function fiberBody(): int {
+    Fiber::suspend(1);
+    return 2;
+}
+for ($i = 0; $i < 2000; $i++) {
+    $f = new Fiber(fiberBody(...));
+    $f->start();
+    $f->resume();
+}
+PHP);
+    [$fiberCode] = runShell([
+        PHP_BINARY,
+        '-d', 'extension="'.$ext.'"',
+        '-d', 'zendtop.output="'.$fiberOut.'"',
+        $fiberScript,
+    ]);
+    $fiberProf = 0 === $fiberCode && is_file($fiberOut) ? ProfileLoader::loadFile($fiberOut) : null;
+    $fiberBodyCalls = 0;
+    if (null !== $fiberProf) {
+        foreach ($fiberProf->funcs as $fn) {
+            if ('fiberBody' === $fn->name) {
+                $fiberBodyCalls = $fn->calls;
+            }
+        }
+    }
+    check(
+        null !== $fiberProf && 2000 === $fiberBodyCalls,
+        '2,000 created and destroyed fibers record exact call counts with reused stack slots',
+    );
+
+    // 27. `zendtop serve` router serves Laravel-style public/storage symlinks while blocking traversal and symlinked PHP
+    if ('Windows' !== \PHP_OS_FAMILY) {
+        $symApp = $tmpDir.'/laravel-sym-app';
+        $symPub = $symApp.'/public';
+        $symStorage = $symApp.'/storage/app/public';
+        $symOutDir = $tmpDir.'/laravel-sym-out';
+        mkdir($symPub, 0777, true);
+        mkdir($symStorage, 0777, true);
+        mkdir($symOutDir, 0700, true);
+        file_put_contents($symApp.'/secret.txt', 'TOP_SECRET');
+        file_put_contents($symStorage.'/hello.txt', 'STORAGE_ASSET_OK');
+        file_put_contents($symStorage.'/evil.php', '<?php echo "SYMLINK_PHP_RAN";');
+        symlink($symStorage, $symPub.'/storage');
+        file_put_contents($symPub.'/index.php', '<?php echo "LARAVEL:" . ($_SERVER["REQUEST_URI"] ?? "");');
+        $symRouter = $tmpDir.'/laravel-sym-router.php';
+        file_put_contents($symRouter, \ZendTop\Cli\Application::buildServeRouterCode($symPub, $symPub.'/index.php'));
+
+        $symSock = @stream_socket_server('tcp://127.0.0.1:0', $eno, $estr);
+        $symPort = 18987;
+        if (\is_resource($symSock)) {
+            $sn = stream_socket_get_name($symSock, false);
+            if (\is_string($sn) && preg_match('/:(\d+)$/', $sn, $sm)) {
+                $symPort = (int) $sm[1];
+            }
+            fclose($symSock);
+        }
+        $symProc = proc_open(
+            [
+                PHP_BINARY,
+                '-d', 'extension='.$ext,
+                '-d', 'zendtop.output=',
+                '-d', 'zendtop.output_dir='.$symOutDir,
+                '-d', 'zendtop.trigger=',
+                '-S', "127.0.0.1:{$symPort}",
+                '-t', $symPub,
+                $symRouter,
+            ],
+            [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
+            $symPipes,
+            $symApp,
+        );
+        try {
+            $symReady = false;
+            $deadline = microtime(true) + 4.0;
+            while (microtime(true) < $deadline) {
+                $probe = @fsockopen('127.0.0.1', $symPort, $pe, $ps, 0.2);
+                if (\is_resource($probe)) {
+                    fclose($probe);
+                    $symReady = true;
+                    break;
+                }
+                usleep(50_000);
+            }
+            if ($symReady) {
+                $assetBody = @file_get_contents("http://127.0.0.1:{$symPort}/storage/hello.txt");
+                usleep(100_000);
+                $countAfterAsset = \count(glob($symOutDir.'/*.ztp') ?: []);
+
+                $trav1 = @file_get_contents("http://127.0.0.1:{$symPort}/%2e%2e/secret.txt");
+                $trav2 = @file_get_contents("http://127.0.0.1:{$symPort}/storage/%2e%2e/%2e%2e/secret.txt");
+                $symPhp = @file_get_contents("http://127.0.0.1:{$symPort}/storage/evil.php");
+
+                check(
+                    'STORAGE_ASSET_OK' === $assetBody && 0 === $countAfterAsset,
+                    '`zendtop serve` serves Laravel public/storage symlink assets without writing a .ztp profile',
+                );
+                check(
+                    is_string($trav1) && str_starts_with($trav1, 'LARAVEL:')
+                    && is_string($trav2) && str_starts_with($trav2, 'LARAVEL:')
+                    && is_string($symPhp) && str_starts_with($symPhp, 'LARAVEL:'),
+                    '`zendtop serve` blocks path traversal and refuses direct execution of symlinked PHP outside docroot',
+                );
+            } else {
+                check(false, '`zendtop serve` symlink test server booted');
+            }
+        } finally {
+            if (\is_resource($symProc)) {
+                @proc_terminate($symProc);
+                @proc_close($symProc);
+            }
+        }
+    }
+
+    // 28. `zendtop serve` uses 0700 watch dir and cleans up child php -S + temp dir on SIGTERM
+    if ('Windows' !== \PHP_OS_FAMILY && \function_exists('pcntl_signal') && \function_exists('posix_kill')) {
+        $sigDocroot = $tmpDir.'/sig-serve-docroot';
+        mkdir($sigDocroot, 0777, true);
+        file_put_contents($sigDocroot.'/index.php', '<?php echo "OK";');
+        $sigSock = @stream_socket_server('tcp://127.0.0.1:0', $eno, $estr);
+        $sigPort = 18988;
+        if (\is_resource($sigSock)) {
+            $sn = stream_socket_get_name($sigSock, false);
+            if (\is_string($sn) && preg_match('/:(\d+)$/', $sn, $sm)) {
+                $sigPort = (int) $sm[1];
+            }
+            fclose($sigSock);
+        }
+        $sigStdout = $tmpDir.'/sig-serve.stdout';
+        $sigStderr = $tmpDir.'/sig-serve.stderr';
+        $sigProc = proc_open(
+            [PHP_BINARY, $root.'/bin/zendtop', 'serve', '--port='.$sigPort, '--docroot='.$sigDocroot],
+            [0 => ['file', '/dev/null', 'r'], 1 => ['file', $sigStdout, 'w'], 2 => ['file', $sigStderr, 'w']],
+            $sigPipes,
+            $root,
+        );
+        $sigWatchDir = null;
+        $sigDirMode = 0;
+        if (\is_resource($sigProc)) {
+            $deadline = microtime(true) + 4.0;
+            while (microtime(true) < $deadline) {
+                $outStr = is_file($sigStdout) ? (string) file_get_contents($sigStdout) : '';
+                if (preg_match('/dir:\s+([^)]+)\)/', $outStr, $dm)) {
+                    $sigWatchDir = $dm[1];
+                    clearstatcache(true, $sigWatchDir);
+                    $sigDirMode = is_dir($sigWatchDir) ? (fileperms($sigWatchDir) & 0777) : 0;
+                    break;
+                }
+                usleep(50_000);
+            }
+            $st = proc_get_status($sigProc);
+            if (!empty($st['pid'])) {
+                posix_kill((int) $st['pid'], \SIGTERM);
+            }
+            $exitDeadline = microtime(true) + 3.0;
+            while (microtime(true) < $exitDeadline && proc_get_status($sigProc)['running']) {
+                usleep(50_000);
+            }
+            @proc_close($sigProc);
+        }
+        if (null !== $sigWatchDir) {
+            clearstatcache(true, $sigWatchDir);
+        }
+        $portReleased = false;
+        $rebind = @stream_socket_server("tcp://127.0.0.1:{$sigPort}", $reErr, $reStr);
+        if (\is_resource($rebind)) {
+            $portReleased = true;
+            fclose($rebind);
+        }
+        check(
+            null !== $sigWatchDir && 0700 === $sigDirMode && !is_dir($sigWatchDir) && $portReleased,
+            '`zendtop serve` uses 0700 temp dir and cleanly shuts down php -S + removes temp dir on SIGTERM',
+        );
+    }
+
+    // 29. Single-process `zendtop run -o <unwritable>` fails cleanly without uncaught exception
+    $badSingleOut = $tmpDir.'/no-such-dir-xyz/single.ztp';
+    [$badSingleCode, , $badSingleErr] = runShell([
+        PHP_BINARY, $root.'/bin/zendtop', 'run', '--summary', '-o', $badSingleOut,
+        '--', PHP_BINARY, '-r', 'echo "done";',
+    ]);
+    check(
+        0 !== $badSingleCode && str_contains($badSingleErr, 'could not save profile') && !str_contains($badSingleErr, 'Uncaught RuntimeException'),
+        'single-process `zendtop run -o` reports save errors cleanly without uncaught RuntimeException',
+    );
+
+    // 30. Compiled Laravel Blade views resolve back to their original .blade.php path in SQL & Diagnostics
+    $bladeDir = $tmpDir.'/storage/framework/views';
+    mkdir($bladeDir, 0777, true);
+    $compiledBlade = $bladeDir.'/5a228707163a0bb65255371f982a3ae3.php';
+    file_put_contents($compiledBlade, "<?php foreach (\$orders as \$o) { echo \$o->user->name; } ?>\n<?php /**PATH /var/www/app/resources/views/orders/index.blade.php ENDPATH**/ ?>\n");
+    $bladeEvents = [];
+    for ($i = 0; $i < 10; $i++) {
+        $bladeEvents[] = new \ZendTop\Profile\SqlEvent(
+            sql: 'select * from "users" where "users"."id" = ? limit 1',
+            ns: 50_000,
+            alloc: 128,
+            caller: '{main:5a228707163a0bb65255371f982a3ae3.php}',
+            file: $compiledBlade,
+            line: 1,
+        );
+    }
+    $bladeProfile = new \ZendTop\Profile\Profile(
+        sourcePath: $tmpDir.'/blade.ztp',
+        phpVersion: PHP_VERSION,
+        sapi: 'cli-server',
+        script: '/index.php',
+        startedAt: time(),
+        wallNs: 5_000_000,
+        peakMemBytes: 1_048_576,
+        totalCalls: 100,
+        totalSql: 10,
+        totalSqlNs: 500_000,
+        sqlDropped: 0,
+        funcs: [],
+        nodes: [],
+        roots: [],
+        sqlEvents: $bladeEvents,
+    );
+    $bladeGroups = $bladeProfile->sqlGroups();
+    $bladeDiags = $bladeProfile->diagnostics();
+    check(
+        isset($bladeGroups[0], $bladeDiags[0])
+        && 'orders/index.blade.php (compiled:1)' === $bladeGroups[0]->shortCallsite()
+        && 'orders/index.blade.php' === $bladeDiags[0]->title,
+        'compiled Laravel Blade views resolve to original .blade.php path in SQL Detective and Diagnostics',
+    );
+
+    // 31. SourceSnippet invalidates cache when file changes on disk, and WatchApp prunes deleted seenFiles
+    $livePhp = $tmpDir.'/live_edit.php';
+    file_put_contents($livePhp, "<?php\n\$v = 'BEFORE_EDIT';\n");
+    $snipBefore = SourceSnippet::read($livePhp, 2, 0, 0);
+    file_put_contents($livePhp, "<?php\n\$v = 'AFTER_EDIT_LONGER_VALUE';\n");
+    touch($livePhp, time() + 2);
+    $snipAfter = SourceSnippet::read($livePhp, 2, 0, 0);
+    check(
+        isset($snipBefore[0], $snipAfter[0])
+        && str_contains($snipBefore[0]['code'], 'BEFORE_EDIT')
+        && str_contains($snipAfter[0]['code'], 'AFTER_EDIT_LONGER_VALUE'),
+        'SourceSnippet refreshes cached source lines when a PHP file is edited during `zendtop serve`',
+    );
+
+    $rotDir = $tmpDir.'/rot-watch';
+    mkdir($rotDir, 0700, true);
+    file_put_contents($rotDir.'/001.ztp', $sampleZtpBytes);
+    file_put_contents($rotDir.'/002.ztp', $sampleZtpBytes);
+    $rotWatch = new WatchApp($dummyDriver, $rotDir, 'watch', $rotDir, 'hint');
+    $rotWatch->pollDirectory();
+    unlink($rotDir.'/001.ztp');
+    $rotWatch->pollDirectory();
+    $seenProp = new \ReflectionProperty(WatchApp::class, 'seenFiles');
+    /** @var array<string, true> $seenNow */
+    $seenNow = $seenProp->getValue($rotWatch);
+    check(
+        1 === \count($seenNow) && !isset($seenNow[$rotDir.'/001.ztp']),
+        'WatchApp prunes deleted/rotated .ztp entries from seenFiles cache',
+    );
+
     echo "\nSummary: {$passed} passed, {$failed} failed.\n";
     exit($failed > 0 ? 1 : 0);
 } finally {

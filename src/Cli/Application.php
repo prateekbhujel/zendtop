@@ -203,8 +203,10 @@ final class Application
             if (1 === \count($captured)) {
                 $loadPath = $captured[0];
                 if (!$tempFile) {
-                    if (!@rename($captured[0], $outPath)) {
-                        copy($captured[0], $outPath);
+                    if (!self::saveProfileFile($captured[0], $outPath)) {
+                        fwrite(\STDERR, "Target finished (exit {$exitCode}) but could not save profile to {$outPath}.\n");
+
+                        return $exitCode ?: 1;
                     }
                     $loadPath = $outPath;
                 }
@@ -287,7 +289,7 @@ final class Application
         }
 
         $watchDir = sys_get_temp_dir().'/zendtop-serve-'.getmypid().'-'.bin2hex(random_bytes(3));
-        mkdir($watchDir, 0777, true);
+        mkdir($watchDir, 0700, true);
 
         $tempRouter = null;
         if (null === $router && is_file($docroot.'/index.php')) {
@@ -341,11 +343,23 @@ final class Application
             return 1;
         }
 
+        $stopped = false;
+        $signalsInstalled = false;
+        if (\function_exists('pcntl_signal') && \function_exists('pcntl_async_signals')) {
+            pcntl_async_signals(true);
+            $onSignal = static function () use (&$stopped): void {
+                $stopped = true;
+            };
+            pcntl_signal(\SIGINT, $onSignal);
+            pcntl_signal(\SIGTERM, $onSignal);
+            $signalsInstalled = true;
+        }
+
         try {
             // A socket probe can succeed against a different server already on this port.
             $bound = false;
             $deadline = microtime(true) + 1.5;
-            while (microtime(true) < $deadline) {
+            while (!$stopped && microtime(true) < $deadline) {
                 $status = proc_get_status($proc);
                 if (!$status['running']) {
                     $log = is_file($errLog) ? trim((string) file_get_contents($errLog)) : '';
@@ -367,10 +381,11 @@ final class Application
             $url = "http://{$host}:{$port}";
             if (!stream_isatty(\STDOUT) || !stream_isatty(\STDIN)) {
                 fwrite(\STDOUT, "zendtop serve listening at {$url} (docroot: {$docroot}, dir: {$watchDir})\n");
-                if (!$bound) {
+                fflush(\STDOUT);
+                if (!$bound && !$stopped) {
                     fwrite(\STDERR, "Warning: timed out waiting for PHP to confirm startup at {$url}.\n");
                 }
-                while (proc_get_status($proc)['running']) {
+                while (!$stopped && proc_get_status($proc)['running']) {
                     usleep(100_000);
                 }
 
@@ -386,12 +401,24 @@ final class Application
 
             return 0;
         } finally {
+            if ($signalsInstalled) {
+                pcntl_signal(\SIGINT, \SIG_DFL);
+                pcntl_signal(\SIGTERM, \SIG_DFL);
+            }
             if (\is_resource($proc)) {
                 $st = proc_get_status($proc);
                 $pid = (int) ($st['pid'] ?? 0);
                 @proc_terminate($proc);
                 if ('Windows' === \PHP_OS_FAMILY && $pid > 0) {
                     @exec('taskkill /F /T /PID '.$pid.' >NUL 2>&1');
+                } elseif ($pid > 0) {
+                    $killDeadline = microtime(true) + 1.0;
+                    while (microtime(true) < $killDeadline && proc_get_status($proc)['running']) {
+                        usleep(20_000);
+                    }
+                    if (proc_get_status($proc)['running']) {
+                        @proc_terminate($proc, 9);
+                    }
                 }
                 @proc_close($proc);
             }
@@ -409,7 +436,7 @@ final class Application
     private function cmdWatch(array $args): int
     {
         $dir = $args[0] ?? (sys_get_temp_dir().'/zendtop-watch');
-        if (!is_dir($dir) && !@mkdir($dir, 0777, true) && !is_dir($dir)) {
+        if (!is_dir($dir) && !@mkdir($dir, 0750, true) && !is_dir($dir)) {
             fwrite(\STDERR, "Unable to create watch directory: {$dir}\n");
 
             return 1;
@@ -978,27 +1005,47 @@ TEXT);
 \$docReal = {$docReal};
 \$indexReal = {$indexReal};
 \$uri = rawurldecode((string) (parse_url(\$_SERVER['REQUEST_URI'] ?? '/', PHP_URL_PATH) ?: '/'));
-\$candidate = \$docReal . DIRECTORY_SEPARATOR . ltrim(\$uri, '/');
-\$realTarget = realpath(\$candidate);
-\$insideDocroot = false !== \$realTarget
-    && (\$realTarget === \$docReal || str_starts_with(\$realTarget, \$docReal . DIRECTORY_SEPARATOR));
+\$safeRel = null;
+if (!str_contains(\$uri, "\\0") && !str_contains(\$uri, '\\\\')) {
+    \$clean = [];
+    \$valid = true;
+    foreach (explode('/', ltrim(\$uri, '/')) as \$part) {
+        if ('' === \$part || '.' === \$part) {
+            continue;
+        }
+        if ('..' === \$part) {
+            \$valid = false;
+            break;
+        }
+        \$clean[] = \$part;
+    }
+    if (\$valid) {
+        \$safeRel = implode(DIRECTORY_SEPARATOR, \$clean);
+    }
+}
 
-if (\$insideDocroot) {
-    if (is_file(\$realTarget)) {
-        \$ext = strtolower(pathinfo(\$realTarget, PATHINFO_EXTENSION));
+if (null !== \$safeRel && '' !== \$safeRel) {
+    \$candidate = \$docReal . DIRECTORY_SEPARATOR . \$safeRel;
+    \$realTarget = realpath(\$candidate);
+    \$insideDocroot = false !== \$realTarget
+        && (\$realTarget === \$docReal || str_starts_with(\$realTarget, \$docReal . DIRECTORY_SEPARATOR));
+
+    if (is_file(\$candidate)) {
+        \$ext = strtolower(pathinfo(\$candidate, PATHINFO_EXTENSION));
         if ('php' !== \$ext) {
             if (function_exists('zendtop_discard')) {
                 zendtop_discard();
             }
             return false;
         }
-        return false;
-    }
-    if (is_dir(\$realTarget) && \$realTarget !== \$docReal) {
-        if (is_file(\$realTarget . DIRECTORY_SEPARATOR . 'index.php')) {
+        if (\$insideDocroot) {
             return false;
         }
-        if (is_file(\$realTarget . DIRECTORY_SEPARATOR . 'index.html')) {
+    } elseif (is_dir(\$candidate)) {
+        if (\$insideDocroot && is_file(\$realTarget . DIRECTORY_SEPARATOR . 'index.php')) {
+            return false;
+        }
+        if (is_file(\$candidate . DIRECTORY_SEPARATOR . 'index.html')) {
             if (function_exists('zendtop_discard')) {
                 zendtop_discard();
             }
@@ -1010,6 +1057,36 @@ if (\$insideDocroot) {
 \$_SERVER['SCRIPT_FILENAME'] = \$indexReal;
 require \$indexReal;
 PHP;
+    }
+
+    private static function saveProfileFile(string $src, string $dest): bool
+    {
+        if (@rename($src, $dest)) {
+            return true;
+        }
+
+        $destDir = \dirname($dest);
+        if (!is_dir($destDir) || !is_writable($destDir)) {
+            return false;
+        }
+
+        $tmp = @tempnam($destDir, '.zendtop-');
+        if (false === $tmp) {
+            return false;
+        }
+
+        if (!@copy($src, $tmp)
+            || ('Windows' !== \PHP_OS_FAMILY && !@chmod($tmp, 0640 & ~umask()))
+            || !@rename($tmp, $dest)
+        ) {
+            @unlink($tmp);
+
+            return false;
+        }
+
+        @unlink($src);
+
+        return true;
     }
 
     private static function fetchUrl(string $url): ?string

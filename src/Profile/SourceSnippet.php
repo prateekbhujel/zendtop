@@ -6,7 +6,9 @@ namespace ZendTop\Profile;
 
 final class SourceSnippet
 {
-    /** @var array<string, list<string>|null> */
+    private const MAX_CACHE_ENTRIES = 64;
+
+    /** @var array<string, array{mtime: int, size: int, lines: list<string>|null}> */
     private static array $fileCache = [];
 
     /**
@@ -61,16 +63,40 @@ final class SourceSnippet
     /** @return list<string>|null */
     private static function loadLines(string $file): ?array
     {
-        if (\array_key_exists($file, self::$fileCache)) {
-            return self::$fileCache[$file];
+        clearstatcache(true, $file);
+        if (!is_file($file) || !is_readable($file)) {
+            unset(self::$fileCache[$file]);
+
+            return null;
         }
 
-        if (!is_file($file) || !is_readable($file) || (int) filesize($file) > 2_000_000) {
-            return self::$fileCache[$file] = null;
+        $size = (int) filesize($file);
+        if ($size > 2_000_000) {
+            unset(self::$fileCache[$file]);
+
+            return null;
+        }
+
+        $mtime = (int) (filemtime($file) ?: 0);
+        if (isset(self::$fileCache[$file])
+            && self::$fileCache[$file]['mtime'] === $mtime
+            && self::$fileCache[$file]['size'] === $size
+        ) {
+            return self::$fileCache[$file]['lines'];
+        }
+
+        if (\count(self::$fileCache) >= self::MAX_CACHE_ENTRIES && !isset(self::$fileCache[$file])) {
+            array_shift(self::$fileCache);
         }
 
         $lines = file($file);
+        $entry = [
+            'mtime' => $mtime,
+            'size' => $size,
+            'lines' => false === $lines ? null : array_values($lines),
+        ];
+        self::$fileCache[$file] = $entry;
 
-        return self::$fileCache[$file] = false === $lines ? null : array_values($lines);
+        return $entry['lines'];
     }
 }
