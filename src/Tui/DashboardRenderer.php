@@ -193,7 +193,7 @@ final class DashboardRenderer
         if ($state->hideVendor) {
             $funcs = array_values(array_filter(
                 $funcs,
-                static fn (FunctionStat $f): bool => !str_contains($f->file, '/vendor/') && !str_contains($f->file, '\\vendor\\'),
+                static fn (FunctionStat $f): bool => !$f->isVendorOrCore(),
             ));
         }
         $query = strtolower($state->searchQuery);
@@ -719,7 +719,9 @@ final class DashboardRenderer
         if ('' !== $query) {
             $groups = array_values(array_filter(
                 $groups,
-                static fn (SqlGroup $g): bool => str_contains(strtolower($g->normalizedSql), $query) || str_contains(strtolower($g->caller), $query),
+                static fn (SqlGroup $g): bool => str_contains(strtolower($g->normalizedSql), $query)
+                    || str_contains(strtolower($g->caller), $query)
+                    || str_contains(strtolower($g->displayCaller()), $query),
             ));
         }
 
@@ -821,9 +823,12 @@ final class DashboardRenderer
         $lInnerW = $leftW - 2;
         $lInnerH = $bottomH - 2;
         $compactSql = $lInnerH <= 11;
-        $locTag = '' !== $selGroup->file
-            ? basename($selGroup->file).($selGroup->line > 0 ? ':'.$selGroup->line : '')
-            : $selGroup->caller;
+        $srcFile = $selGroup->sourceFile();
+        $srcLine = $selGroup->sourceLine();
+        $dispCaller = $selGroup->displayCaller();
+        $locTag = '' !== $srcFile
+            ? basename($srcFile).($srcLine > 0 ? ':'.$srcLine : '')
+            : $dispCaller;
 
         $detailRows = self::renderMetricGrid([
             ['Executions', Format::count($selGroup->count).'x'],
@@ -832,16 +837,16 @@ final class DashboardRenderer
             ['Max Query', Format::ns($selGroup->maxNs)],
         ], $lInnerW, $compactSql);
         $detailRows[] = ' '.Ansi::style(Theme::MUTED, Theme::BG).'Caller  '
-            .Ansi::style(Theme::TEAL, Theme::BG, true).Format::truncate($selGroup->caller, max(10, $lInnerW - 10));
+            .Ansi::style(Theme::TEAL, Theme::BG, true).Format::truncate($dispCaller, max(10, $lInnerW - 10));
 
         if (!$compactSql) {
             $detailRows[] = '';
         }
         $hint = match ($selGroup->severity) {
-            SqlGroup::SEVERITY_N_PLUS_ONE => sprintf('N+1 loop: executed %dx from %s. Batch with WHERE ... IN (?) or eager-load outside the loop.', $selGroup->count, $selGroup->caller),
+            SqlGroup::SEVERITY_N_PLUS_ONE => sprintf('N+1 loop: executed %dx from %s. Batch with WHERE ... IN (?) or eager-load outside the loop.', $selGroup->count, $dispCaller),
             SqlGroup::SEVERITY_DUP => sprintf('Duplicate query executed %dx from the same callsite. Memoize or reuse the result.', $selGroup->count),
             SqlGroup::SEVERITY_SLOW => 'Single query exceeded 10ms. Inspect EXPLAIN plan and ensure indexed columns.',
-            default => 'Single execution. No N+1 or slow-query issue detected.',
+            default => 'No N+1 or slow-query issue detected.',
         };
         $hintColor = SqlGroup::SEVERITY_N_PLUS_ONE === $selGroup->severity ? Theme::RED : (SqlGroup::SEVERITY_OK === $selGroup->severity ? Theme::GREEN : Theme::AMBER);
 
@@ -866,8 +871,8 @@ final class DashboardRenderer
         $leftPanel = UiBox::render('Query Details', $detailRows, $leftW, $bottomH, Theme::BORDER, $locTag);
 
         $srcRows = self::renderSourceBlock(
-            $selGroup->file,
-            $selGroup->line,
+            $srcFile,
+            $srcLine,
             $rightW - 2,
             $bottomH - 2,
             SqlGroup::SEVERITY_N_PLUS_ONE === $selGroup->severity ? Theme::HOT_LINE_BG : Theme::HOT_LINE_AMBER_BG,

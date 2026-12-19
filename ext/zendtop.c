@@ -31,6 +31,9 @@
 #ifndef strcasecmp
 #define strcasecmp _stricmp
 #endif
+#ifndef strncasecmp
+#define strncasecmp _strnicmp
+#endif
 #ifndef getpid
 #define getpid _getpid
 #endif
@@ -95,8 +98,19 @@ typedef enum {
     ZT_SQL_MYSQLI_STMT_EXEC_FUNC = 11,
     ZT_SQL_MYSQLI_STMT_CLOSE_METHOD = 12,
     ZT_SQL_MYSQLI_STMT_CLOSE_FUNC = 13,
-    ZT_SQL_MYSQLI_STMT_CTOR = 14
+    ZT_SQL_MYSQLI_STMT_CTOR = 14,
+    ZT_SQL_PG_FUNC = 15
 } zt_sql_kind;
+
+typedef struct {
+    char *raw;
+    size_t raw_len;
+    char *scope;
+    size_t scope_len;
+    char *name;
+    size_t name_len;
+    bool is_prefix;
+} zt_internal_pat_t;
 
 typedef struct {
     uint32_t id;
@@ -177,7 +191,7 @@ typedef struct {
     uintptr_t func_ptr;
     uint32_t func_id;
     bool used;
-    bool is_persistent_internal;
+    bool is_stable_ptr;
     const zend_string *cached_file;
     const zend_string *cached_scope;
     const zend_string *cached_func;
@@ -204,9 +218,12 @@ ZEND_BEGIN_MODULE_GLOBALS(zendtop)
     char *ini_output_dir;
     char *ini_trigger;
     bool ini_all_internals;
+    char *ini_internals;
 
     bool active;
     bool observe_all_internals;
+    zt_internal_pat_t *extra_internals;
+    uint32_t extra_internal_count;
     char *output_path;
     char *output_final_path;
     char *req_script;
@@ -286,10 +303,15 @@ static char *zt_memdup_z(const char *src, size_t len) {
     return dst;
 }
 
-static inline bool zt_is_persistent_internal(const zend_function *func) {
-    /* First-class callables wrap internal functions in temporary closures. */
-    return func->type == ZEND_INTERNAL_FUNCTION
-        && !(func->common.fn_flags & (ZEND_ACC_CALL_VIA_TRAMPOLINE | ZEND_ACC_CLOSURE));
+static inline bool zt_has_stable_ptr(const zend_function *func) {
+    /* Persistent internals and named user functions/methods stay alive until RSHUTDOWN;
+     * closures, trampolines, eval(), and include/require op_arrays can be freed and reused. */
+    if (func->type == ZEND_INTERNAL_FUNCTION) {
+        return !(func->common.fn_flags & (ZEND_ACC_CALL_VIA_TRAMPOLINE | ZEND_ACC_CLOSURE));
+    }
+    return func->type == ZEND_USER_FUNCTION
+        && func->common.function_name != NULL
+        && !(func->common.fn_flags & (ZEND_ACC_CLOSURE | ZEND_ACC_CALL_VIA_TRAMPOLINE));
 }
 
 static inline uintptr_t zt_closure_disc(const zend_function *func) {
@@ -418,7 +440,14 @@ static void zt_func_slot_fill(zt_func_slot_t *slot, const zend_function *func, u
     slot->used = true;
     slot->func_ptr = (uintptr_t)func;
     slot->func_id = func_id;
-    slot->is_persistent_internal = zt_is_persistent_internal(func);
+    slot->is_stable_ptr = zt_has_stable_ptr(func);
+
+    if (slot->is_stable_ptr) {
+        slot->cached_file = NULL;
+        slot->cached_scope = NULL;
+        slot->cached_func = NULL;
+        return;
+    }
 
     const zend_string *file_zs = zt_func_filename_zs(func);
     const zend_string *sc_zs = zt_func_scope_zs(func);
@@ -449,15 +478,16 @@ static void zt_func_map_grow(void) {
     ZTG(func_map_cap) = new_cap;
 }
 
-static bool zt_func_map_lookup(const zend_function *func, uint32_t *out_id) {
-    if (!ZTG(func_map_cap)) return false;
+static inline bool zt_func_map_lookup(const zend_function *func, uint32_t *out_id) {
+    if (UNEXPECTED(!ZTG(func_map_cap))) return false;
     uintptr_t ptr = (uintptr_t)func;
     uint32_t mask = ZTG(func_map_cap) - 1;
     uint32_t idx = (uint32_t)(zt_mix64((uint64_t)ptr) & mask);
-    while (ZTG(func_map)[idx].used) {
-        if (ZTG(func_map)[idx].func_ptr == ptr) {
-            zt_func_slot_t *slot = &ZTG(func_map)[idx];
-            if (slot->is_persistent_internal && zt_is_persistent_internal(func)) {
+    zt_func_slot_t *map = ZTG(func_map);
+    while (map[idx].used) {
+        if (map[idx].func_ptr == ptr) {
+            zt_func_slot_t *slot = &map[idx];
+            if (EXPECTED(slot->is_stable_ptr && zt_has_stable_ptr(func))) {
                 *out_id = slot->func_id;
                 return true;
             }
@@ -755,6 +785,142 @@ static zt_frame_t *zt_stack_push(zt_stack_t *st) {
 
 /* ---- Function metadata helpers ---- */
 
+static void zt_free_extra_internals(void) {
+    for (uint32_t i = 0; i < ZTG(extra_internal_count); i++) {
+        free(ZTG(extra_internals)[i].raw);
+        free(ZTG(extra_internals)[i].scope);
+        free(ZTG(extra_internals)[i].name);
+    }
+    free(ZTG(extra_internals));
+    ZTG(extra_internals) = NULL;
+    ZTG(extra_internal_count) = 0;
+}
+
+static void zt_parse_extra_internals(const char *spec) {
+    zt_free_extra_internals();
+    if (!spec || spec[0] == '\0') {
+        return;
+    }
+
+    uint32_t cap = 8;
+    zt_internal_pat_t *list = (zt_internal_pat_t *)calloc(cap, sizeof(zt_internal_pat_t));
+    if (!list) {
+        return;
+    }
+    uint32_t count = 0;
+
+    const char *p = spec;
+    while (*p != '\0') {
+        while (*p == ',' || *p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') {
+            p++;
+        }
+        if (*p == '\0') {
+            break;
+        }
+        const char *start = p;
+        while (*p != '\0' && *p != ',') {
+            p++;
+        }
+        const char *end = p;
+        while (end > start && (end[-1] == ' ' || end[-1] == '\t' || end[-1] == '\r' || end[-1] == '\n')) {
+            end--;
+        }
+        size_t len = (size_t)(end - start);
+        if (len == 0) {
+            continue;
+        }
+        if (start[0] == '\\' && len > 1) {
+            start++;
+            len--;
+        }
+
+        if (count >= cap) {
+            uint32_t next_cap = cap * 2;
+            zt_internal_pat_t *next = (zt_internal_pat_t *)realloc(list, next_cap * sizeof(zt_internal_pat_t));
+            if (!next) {
+                break;
+            }
+            list = next;
+            cap = next_cap;
+        }
+
+        zt_internal_pat_t *pat = &list[count];
+        memset(pat, 0, sizeof(zt_internal_pat_t));
+        pat->raw = zt_memdup_z(start, len);
+        pat->raw_len = len;
+        if (!pat->raw) {
+            break;
+        }
+
+        const char *sep = NULL;
+        for (size_t i = 0; i + 1 < len; i++) {
+            if (start[i] == ':' && start[i + 1] == ':') {
+                sep = start + i;
+                break;
+            }
+        }
+        const char *name_start = start;
+        size_t name_len = len;
+        if (sep) {
+            size_t sc_len = (size_t)(sep - start);
+            pat->scope = zt_memdup_z(start, sc_len);
+            pat->scope_len = sc_len;
+            name_start = sep + 2;
+            name_len = len - sc_len - 2;
+        }
+        if (name_len > 0 && name_start[name_len - 1] == '*') {
+            pat->is_prefix = true;
+            name_len--;
+        }
+        pat->name = zt_memdup_z(name_start, name_len);
+        pat->name_len = name_len;
+        if (!pat->name || (sep && !pat->scope)) {
+            free(pat->raw);
+            free(pat->scope);
+            free(pat->name);
+            break;
+        }
+        count++;
+    }
+
+    if (count == 0) {
+        free(list);
+        return;
+    }
+    ZTG(extra_internals) = list;
+    ZTG(extra_internal_count) = count;
+}
+
+static bool zt_matches_extra_internal(const zend_function *func) {
+    if (ZTG(extra_internal_count) == 0 || !func->common.function_name) {
+        return false;
+    }
+    const char *fn = ZSTR_VAL(func->common.function_name);
+    size_t fn_len = ZSTR_LEN(func->common.function_name);
+    const zend_string *sc_zs = zt_func_scope_zs(func);
+    const char *sc = sc_zs ? ZSTR_VAL(sc_zs) : NULL;
+    size_t sc_len = sc_zs ? ZSTR_LEN(sc_zs) : 0;
+
+    for (uint32_t i = 0; i < ZTG(extra_internal_count); i++) {
+        const zt_internal_pat_t *pat = &ZTG(extra_internals)[i];
+        if (pat->scope) {
+            if (!sc || sc_len != pat->scope_len || strncasecmp(sc, pat->scope, sc_len) != 0) {
+                continue;
+            }
+        } else if (sc) {
+            continue;
+        }
+        if (pat->is_prefix) {
+            if (pat->name_len == 0 || (fn_len >= pat->name_len && strncasecmp(fn, pat->name, pat->name_len) == 0)) {
+                return true;
+            }
+        } else if (fn_len == pat->name_len && strncasecmp(fn, pat->name, fn_len) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static zt_sql_kind zt_classify_sql_func(zend_function *func) {
     if (func->type != ZEND_INTERNAL_FUNCTION || !func->common.function_name) {
         return ZT_SQL_NONE;
@@ -765,6 +931,7 @@ static zt_sql_kind zt_classify_sql_func(zend_function *func) {
         if (strcasecmp(fn, "mysqli_query") == 0
             || strcasecmp(fn, "mysqli_real_query") == 0
             || strcasecmp(fn, "mysqli_execute_query") == 0
+            || strcasecmp(fn, "mysqli_multi_query") == 0
         ) {
             return ZT_SQL_MYSQLI_FUNC;
         }
@@ -780,6 +947,11 @@ static zt_sql_kind zt_classify_sql_func(zend_function *func) {
         if (strcasecmp(fn, "mysqli_stmt_close") == 0) {
             return ZT_SQL_MYSQLI_STMT_CLOSE_FUNC;
         }
+        if (strcasecmp(fn, "pg_query") == 0
+            || strcasecmp(fn, "pg_query_params") == 0
+        ) {
+            return ZT_SQL_PG_FUNC;
+        }
         return ZT_SQL_NONE;
     }
 
@@ -793,6 +965,7 @@ static zt_sql_kind zt_classify_sql_func(zend_function *func) {
         if (strcasecmp(fn, "query") == 0
             || strcasecmp(fn, "real_query") == 0
             || strcasecmp(fn, "execute_query") == 0
+            || strcasecmp(fn, "multi_query") == 0
         ) {
             return ZT_SQL_MYSQLI_METHOD;
         }
@@ -804,6 +977,19 @@ static zt_sql_kind zt_classify_sql_func(zend_function *func) {
         if (strcasecmp(fn, "prepare") == 0) return ZT_SQL_MYSQLI_STMT_PREP_METHOD;
         if (strcasecmp(fn, "execute") == 0) return ZT_SQL_MYSQLI_STMT_EXEC_METHOD;
         if (strcasecmp(fn, "close") == 0) return ZT_SQL_MYSQLI_STMT_CLOSE_METHOD;
+    } else if (strcasecmp(cls, "SQLite3") == 0) {
+        if (strcasecmp(fn, "query") == 0
+            || strcasecmp(fn, "exec") == 0
+            || strcasecmp(fn, "querySingle") == 0
+        ) {
+            return ZT_SQL_MYSQLI_METHOD;
+        }
+        if (strcasecmp(fn, "prepare") == 0) {
+            return ZT_SQL_MYSQLI_PREPARE_METHOD;
+        }
+    } else if (strcasecmp(cls, "SQLite3Stmt") == 0) {
+        if (strcasecmp(fn, "execute") == 0) return ZT_SQL_MYSQLI_STMT_EXEC_METHOD;
+        if (strcasecmp(fn, "close") == 0) return ZT_SQL_MYSQLI_STMT_CLOSE_METHOD;
     }
     return ZT_SQL_NONE;
 }
@@ -813,6 +999,9 @@ static bool zt_is_tracked_internal(zend_function *func) {
         return true;
     }
     if (zt_classify_sql_func(func) != ZT_SQL_NONE) {
+        return true;
+    }
+    if (zt_matches_extra_internal(func)) {
         return true;
     }
     if (!func->common.scope && func->common.function_name) {
@@ -831,6 +1020,44 @@ static bool zt_is_tracked_internal(zend_function *func) {
         }
     }
     return false;
+}
+
+static bool zt_shorten_closure_path(
+    const char *fn,
+    size_t fn_len,
+    size_t *out_prefix_len,
+    const char **out_tail,
+    size_t *out_tail_len
+) {
+    if (fn_len <= 10 || strncmp(fn, "{closure:", 9) != 0) {
+        return false;
+    }
+    const char *inner = fn;
+    while ((size_t)(inner - fn) + 9 < fn_len && strncmp(inner, "{closure:", 9) == 0) {
+        inner += 9;
+    }
+    size_t rem = fn_len - (size_t)(inner - fn);
+    bool is_abs_path = (rem > 1 && (inner[0] == '/' || inner[0] == '\\'))
+        || (rem > 3
+            && ((inner[0] >= 'A' && inner[0] <= 'Z') || (inner[0] >= 'a' && inner[0] <= 'z'))
+            && inner[1] == ':'
+            && (inner[2] == '/' || inner[2] == '\\'));
+    if (!is_abs_path) {
+        return false;
+    }
+    const char *last_sep = NULL;
+    for (const char *q = inner; q < fn + fn_len; q++) {
+        if (*q == '/' || *q == '\\') {
+            last_sep = q;
+        }
+    }
+    if (!last_sep || last_sep + 1 >= fn + fn_len) {
+        return false;
+    }
+    *out_prefix_len = (size_t)(inner - fn);
+    *out_tail = last_sep + 1;
+    *out_tail_len = (size_t)((fn + fn_len) - (last_sep + 1));
+    return true;
 }
 
 static char *zt_format_func_name(zend_function *func, size_t *out_len) {
@@ -862,6 +1089,21 @@ static char *zt_format_func_name(zend_function *func, size_t *out_len) {
     const char *fn = func->common.function_name ? ZSTR_VAL(func->common.function_name) : "{unknown}";
     size_t fn_len = func->common.function_name ? ZSTR_LEN(func->common.function_name) : 9;
 
+    char *short_fn_alloc = NULL;
+    size_t cl_prefix = 0, cl_tail_len = 0;
+    const char *cl_tail = NULL;
+    if (zt_shorten_closure_path(fn, fn_len, &cl_prefix, &cl_tail, &cl_tail_len)) {
+        size_t s_len = cl_prefix + cl_tail_len;
+        short_fn_alloc = (char *)malloc(s_len + 1);
+        if (short_fn_alloc) {
+            memcpy(short_fn_alloc, fn, cl_prefix);
+            memcpy(short_fn_alloc + cl_prefix, cl_tail, cl_tail_len);
+            short_fn_alloc[s_len] = '\0';
+            fn = short_fn_alloc;
+            fn_len = s_len;
+        }
+    }
+
     if (func->common.scope && func->common.scope->name) {
         const zend_string *sc = func->common.scope->name;
         const char *cls = ZSTR_VAL(sc);
@@ -879,10 +1121,12 @@ static char *zt_format_func_name(zend_function *func, size_t *out_len) {
             size_t total = prefix_len + 1 + loc_len + 3 + fn_len + 1;
             char *buf = (char *)malloc(total);
             if (!buf) {
+                free(short_fn_alloc);
                 if (out_len) *out_len = 0;
                 return NULL;
             }
             int n = snprintf(buf, total, "%.*s(%s)::%.*s", (int)prefix_len, cls, short_loc, (int)fn_len, fn);
+            free(short_fn_alloc);
             if (out_len) *out_len = (n > 0) ? (size_t)n : 0;
             return buf;
         }
@@ -890,6 +1134,7 @@ static char *zt_format_func_name(zend_function *func, size_t *out_len) {
         size_t total = cls_len + 2 + fn_len + 1;
         char *buf = (char *)malloc(total);
         if (!buf) {
+            free(short_fn_alloc);
             if (out_len) *out_len = 0;
             return NULL;
         }
@@ -898,11 +1143,15 @@ static char *zt_format_func_name(zend_function *func, size_t *out_len) {
         buf[cls_len + 1] = ':';
         memcpy(buf + cls_len + 2, fn, fn_len);
         buf[cls_len + 2 + fn_len] = '\0';
+        free(short_fn_alloc);
         if (out_len) *out_len = cls_len + 2 + fn_len;
         return buf;
     }
 
     if (out_len) *out_len = fn_len;
+    if (short_fn_alloc) {
+        return short_fn_alloc;
+    }
     return zt_memdup_z(fn, fn_len);
 }
 
@@ -980,7 +1229,9 @@ static bool zt_is_library_path(const char *path) {
     return strstr(path, "/vendor/") != NULL
         || strstr(path, "\\vendor\\") != NULL
         || strstr(path, "/wp-includes/") != NULL
-        || strstr(path, "\\wp-includes\\") != NULL;
+        || strstr(path, "\\wp-includes\\") != NULL
+        || strstr(path, "/doctrine/orm/Proxies/") != NULL
+        || strstr(path, "\\doctrine\\orm\\Proxies\\") != NULL;
 }
 
 static void zt_handle_sql(
@@ -1078,6 +1329,17 @@ static void zt_handle_sql(
                 sql_str = Z_STRVAL_P(arg);
                 sql_len = Z_STRLEN_P(arg);
             }
+        }
+    } else if (kind == ZT_SQL_PG_FUNC) {
+        uint32_t nargs = ZEND_CALL_NUM_ARGS(ex);
+        if (nargs >= 2 && Z_TYPE_P(ZEND_CALL_ARG(ex, 2)) == IS_STRING) {
+            zval *arg = ZEND_CALL_ARG(ex, 2);
+            sql_str = Z_STRVAL_P(arg);
+            sql_len = Z_STRLEN_P(arg);
+        } else if (nargs >= 1 && Z_TYPE_P(ZEND_CALL_ARG(ex, 1)) == IS_STRING) {
+            zval *arg = ZEND_CALL_ARG(ex, 1);
+            sql_str = Z_STRVAL_P(arg);
+            sql_len = Z_STRLEN_P(arg);
         }
     } else if (kind == ZT_SQL_STMT_EXEC) {
         if (Z_TYPE(ex->This) == IS_OBJECT) {
@@ -1657,6 +1919,21 @@ static void zt_flush_profile(void) {
     fprintf(fp, ",\"total_sql\":%u", ZTG(sql_count));
     fprintf(fp, ",\"sql_dropped\":%llu", (unsigned long long)ZTG(sql_dropped));
     fprintf(fp, ",\"total_sql_ns\":%llu", (unsigned long long)ZTG(total_sql_ns));
+    const char *int_mode = ZTG(observe_all_internals)
+        ? "all"
+        : (ZTG(extra_internal_count) > 0 ? "custom" : "default");
+    fprintf(fp, ",\"internals_mode\":\"%s\"", int_mode);
+    if (!ZTG(observe_all_internals)) {
+        fprintf(fp, ",\"unobserved_internals_attribution\":\"caller_self\"");
+    }
+    if (!ZTG(observe_all_internals) && ZTG(extra_internal_count) > 0) {
+        fprintf(fp, ",\"extra_internals\":[");
+        for (uint32_t i = 0; i < ZTG(extra_internal_count); i++) {
+            if (i > 0) fputc(',', fp);
+            zt_json_write_escaped_len(fp, ZTG(extra_internals)[i].raw, ZTG(extra_internals)[i].raw_len);
+        }
+        fputc(']', fp);
+    }
     fprintf(fp, "},\"funcs\":[");
 
     for (uint32_t i = 0; i < ZTG(func_count); i++) {
@@ -1792,6 +2069,7 @@ static void zt_cleanup_state(void) {
     ZTG(req_script) = NULL;
     free(ZTG(req_uri));
     ZTG(req_uri) = NULL;
+    zt_free_extra_internals();
     ZTG(active) = false;
 }
 
@@ -1825,6 +2103,7 @@ PHP_INI_BEGIN()
     STD_PHP_INI_ENTRY("zendtop.output_dir", "", PHP_INI_SYSTEM, OnUpdateString, ini_output_dir, zend_zendtop_globals, zendtop_globals)
     STD_PHP_INI_ENTRY("zendtop.trigger", "", PHP_INI_SYSTEM, OnUpdateString, ini_trigger, zend_zendtop_globals, zendtop_globals)
     STD_PHP_INI_ENTRY("zendtop.all_internals", "0", PHP_INI_SYSTEM, OnUpdateBool, ini_all_internals, zend_zendtop_globals, zendtop_globals)
+    STD_PHP_INI_ENTRY("zendtop.internals", "", PHP_INI_SYSTEM, OnUpdateString, ini_internals, zend_zendtop_globals, zendtop_globals)
 PHP_INI_END()
 
 static bool zt_consttime_eq(const char *a, size_t a_len, const char *b, size_t b_len) {
@@ -1969,8 +2248,10 @@ static PHP_RINIT_FUNCTION(zendtop) {
             ZTG(output_path) = tmp;
             ZTG(output_final_path) = fin;
         }
-        if (has_ini_output || has_ini_output_dir || has_ini_trigger) {
+        bool has_ini_internals = (ZTG(ini_internals) && ZTG(ini_internals)[0] != '\0');
+        if (has_ini_output || has_ini_output_dir || has_ini_trigger || has_ini_internals) {
             ZTG(observe_all_internals) = ZTG(ini_all_internals);
+            zt_parse_extra_internals(has_ini_internals ? ZTG(ini_internals) : NULL);
         } else {
             const char *all_int = getenv("ZENDTOP_ALL_INTERNALS");
             if (all_int && strcmp(all_int, "1") == 0) {
@@ -1978,6 +2259,7 @@ static PHP_RINIT_FUNCTION(zendtop) {
             } else {
                 ZTG(observe_all_internals) = ZTG(ini_all_internals);
             }
+            zt_parse_extra_internals(getenv("ZENDTOP_INTERNALS"));
         }
         ZTG(active) = true;
         ZTG(req_script) = (SG(request_info).path_translated && SG(request_info).path_translated[0] != '\0')

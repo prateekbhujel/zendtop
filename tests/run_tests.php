@@ -670,7 +670,8 @@ PHP);
         && 4 === ($iniCheck['acc']['zendtop.trigger'] ?? 0)
         && 4 === ($iniCheck['acc']['zendtop.output'] ?? 0)
         && 4 === ($iniCheck['acc']['zendtop.output_dir'] ?? 0)
-        && 4 === ($iniCheck['acc']['zendtop.all_internals'] ?? 0),
+        && 4 === ($iniCheck['acc']['zendtop.all_internals'] ?? 0)
+        && 4 === ($iniCheck['acc']['zendtop.internals'] ?? 0),
         'all zendtop.* INI settings are PHP_INI_SYSTEM (blocking .user.ini and ini_set overrides)',
     );
 
@@ -822,6 +823,7 @@ PHP);
     $precEnv = getenv();
     $precEnv['ZENDTOP_OUT'] = $envHijackOut;
     $precEnv['ZENDTOP_ALL_INTERNALS'] = '1';
+    $precEnv['ZENDTOP_INTERNALS'] = 'ob_start';
     $precProc = proc_open(
         [
             PHP_BINARY,
@@ -829,7 +831,7 @@ PHP);
             '-d', 'zendtop.output=',
             '-d', 'zendtop.output_dir="'.$iniPrecDir.'"',
             '-d', 'zendtop.all_internals=0',
-            '-r', '$x = strlen("hello"); echo $x;',
+            '-r', 'ob_start(); $x = strlen("hello"); ob_end_clean(); echo $x;',
         ],
         [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
         $precPipes,
@@ -848,17 +850,20 @@ PHP);
     $iniPrecFiles = glob($iniPrecDir.'/*.ztp') ?: [];
     $iniPrecProfile = [] !== $iniPrecFiles ? ProfileLoader::loadFile($iniPrecFiles[0]) : null;
     $hasStrlen = false;
+    $hasObStart = false;
     if (null !== $iniPrecProfile) {
         foreach ($iniPrecProfile->funcs as $fn) {
             if ('strlen' === $fn->name) {
                 $hasStrlen = true;
-                break;
+            }
+            if ('ob_start' === $fn->name) {
+                $hasObStart = true;
             }
         }
     }
     check(
-        0 === $precExit && !is_file($envHijackOut) && 1 === \count($iniPrecFiles) && !$hasStrlen,
-        'PHP_INI_SYSTEM zendtop.output_dir blocks ZENDTOP_OUT and ZENDTOP_ALL_INTERNALS env overrides',
+        0 === $precExit && !is_file($envHijackOut) && 1 === \count($iniPrecFiles) && !$hasStrlen && !$hasObStart,
+        'PHP_INI_SYSTEM zendtop.output_dir blocks ZENDTOP_OUT, ZENDTOP_ALL_INTERNALS, and ZENDTOP_INTERNALS env overrides',
     );
 
     // 25. Native output writer refuses to follow symlinks (POSIX O_NOFOLLOW)
@@ -1140,6 +1145,268 @@ PHP);
         1 === \count($seenNow) && !isset($seenNow[$rotDir.'/001.ztp']),
         'WatchApp prunes deleted/rotated .ztp entries from seenFiles cache',
     );
+
+    // 32. Selective internal function tracing (--internals=ob_*,DateTimeImmutable::__construct) & metadata clarity
+    $selIntScript = $tmpDir.'/selective_internals.php';
+    file_put_contents($selIntScript, <<<'PHP'
+<?php
+function renderChunk(int $n): string {
+    ob_start();
+    echo str_repeat('x', $n);
+    $len = strlen('probe');
+    $dt = new DateTimeImmutable('2026-12-19');
+    return (string) ob_get_clean() . $len . $dt->format('Y');
+}
+for ($i = 0; $i < 12; $i++) {
+    renderChunk(16);
+}
+PHP);
+    $selIntOut = $tmpDir.'/selective_internals.ztp';
+    [$selCode, $selStdOut] = runShell([
+        PHP_BINARY, $bin, 'run', '--summary',
+        '--internals=ob_*,DateTimeImmutable::__construct',
+        '-o', $selIntOut,
+        '--', PHP_BINARY, $selIntScript,
+    ]);
+    $selRaw = 0 === $selCode && is_file($selIntOut) ? json_decode((string) file_get_contents($selIntOut), true) : null;
+    $selProf = is_array($selRaw) ? ProfileLoader::loadFile($selIntOut) : null;
+    $selCalls = [];
+    if (null !== $selProf) {
+        foreach ($selProf->funcs as $fn) {
+            $selCalls[$fn->name] = $fn->calls;
+        }
+    }
+    check(
+        null !== $selProf
+        && 12 === ($selCalls['ob_start'] ?? 0)
+        && 12 === ($selCalls['ob_get_clean'] ?? 0)
+        && 12 === ($selCalls['DateTimeImmutable::__construct'] ?? 0)
+        && !isset($selCalls['strlen'])
+        && 'custom' === ($selRaw['meta']['internals_mode'] ?? '')
+        && 'caller_self' === ($selRaw['meta']['unobserved_internals_attribution'] ?? '')
+        && ['ob_*', 'DateTimeImmutable::__construct'] === ($selRaw['meta']['extra_internals'] ?? [])
+        && str_contains($selStdOut, 'Internals: SQL/IO/JSON + ob_*, DateTimeImmutable::__construct'),
+        'selective --internals traces ob_* and Class::method while omitting strlen and documenting caller_self attribution',
+    );
+
+    // Default & --all-internals metadata clarity
+    $defIntOut = $tmpDir.'/default_internals.ztp';
+    [$defCode, $defStdOut] = runShell([PHP_BINARY, $bin, 'run', '--summary', '-o', $defIntOut, '--', PHP_BINARY, $selIntScript]);
+    $defRaw = 0 === $defCode && is_file($defIntOut) ? json_decode((string) file_get_contents($defIntOut), true) : null;
+    $allIntOut = $tmpDir.'/all_internals.ztp';
+    [$allCode, $allStdOut] = runShell([PHP_BINARY, $bin, 'run', '--summary', '--all-internals', '-o', $allIntOut, '--', PHP_BINARY, $selIntScript]);
+    $allRaw = 0 === $allCode && is_file($allIntOut) ? json_decode((string) file_get_contents($allIntOut), true) : null;
+    check(
+        'default' === ($defRaw['meta']['internals_mode'] ?? '')
+        && 'caller_self' === ($defRaw['meta']['unobserved_internals_attribution'] ?? '')
+        && str_contains($defStdOut, 'Internals: SQL/IO/JSON only')
+        && 'all' === ($allRaw['meta']['internals_mode'] ?? '')
+        && !isset($allRaw['meta']['unobserved_internals_attribution'])
+        && str_contains($allStdOut, 'Internals: all PHP internals observed'),
+        'default and --all-internals profiles emit accurate internals_mode and attribution metadata',
+    );
+
+    // 33. Compiled Twig templates resolve to original .twig filename, mapped line, and source file
+    $twigSrcDir = $tmpDir.'/templates/orders';
+    $twigCacheDir = $tmpDir.'/var/cache/dev/twig/b3';
+    mkdir($twigSrcDir, 0777, true);
+    mkdir($twigCacheDir, 0777, true);
+    $twigSrcFile = $twigSrcDir.'/index.html.twig';
+    file_put_contents($twigSrcFile, "line1\nline2\nline3\nline4\nline5\nline6\n{% for o in orders %}\n    <li>{{ o.customer.name }}</li>\n{% endfor %}\n");
+    $compiledTwig = $twigCacheDir.'/b32253f703639f368941f0f5ca6797f6.php';
+    $twigSrcEsc = addcslashes($twigSrcFile, "\"\\");
+    file_put_contents($compiledTwig, <<<PHP
+<?php
+/* orders/index.html.twig */
+class __TwigTemplate_2db1012948972bd62696a183d5875cdc
+{
+    public function getTemplateName(): string { return "orders/index.html.twig"; }
+    public function getDebugInfo(): array { return array (  76 => 9,  62 => 8,  58 => 7,  50 => 1,); }
+    public function getSourceContext() { return new Source("twig", "orders/index.html.twig", "{$twigSrcEsc}"); }
+}
+PHP);
+    $twigEvents = [];
+    for ($i = 0; $i < 8; $i++) {
+        $twigEvents[] = new SqlEvent(
+            sql: 'SELECT t0.id, t0.name FROM customer t0 WHERE t0.id = ?',
+            ns: 45_000,
+            alloc: 128,
+            caller: '__TwigTemplate_2db1012948972bd62696a183d5875cdc::doDisplay',
+            file: $compiledTwig,
+            line: 65,
+        );
+    }
+    $twigProfile = new \ZendTop\Profile\Profile(
+        sourcePath: $tmpDir.'/twig.ztp',
+        phpVersion: PHP_VERSION,
+        sapi: 'cli-server',
+        script: '/index.php',
+        startedAt: time(),
+        wallNs: 5_000_000,
+        peakMemBytes: 1_048_576,
+        totalCalls: 100,
+        totalSql: 8,
+        totalSqlNs: 360_000,
+        sqlDropped: 0,
+        funcs: [],
+        nodes: [],
+        roots: [],
+        sqlEvents: $twigEvents,
+    );
+    $twigGroups = $twigProfile->sqlGroups();
+    $twigDiags = $twigProfile->diagnostics();
+    check(
+        isset($twigGroups[0], $twigDiags[0])
+        && 'orders/index.html.twig:8' === $twigGroups[0]->shortCallsite()
+        && 'orders/index.html.twig' === $twigDiags[0]->title
+        && $twigSrcFile === $twigDiags[0]->file
+        && 8 === $twigDiags[0]->line,
+        'compiled Twig templates resolve to original .html.twig file and mapped line number',
+    );
+
+    // 34. Transaction/session control SQL statements (COMMIT, BEGIN, PRAGMA, SET) are not flagged as N+1 or DUP
+    $ctrlEvents = [];
+    for ($i = 0; $i < 15; $i++) {
+        $ctrlEvents[] = new SqlEvent('BEGIN IMMEDIATE', 5_000, 0, '{main:wp-cron.php}', '/wp-cron.php', 10);
+        $ctrlEvents[] = new SqlEvent('COMMIT', 10_000, 0, '{main:wp-cron.php}', '/wp-cron.php', 11);
+        $ctrlEvents[] = new SqlEvent('PRAGMA foreign_keys = ON', 3_000, 0, '{main:wp-cron.php}', '/wp-cron.php', 12);
+        $ctrlEvents[] = new SqlEvent("SELECT * FROM wp_postmeta WHERE post_id = {$i}", 20_000, 64, 'loadMeta', '/plugin.php', 20);
+    }
+    $ctrlEvents[] = new SqlEvent('COMMIT', 15_000_000, 0, '{main:slow.php}', '/slow.php', 5);
+    $ctrlGroups = QueryNormalizer::analyze($ctrlEvents);
+    $ctrlBySql = [];
+    foreach ($ctrlGroups as $cg) {
+        $ctrlBySql[$cg->normalizedSql.'|'.$cg->caller] = $cg->severity;
+    }
+    check(
+        SqlGroup::SEVERITY_N_PLUS_ONE === ($ctrlBySql['SELECT * FROM wp_postmeta WHERE post_id = ?|loadMeta'] ?? null)
+        && SqlGroup::SEVERITY_OK === ($ctrlBySql['BEGIN IMMEDIATE|{main:wp-cron.php}'] ?? null)
+        && SqlGroup::SEVERITY_OK === ($ctrlBySql['COMMIT|{main:wp-cron.php}'] ?? null)
+        && SqlGroup::SEVERITY_OK === ($ctrlBySql['PRAGMA foreign_keys = ON|{main:wp-cron.php}'] ?? null)
+        && SqlGroup::SEVERITY_SLOW === ($ctrlBySql['COMMIT|{main:slow.php}'] ?? null),
+        'QueryNormalizer skips N+1/DUP flags on COMMIT/BEGIN/PRAGMA while preserving SLOW and real SELECT N+1s',
+    );
+
+    // 35. PHP 8.4+ file-level closure paths shorten to basename while keeping namespaced method closures intact
+    if (\PHP_VERSION_ID >= 80400) {
+        $clDir = $tmpDir.'/deep/nested/plugin-dir';
+        mkdir($clDir, 0777, true);
+        $clScript = $clDir.'/my_plugin.php';
+        file_put_contents($clScript, <<<'PHP'
+<?php
+namespace App\Demo;
+class Runner {
+    public function run(): int {
+        $fn = static fn (): int => 42;
+        return $fn();
+    }
+}
+$top = static function (): int { return 7; };
+$top();
+(new Runner())->run();
+PHP);
+        $clOut = $tmpDir.'/closure_names.ztp';
+        [$clCode] = runShell([PHP_BINARY, '-d', 'extension="'.$ext.'"', '-d', 'zendtop.output="'.$clOut.'"', $clScript]);
+        $clProf = 0 === $clCode && is_file($clOut) ? ProfileLoader::loadFile($clOut) : null;
+        $hasShortFileClosure = false;
+        $hasFullPathClosure = false;
+        $hasNamespacedMethodClosure = false;
+        if (null !== $clProf) {
+            foreach ($clProf->funcs as $fn) {
+                if ('{closure:my_plugin.php:9}' === $fn->name) {
+                    $hasShortFileClosure = true;
+                }
+                if (str_contains($fn->name, 'plugin-dir/my_plugin.php') || str_contains($fn->name, 'plugin-dir\\my_plugin.php')) {
+                    $hasFullPathClosure = true;
+                }
+                if (str_contains($fn->name, 'App\\Demo\\Runner::{closure:App\\Demo\\Runner::run():5}')) {
+                    $hasNamespacedMethodClosure = true;
+                }
+            }
+        }
+        check(
+            $hasShortFileClosure && !$hasFullPathClosure && $hasNamespacedMethodClosure,
+            'PHP 8.4+ file-level closures shorten absolute paths to {closure:file.php:line} without mangling namespaced method closures',
+        );
+    }
+
+    // 36. WordPress /wp-includes/ is filtered by FunctionStat::isVendorOrCore() and Doctrine Proxies skipped in SQL attribution
+    $wpStat = new \ZendTop\Profile\FunctionStat(1, 'wp_foo', '/var/www/wp-includes/class-wpdb.php', 10, false, 1, 10, 10, 0, 0);
+    $vendorStat = new \ZendTop\Profile\FunctionStat(2, 'v_foo', '/var/www/vendor/pkg/Foo.php', 10, false, 1, 10, 10, 0, 0);
+    $appStat = new \ZendTop\Profile\FunctionStat(3, 'a_foo', '/var/www/app/Controller.php', 10, false, 1, 10, 10, 0, 0);
+    check(
+        $wpStat->isVendorOrCore() && $vendorStat->isVendorOrCore() && !$appStat->isVendorOrCore(),
+        'FunctionStat::isVendorOrCore() filters both vendor/ and WordPress wp-includes/ frames',
+    );
+
+    $proxyDir = $tmpDir.'/doctrine-proxy-app';
+    mkdir($proxyDir.'/var/cache/dev/doctrine/orm/Proxies', 0777, true);
+    mkdir($proxyDir.'/src/Controller', 0777, true);
+    file_put_contents($proxyDir.'/var/cache/dev/doctrine/orm/Proxies/__CG__Customer.php', <<<'PHP'
+<?php
+class __CG__Customer {
+    public function __construct(private PDO $pdo) {}
+    public function getName(int $id): string {
+        $st = $this->pdo->prepare('SELECT name FROM customers WHERE id = ?');
+        $st->execute([$id]);
+        return (string) $st->fetchColumn();
+    }
+}
+PHP);
+    file_put_contents($proxyDir.'/src/Controller/OrderController.php', <<<'PHP'
+<?php
+require __DIR__ . '/../../var/cache/dev/doctrine/orm/Proxies/__CG__Customer.php';
+class ProxyOrderController {
+    public function index(): void {
+        $pdo = new PDO('sqlite::memory:');
+        $pdo->exec('CREATE TABLE customers (id INT, name TEXT)');
+        $pdo->exec("INSERT INTO customers VALUES (1, 'Alice')");
+        $proxy = new __CG__Customer($pdo);
+        for ($i = 0; $i < 6; $i++) {
+            $proxy->getName(1);
+        }
+    }
+}
+(new ProxyOrderController())->index();
+PHP);
+    $proxyOut = $tmpDir.'/doctrine_proxy.ztp';
+    [$proxyCode] = runShell([PHP_BINARY, '-d', 'extension="'.$ext.'"', '-d', 'zendtop.output="'.$proxyOut.'"', $proxyDir.'/src/Controller/OrderController.php']);
+    $proxyProf = 0 === $proxyCode && is_file($proxyOut) ? ProfileLoader::loadFile($proxyOut) : null;
+    $proxyBlamedApp = false;
+    if (null !== $proxyProf) {
+        foreach ($proxyProf->sqlGroups() as $g) {
+            if (str_contains($g->normalizedSql, 'SELECT name FROM customers') && 'ProxyOrderController::index' === $g->caller) {
+                $proxyBlamedApp = true;
+            }
+        }
+    }
+    check($proxyBlamedApp, 'SQL caller attribution skips Doctrine ORM Proxies/ and blames src/Controller/OrderController.php');
+
+    // 37. Native SQLite3 extension queries (exec, query, querySingle, prepare + execute) are captured
+    if (\class_exists(\SQLite3::class)) {
+        $s3Script = $tmpDir.'/sqlite3_native.php';
+        file_put_contents($s3Script, <<<'PHP'
+<?php
+$db = new SQLite3(':memory:');
+$db->exec('CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)');
+$stmt = $db->prepare('INSERT INTO items (name) VALUES (:n)');
+for ($i = 1; $i <= 6; $i++) {
+    $stmt->bindValue(':n', "item-{$i}", SQLITE3_TEXT);
+    $stmt->execute();
+}
+$stmt->close();
+$db->query('SELECT * FROM items');
+$db->querySingle('SELECT COUNT(*) FROM items');
+$db->close();
+PHP);
+        $s3Out = $tmpDir.'/sqlite3_native.ztp';
+        [$s3Code] = runShell([PHP_BINARY, '-d', 'extension="'.$ext.'"', '-d', 'zendtop.output="'.$s3Out.'"', $s3Script]);
+        $s3Prof = 0 === $s3Code && is_file($s3Out) ? ProfileLoader::loadFile($s3Out) : null;
+        check(
+            null !== $s3Prof && 9 === $s3Prof->totalSql && 1 === $s3Prof->nPlusOneCount(),
+            'native SQLite3 queries (exec, prepare/execute, query, querySingle) are captured and detect N+1s',
+        );
+    }
 
     echo "\nSummary: {$passed} passed, {$failed} failed.\n";
     exit($failed > 0 ? 1 : 0);

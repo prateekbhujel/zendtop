@@ -290,7 +290,7 @@ final class App
                 if ($state->hideVendor) {
                     $funcs = array_values(array_filter(
                         $funcs,
-                        static fn (FunctionStat $f): bool => !str_contains($f->file, '/vendor/') && !str_contains($f->file, '\\vendor\\'),
+                        static fn (FunctionStat $f): bool => !$f->isVendorOrCore(),
                     ));
                 }
                 if ('' !== $query) {

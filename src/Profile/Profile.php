@@ -20,6 +20,7 @@ final class Profile
      * @param array<int, CallNode>     $nodes
      * @param list<CallNode>           $roots
      * @param list<SqlEvent>           $sqlEvents
+     * @param list<string>             $extraInternals
      */
     public function __construct(
         public readonly string $sourcePath,
@@ -41,6 +42,8 @@ final class Profile
         public readonly string $httpUri = '',
         public readonly int $httpStatus = 0,
         public readonly int $processes = 1,
+        public readonly string $internalsMode = 'default',
+        public readonly array $extraInternals = [],
     ) {}
 
     public function totalMetric(string $mode): int
@@ -174,8 +177,8 @@ final class Profile
                 advice: $isN1
                     ? sprintf('Executed %dx in a loop from %s. Batch with WHERE ... IN (?) or eager-load.', $g->count, $displayCaller)
                     : 'Single query exceeded 10ms. Check indexes and EXPLAIN plan.',
-                file: $g->file,
-                line: $g->line,
+                file: $g->sourceFile(),
+                line: $g->sourceLine(),
                 metrics: [
                     'Executions' => Format::count($g->count).'x',
                     'Total SQL' => Format::ns($g->totalNs).' ('.Format::pct($g->totalNs, $totalWall).')',
