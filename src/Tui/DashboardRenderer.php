@@ -85,7 +85,7 @@ final class DashboardRenderer
         $p = $state->profile;
         $n1 = $p->nPlusOneCount();
 
-        $left = Ansi::style(Theme::BRAND, $bg, true).' ◆ zendtop '
+        $left = Ansi::style(Theme::BRAND, $bg, true).' zendtop '
             .Ansi::style(Theme::BORDER, $bg).'│ ';
 
         $tabs = [
@@ -457,7 +457,7 @@ final class DashboardRenderer
             return UiBox::render('Inspector', $rows, $width, $height, Theme::BORDER, $func->shortLocation());
         }
 
-        $rows[] = Ansi::style(Theme::MUTED, Theme::BG).' No matching functions for current filter.';
+        $rows[] = Ansi::style(Theme::MUTED, Theme::BG).' No matches.';
 
         return UiBox::render('Inspector', $rows, $width, $height, Theme::BORDER);
     }
@@ -606,7 +606,7 @@ final class DashboardRenderer
         $rows = [];
 
         if (null === $node) {
-            $rows[] = Ansi::style(Theme::MUTED, Theme::BG).' No frames captured for current metric.';
+            $rows[] = Ansi::style(Theme::MUTED, Theme::BG).' No frames.';
 
             return UiBox::render('Selected Frame', $rows, $width, $height);
         }
@@ -637,7 +637,7 @@ final class DashboardRenderer
 
         $childBudget = max(1, $innerH - \count($rows) - $pathSectionRows);
         if ([] === $children) {
-            $rows[] = ' '.Ansi::style(Theme::MUTED, Theme::BG).'Leaf frame (no child function calls).';
+            $rows[] = ' '.Ansi::style(Theme::MUTED, Theme::BG).'Leaf frame.';
         } else {
             $parentM = max(1, $node->metric($state->metricMode));
             $barW = $innerW >= 50 ? 10 : 6;
@@ -756,7 +756,7 @@ final class DashboardRenderer
             .' '.Ansi::pad('Normalized SQL', $sqlW);
 
         if (0 === $count) {
-            $tableRows[] = ' '.Ansi::style(Theme::MUTED, Theme::BG).'No PDO or mysqli SQL queries captured in this profile.';
+            $tableRows[] = ' '.Ansi::style(Theme::MUTED, Theme::BG).'No SQL queries captured.';
         } else {
             for ($i = 0; $i < $listH; $i++) {
                 $idx = $state->sqlScroll + $i;
@@ -843,10 +843,10 @@ final class DashboardRenderer
             $detailRows[] = '';
         }
         $hint = match ($selGroup->severity) {
-            SqlGroup::SEVERITY_N_PLUS_ONE => sprintf('N+1 loop: executed %dx from %s. Batch with WHERE ... IN (?) or eager-load outside the loop.', $selGroup->count, $dispCaller),
-            SqlGroup::SEVERITY_DUP => sprintf('Duplicate query executed %dx from the same callsite. Memoize or reuse the result.', $selGroup->count),
-            SqlGroup::SEVERITY_SLOW => 'Single query exceeded 10ms. Inspect EXPLAIN plan and ensure indexed columns.',
-            default => 'No N+1 or slow-query issue detected.',
+            SqlGroup::SEVERITY_N_PLUS_ONE => sprintf('N+1 loop: %dx in %s. Batch with IN (?) or eager-load.', $selGroup->count, $dispCaller),
+            SqlGroup::SEVERITY_DUP => sprintf('Duplicate: %dx from same callsite. Cache or reuse.', $selGroup->count),
+            SqlGroup::SEVERITY_SLOW => 'Slow query (>10ms). Check indexes and EXPLAIN.',
+            default => 'OK.',
         };
         $hintColor = SqlGroup::SEVERITY_N_PLUS_ONE === $selGroup->severity ? Theme::RED : (SqlGroup::SEVERITY_OK === $selGroup->severity ? Theme::GREEN : Theme::AMBER);
 
@@ -889,7 +889,7 @@ final class DashboardRenderer
         if (null === $diff) {
             return UiBox::render(
                 'Performance Diff',
-                [' '.Ansi::style(Theme::MUTED, Theme::BG).'Run `zendtop diff before.ztp after.ztp` to compare two profiles side by side.'],
+                [' '.Ansi::style(Theme::MUTED, Theme::BG).'Run `zendtop diff before.ztp after.ztp` to compare.'],
                 $cols,
                 $height,
             );
@@ -912,7 +912,7 @@ final class DashboardRenderer
             self::kpiCard('Wall Time', Format::ns($b->wallNs).' → '.Format::ns($a->wallNs), $wallSub, $faster ? Theme::GREEN : Theme::RED, $cw[0], $faster ? [36, 92, 54] : [95, 42, 48]),
             self::kpiCard('Peak Memory', Format::bytes($b->peakMemBytes).' → '.Format::bytes($a->peakMemBytes), sprintf('%s (%s)', ($memDelta > 0 ? '+' : '').Format::bytes($memDelta), Format::deltaPct($b->peakMemBytes, $a->peakMemBytes)), $memDelta <= 0 ? Theme::GREEN : Theme::RED, $cw[1]),
             self::kpiCard('SQL Queries', Format::count($b->totalSql).' → '.Format::count($a->totalSql), sprintf('%+d queries (%s)', $sqlDelta, Format::deltaPct($b->totalSql, $a->totalSql)), $sqlDelta <= 0 ? Theme::GREEN : Theme::RED, $cw[2]),
-            self::kpiCard('N+1 Patterns', "{$bN1} → {$aN1}", 0 === $aN1 && $bN1 > 0 ? 'All N+1 loops resolved' : sprintf('%+d N+1 patterns', $aN1 - $bN1), $aN1 <= $bN1 ? Theme::GREEN : Theme::RED, $cw[3]),
+            self::kpiCard('N+1 Patterns', "{$bN1} → {$aN1}", 0 === $aN1 && $bN1 > 0 ? 'All resolved' : sprintf('%+d N+1', $aN1 - $bN1), $aN1 <= $bN1 ? Theme::GREEN : Theme::RED, $cw[3]),
         ];
         $lines = UiBox::hstack($cards, 1);
 
@@ -947,7 +947,7 @@ final class DashboardRenderer
             $cols,
             7,
             Theme::BORDER,
-            'before (coral) vs after (green)',
+            'before vs after',
         ));
 
         // 3. Function Deltas Table (remaining height)
@@ -1240,7 +1240,7 @@ final class DashboardRenderer
         $snippet = SourceSnippet::read($file, $line, $before, $after);
 
         if ([] === $snippet) {
-            $msg = '' === $file ? 'Internal PHP function (no PHP source file).' : 'Source file not available on local disk.';
+            $msg = '' === $file ? 'Internal PHP function.' : 'Source file not found.';
 
             return [' '.Ansi::style(Theme::MUTED, Theme::BG).Format::truncate($msg, $innerW - 2)];
         }
@@ -1285,12 +1285,12 @@ final class DashboardRenderer
         $items = $isMem
             ? [
                 [[124, 78, 202], 'Memory Alloc'],
-                [[22, 125, 118], 'SQL / PDO'],
+                [[22, 125, 118], 'SQL'],
                 [Theme::AMBER, 'Selected'],
             ]
             : [
                 [[196, 98, 56], 'App PHP'],
-                [[22, 125, 118], 'SQL / PDO'],
+                [[22, 125, 118], 'SQL'],
                 [[52, 98, 174], 'PHP Internal'],
                 [Theme::AMBER, 'Selected'],
             ];

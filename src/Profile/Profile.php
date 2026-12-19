@@ -172,11 +172,11 @@ final class Profile
                 title: $displayCaller,
                 impact: sprintf('%dx · %s', $g->count, Format::ns($g->totalNs)),
                 summary: $isN1
-                    ? sprintf('Repeated %dx (%s of wall) at %s', $g->count, Format::pct($g->totalNs, $totalWall), $g->shortCallsite())
-                    : sprintf('Slow query max %s at %s', Format::ns($g->maxNs), $g->shortCallsite()),
+                    ? sprintf('%dx (%s wall) at %s', $g->count, Format::pct($g->totalNs, $totalWall), $g->shortCallsite())
+                    : sprintf('Max %s at %s', Format::ns($g->maxNs), $g->shortCallsite()),
                 advice: $isN1
-                    ? sprintf('Executed %dx in a loop from %s. Batch with WHERE ... IN (?) or eager-load.', $g->count, $displayCaller)
-                    : 'Single query exceeded 10ms. Check indexes and EXPLAIN plan.',
+                    ? sprintf('Executed %dx in %s. Batch with IN (?) or eager-load.', $g->count, $displayCaller)
+                    : 'Query >10ms. Check indexes and EXPLAIN.',
                 file: $g->sourceFile(),
                 line: $g->sourceLine(),
                 metrics: [
@@ -211,7 +211,7 @@ final class Profile
                 title: $f->name,
                 impact: Format::bytes($f->selfAlloc).' self',
                 summary: sprintf('Allocates %s (%s of heap) across %s calls', Format::bytes($f->selfAlloc), Format::pct($f->selfAlloc, $totalAlloc), Format::count($f->calls)),
-                advice: sprintf('%s allocates %s directly (%s inclusive). Stream output or avoid copying large arrays/strings in loops.', $f->name, Format::bytes($f->selfAlloc), Format::bytes($f->inclAlloc)),
+                advice: sprintf('%s allocates %s self (%s incl). Stream or reuse buffers.', $f->name, Format::bytes($f->selfAlloc), Format::bytes($f->inclAlloc)),
                 file: $f->file,
                 line: $f->line,
                 metrics: [
@@ -232,7 +232,12 @@ final class Profile
             if (str_starts_with($f->name, '{main')) {
                 continue;
             }
-            if (str_starts_with($f->name, 'PDO') || isset($coveredCallers[$f->name])) {
+            if (str_starts_with($f->name, 'PDO')
+                || str_starts_with($f->name, 'mysqli')
+                || str_starts_with($f->name, 'SQLite3')
+                || str_starts_with($f->name, 'pg_query')
+                || isset($coveredCallers[$f->name])
+            ) {
                 continue;
             }
             if (($f->selfNs / $cpuDenom) < 0.03) {
@@ -255,7 +260,7 @@ final class Profile
                 title: $f->name,
                 impact: Format::ns($f->selfNs).' self',
                 summary: sprintf('%s of %s across %s calls', Format::pct($f->selfNs, $cpuDenom), $this->processes > 1 ? 'total time' : 'wall time', Format::count($f->calls)),
-                advice: sprintf('%s spends %s in self time across %s calls (%s avg). Reduce call frequency or hoist repeated work.', $f->name, Format::ns($f->selfNs), Format::count($f->calls), Format::ns(intdiv($f->selfNs, max(1, $f->calls)))),
+                advice: sprintf('%s spends %s self across %s calls (%s avg).', $f->name, Format::ns($f->selfNs), Format::count($f->calls), Format::ns(intdiv($f->selfNs, max(1, $f->calls)))),
                 file: $f->file,
                 line: $f->line,
                 metrics: [

@@ -1,0 +1,19 @@
+name: Feature request
+description: Suggest a feature or improvement
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What are you trying to profile or inspect that does not work well today?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: How should it work (CLI flags, TUI behavior, INI setting, etc.)?
+    validations:
+      required: true

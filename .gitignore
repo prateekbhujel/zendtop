@@ -27,3 +27,4 @@
 .DS_Store
 /scripts/record-demo.py
 /_site/
+.phpunit.result.cache

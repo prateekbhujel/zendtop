@@ -1,6 +1,6 @@
 ---
 name: zendtop
-description: Profile slow PHP scripts, Laravel/Symfony commands, PHPUnit tests, local HTTP routes, and production PHP-FPM requests with zendtop to pinpoint exact CPU hotspots, Zend heap allocations, and PDO/mysqli SQL N+1 callsites in ~300 tokens before editing code. Use whenever a user reports slow PHP execution, high memory usage, N+1 queries, or asks for before/after performance numbers.
+description: Profile slow PHP scripts, Laravel/Symfony commands, PHPUnit tests, local HTTP routes, and production PHP-FPM requests with zendtop to pinpoint exact CPU hotspots, Zend heap allocations, and SQL (PDO, mysqli, SQLite3, pg_query) N+1 callsites in ~300 tokens before editing code. Use whenever a user reports slow PHP execution, high memory usage, N+1 queries, or asks for before/after performance numbers.
 ---
 
 # zendtop profiling skill

@@ -1,0 +1,146 @@
+<?php
+
+declare(strict_types=1);
+
+namespace ZendTop\Tests\Cli;
+
+use ZendTop\Cli\Application;
+use ZendTop\Profile\ProfileLoader;
+use ZendTop\Tests\TestCase;
+
+final class RunCommandTest extends TestCase
+{
+    public function testDemoSlowAndFastEndToEndWithHtmlAndMarkdownDiff(): void
+    {
+        $demo = self::demoProfiles();
+        $this->assertStringContainsString('N+1', $demo['slowOut']);
+        $this->assertStringContainsString('Rendered 300 orders', $demo['fastOut']);
+
+        $this->assertFileExists($demo['htmlFile']);
+        $html = (string) file_get_contents($demo['htmlFile']);
+        $this->assertTrue(str_contains($html, '<svg') || str_contains($html, 'DATA ='));
+
+        $this->assertGreaterThan(500, $demo['slow']->totalSql);
+        $this->assertLessThan(20, $demo['fast']->totalSql);
+        $this->assertGreaterThanOrEqual(2, $demo['slow']->nPlusOneCount());
+        $this->assertSame(0, $demo['fast']->nPlusOneCount());
+        $this->assertLessThan($demo['slow']->wallNs, $demo['fast']->wallNs);
+
+        [$cd, $od] = self::runShell([PHP_BINARY, self::binPath(), 'diff', '--markdown', $demo['slowFile'], $demo['fastFile']]);
+        $this->assertSame(0, $cd);
+        $this->assertStringContainsString('wall speedup', $od);
+    }
+
+    public function testChildProcessesAreProfiledMergedAndRespectPermissions(): void
+    {
+        $childScript = $this->tmpDir().'/child_worker.php';
+        $parentScript = $this->tmpDir().'/parent_runner.php';
+        $mergedOut = $this->tmpDir().'/child_merged.ztp';
+
+        file_put_contents($childScript, <<<'PHP'
+<?php
+function childHotWorker(): void {
+    $pdo = new PDO('sqlite::memory:');
+    $pdo->exec('CREATE TABLE items (id INT)');
+    for ($i = 1; $i <= 6; $i++) {
+        $pdo->query('SELECT * FROM items WHERE id = ' . $i)->fetchAll();
+    }
+}
+childHotWorker();
+echo "CHILD_OK\n";
+PHP);
+        file_put_contents(
+            $parentScript,
+            "<?php\n\$out = [];\n\$rc = 0;\nexec(escapeshellarg(PHP_BINARY) . ' ' . escapeshellarg(".var_export($childScript, true)."), \$out, \$rc);\necho implode(\"\\n\", \$out) . \"\\n\";\nexit(\$rc);\n",
+        );
+
+        $oldUmask = umask(0022);
+        try {
+            [$rc, $out] = self::runShell([PHP_BINARY, self::binPath(), 'run', '--summary', '-o', $mergedOut, '--', PHP_BINARY, $parentScript]);
+        } finally {
+            umask($oldUmask);
+        }
+
+        $this->assertSame(0, $rc);
+        $this->assertStringContainsString('CHILD_OK', $out);
+
+        $merged = ProfileLoader::loadFile($mergedOut);
+        $this->assertGreaterThanOrEqual(2, $merged->processes);
+        $this->assertContains('childHotWorker', array_column($merged->funcs, 'name'));
+        $this->assertGreaterThanOrEqual(1, $merged->nPlusOneCount());
+
+        if ('Windows' !== \PHP_OS_FAMILY) {
+            $this->assertSame(0640, fileperms($mergedOut) & 0777);
+
+            $demo = self::demoProfiles();
+            $oldUmask = umask(0077);
+            try {
+                ProfileLoader::mergeFilesToFile([$demo['slowFile'], $demo['fastFile']], $mergedOut);
+            } finally {
+                umask($oldUmask);
+            }
+            clearstatcache(true, $mergedOut);
+            $this->assertSame(0600, fileperms($mergedOut) & 0777);
+        }
+
+        $badOutput = $this->tmpDir().'/output-directory';
+        mkdir($badOutput);
+        $beforeSave = scandir($this->tmpDir());
+        [$rcSave, , $errSave] = self::runShell([PHP_BINARY, self::binPath(), 'run', '--summary', '-o', $badOutput, '--', PHP_BINARY, $parentScript]);
+        $this->assertSame(1, $rcSave);
+        $this->assertStringContainsString('could not merge captured profiles', $errSave);
+        $this->assertSame($beforeSave, scandir($this->tmpDir()));
+    }
+
+    public function testRunHandlesPhpNoIniWhenExtensionPreloadedInCli(): void
+    {
+        $scanDir = $this->tmpDir().'/preloaded';
+        mkdir($scanDir);
+        file_put_contents($scanDir.'/zendtop.ini', 'extension="'.self::extPath().'"');
+        $out = $this->tmpDir().'/no-ini.ztp';
+
+        [$rc] = self::runShell(
+            [PHP_BINARY, self::binPath(), 'run', '--summary', '-o', $out, '--', PHP_BINARY, '-n', '-r', 'echo PHP_VERSION;'],
+            ['PHP_INI_SCAN_DIR' => $scanDir],
+        );
+        $this->assertSame(0, $rc);
+        $this->assertFileExists($out);
+    }
+
+    public function testSingleProcessUnwritableOutputFailsCleanly(): void
+    {
+        $badOut = $this->tmpDir().'/no-such-dir-xyz/single.ztp';
+        [$code, , $err] = self::runShell([
+            PHP_BINARY, self::binPath(), 'run', '--summary', '-o', $badOut,
+            '--', PHP_BINARY, '-r', 'echo "done";',
+        ]);
+        $this->assertNotSame(0, $code);
+        $this->assertStringContainsString('could not save profile', $err);
+        $this->assertStringNotContainsString('Uncaught RuntimeException', $err);
+    }
+
+    public function testDoctorOutputsExtensionPhpIniAndBackend(): void
+    {
+        [$code, $out] = self::runShell([PHP_BINARY, self::binPath(), 'doctor']);
+        $this->assertSame(0, $code);
+        $this->assertStringContainsString('Loaded php.ini :', $out);
+        $this->assertTrue(str_contains($out, 'zendtop.so') || str_contains($out, 'php_zendtop.dll'));
+        $this->assertTrue(
+            str_contains($out, 'ext-terminal')
+            || str_contains($out, 'zendtop-tty')
+            || str_contains($out, 'zendtop-win32')
+            || str_contains($out, 'posix-tty')
+            || str_contains($out, 'windows-con'),
+        );
+    }
+
+    public function testVersionMatchesAcrossApplicationHeaderAndInstaller(): void
+    {
+        $ver = Application::VERSION;
+        $hdr = (string) file_get_contents(self::rootDir().'/ext/php_zendtop.h');
+        $inst = (string) file_get_contents(self::rootDir().'/install.sh');
+
+        $this->assertStringContainsString('#define PHP_ZENDTOP_VERSION "'.$ver.'"', $hdr);
+        $this->assertStringContainsString('VERSION="${ZENDTOP_VERSION:-v'.$ver.'}"', $inst);
+    }
+}

@@ -1,61 +1,48 @@
 # Getting started
 
-This guide covers installing `zendtop` and running your first profile on Ubuntu/Linux, macOS, and Windows.
-
 ## Requirements
 
-- 64-bit PHP 8.2 through 8.6 (Windows binaries cover PHP 8.2 through 8.5)
-- `curl` for the standalone installer on Linux and macOS, or Composer for a global or per-project install
-- No `php.ini` edits required for local profiling
+- 64-bit PHP 8.2 through 8.6 (Windows prebuilt binaries cover PHP 8.2 through 8.5)
+- `curl` for the standalone installer, or Composer
+- No `php.ini` changes required for `zendtop serve` or `zendtop run`
 
-## Install on Ubuntu, Debian, or macOS
-
-Run the installer script:
+## Install on Linux or macOS
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/prateekbhujel/zendtop/main/install.sh | sh
 ```
 
-The installer puts `zendtop` in `~/.zendtop` and links it into `/usr/local/bin` or `~/.local/bin`. If the installer prints an `export PATH` command, run it in your shell.
-
-Profile a short PHP command to download and verify the matching extension. Then use `doctor` to see its path.
+This installs into `~/.zendtop` and symlinks into `/usr/local/bin` or `~/.local/bin`. Run one short profile to download and verify the extension, then check `doctor`:
 
 ```sh
 zendtop run --summary -- php -r "echo PHP_VERSION, PHP_EOL;"
 zendtop doctor
 ```
 
-### Fixing `command not found: zendtop`
-
-If you installed via `composer global require prateekbhujel/zendtop` directly instead of `install.sh`, Ubuntu and Debian do not include Composer's global bin directory on `PATH` by default. Add it once:
+If you installed with `composer global require prateekbhujel/zendtop` and your shell says `command not found: zendtop`, add Composer's global bin dir to `~/.bashrc` or `~/.zshrc`:
 
 ```sh
 export PATH="$(composer global config bin-dir --absolute --quiet):$PATH"
 ```
 
-Put that line in `~/.bashrc` (Linux) or `~/.zshrc` (macOS) and open a new terminal.
-
-If you do not want to touch `PATH` at all, install per project instead:
+Or install per project without touching `PATH`:
 
 ```sh
-cd /path/to/your-project
 composer require --dev prateekbhujel/zendtop
 ./vendor/bin/zendtop run --summary -- php -r "echo PHP_VERSION, PHP_EOL;"
-./vendor/bin/zendtop doctor
 ```
 
 ## Install on Windows
 
-On Windows (PowerShell or Command Prompt), the simplest path is a per-project dev install:
+Per-project install (PowerShell or Command Prompt):
 
 ```powershell
-cd C:\path\to\your-project
 composer require --dev prateekbhujel/zendtop
 .\vendor\bin\zendtop.bat run --summary -- php -r "echo PHP_VERSION, PHP_EOL;"
 .\vendor\bin\zendtop.bat doctor
 ```
 
-Or install globally:
+Or globally:
 
 ```powershell
 composer global require prateekbhujel/zendtop
@@ -63,38 +50,24 @@ zendtop run --summary -- php -r "echo PHP_VERSION, PHP_EOL;"
 zendtop doctor
 ```
 
-On the first `zendtop run` or `zendtop serve`, `zendtop` detects your PHP version (8.2 to 8.5) and thread safety mode (NTS or TS), downloads the matching `php_zendtop.dll` into `%LOCALAPPDATA%\zendtop\`, and verifies it against the release `SHA256SUMS.txt`. You do not need Visual Studio, `phpize`, `ext-ffi`, or `ext-mbstring`. `php_zendtop.dll` includes native Win32 raw console, UTF-8 box drawing, and resize support out of the box on `cmd.exe`, PowerShell, and Windows Terminal.
+On first run, `zendtop` checks your PHP version and thread-safety mode (NTS or TS), downloads the matching `php_zendtop.dll` into `%LOCALAPPDATA%\zendtop\`, and verifies it against `SHA256SUMS.txt`. No Visual Studio, `phpize`, `ext-ffi`, or `ext-mbstring` required.
 
-## Your first profile on a real project
+## First profile
 
-You do not need to write any special script or Artisan command.
+### Local web app
 
-### Web app (Laravel, Symfony, WordPress, plain PHP)
-
-Move into the project folder and start the profiling server:
+Run `zendtop serve` inside any Laravel, Symfony, WordPress, or plain PHP project:
 
 ```sh
 cd /path/to/your-app
 zendtop serve
 ```
 
-`zendtop serve` uses `public/` automatically when it exists (Laravel, Symfony) or the current folder otherwise (WordPress, plain PHP), and opens `http://127.0.0.1:8000`. Open that URL in your browser and visit a slow page.
+It serves `public/` if present (otherwise the current directory) on `http://127.0.0.1:8000` (override with `--port=8080` or `--docroot=web`). Visit pages in your browser; each PHP request appears live in the terminal. Press `Enter` to inspect a request, or `q` to quit.
 
-Each PHP request appears in your terminal with status code, wall time, peak memory, SQL count, and N+1 alerts. Static files such as CSS, JS, and images are ignored.
+### CLI script, queue, or test
 
-- Use arrow keys (or `j`/`k`) to pick a slow request.
-- Press `Enter` to open its Overview, Flamegraph, SQL queries, and PHP source.
-- Press `q` to go back to the request list, or `q` again to stop the server.
-
-If port 8000 is already taken, pick another port:
-
-```sh
-zendtop serve --port=8080
-```
-
-### Existing CLI script or framework command
-
-Prefix whatever PHP command you already run with `zendtop run --`:
+Prefix any PHP command with `zendtop run --`:
 
 ```sh
 zendtop run -- php index.php
@@ -102,11 +75,55 @@ zendtop run -- php artisan queue:work --once
 zendtop run -- php bin/console app:sync
 ```
 
-If you only want text output (for example over a slow SSH connection or inside CI), add `--summary`:
+Pass `--summary` for plain text output (CI or non-TTY shells).
+
+## Laravel Herd, Laragon, and XAMPP
+
+You can use `zendtop serve` inside any project folder without changing your local stack. If you want to profile requests through Herd's Nginx/PHP-FPM or Laragon/XAMPP's Apache directly, load the extension in your stack's `php.ini` and stream profiles into `zendtop watch`.
+
+First fetch the binary and print its path along with your loaded `php.ini`:
 
 ```sh
-zendtop run --summary -- php index.php
+zendtop run --summary -- php -r "echo PHP_VERSION;"
+zendtop doctor
 ```
+
+### Laravel Herd (macOS and Windows)
+
+1. Open the `php.ini` for your active PHP version (on macOS, usually `~/Library/Application Support/Herd/config/php/<version>/php.ini`; on Windows, `%USERPROFILE%\.config\herd\bin\php<version>\php.ini`).
+2. Add the extension path from `zendtop doctor` and an output directory:
+
+```ini
+extension=/path/to/zendtop.so
+zendtop.output_dir=/tmp/zendtop
+```
+
+3. Create `/tmp/zendtop`, restart Herd services, and watch live traffic:
+
+```sh
+mkdir -p /tmp/zendtop
+zendtop watch /tmp/zendtop
+```
+
+### Laragon and XAMPP (Windows)
+
+Apache `mod_php` in XAMPP and Laragon uses Thread Safe (TS) PHP. Make sure `php -v` on your `PATH` points to the same PHP binary that Apache uses before running `zendtop run` so `zendtop` fetches the matching `ts` DLL (`php_zendtop-php8.X-win-x64-ts.dll`).
+
+1. Open your stack's `php.ini` (for example `C:\xampp\php\php.ini` or `C:\laragon\bin\php\php-8.x\php.ini`).
+2. Add:
+
+```ini
+extension="C:\Users\<you>\AppData\Local\zendtop\v0.2.2-php_zendtop-php8.4-win-x64-ts.dll"
+zendtop.output_dir="C:\temp\zendtop"
+```
+
+3. Create `C:\temp\zendtop`, restart Apache, and run:
+
+```powershell
+zendtop watch C:\temp\zendtop
+```
+
+Remove or comment out those two lines in `php.ini` when finished so old `.ztp` files do not accumulate.
 
 ## Troubleshooting
 
@@ -114,7 +131,7 @@ zendtop run --summary -- php index.php
 : Run `zendtop build` to compile `ext/zendtop.c` locally (requires `php-dev` / `phpize` and a C compiler).
 
 `allow_url_fopen` is disabled in `php.ini`
-: `zendtop` automatically falls back to the `curl` CLI when downloading prebuilt binaries. Make sure `curl` is installed.
+: `zendtop` falls back to `curl` automatically when downloading prebuilt binaries.
 
-Unsupported PHP version or custom build (ZTS on Linux/macOS)
-: Prebuilt `.so` binaries cover NTS builds on Linux x86_64, Alpine musl x86_64, and macOS arm64. For Linux ARM64 or ZTS Unix builds, run `zendtop build` once to compile from source.
+Linux ARM64 or ZTS Unix builds
+: Prebuilt `.so` binaries cover NTS builds on Linux x86_64, Alpine musl x86_64, and macOS arm64. Run `zendtop build` once to compile locally.

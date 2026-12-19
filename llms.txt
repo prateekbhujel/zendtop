@@ -1,6 +1,6 @@
 # zendtop
 
-> Terminal profiler for PHP 8.2 through 8.6 built on PHP's `zend_observer` C API. Records function wall time, Zend heap allocations, and PDO/mysqli SQL queries with PHP callsites (`file:line`), without Xdebug or `php.ini` edits.
+> Terminal profiler for PHP 8.2 through 8.6 built on PHP's `zend_observer` C API. Records function wall time, Zend heap allocations, and SQL queries (`PDO`, `mysqli`, `SQLite3`, `pg_query`) with PHP callsites (`file:line`), without Xdebug or `php.ini` edits.
 
 ## Agent quick reference (low-token workflow)
 
