@@ -95,6 +95,7 @@ final class ProfileLoader
             );
         }
 
+        $processes = max(1, (int) ($meta['processes'] ?? 1));
         $httpEvents = [];
         foreach ($data['http'] ?? [] as $h) {
             $httpEvents[] = new HttpEvent(
@@ -105,6 +106,7 @@ final class ProfileLoader
                 file: Format::sanitizeText((string) ($h['file'] ?? '')),
                 line: (int) ($h['line'] ?? 0),
                 startNs: isset($h['start_ns']) ? (int) $h['start_ns'] : null,
+                process: isset($h['process']) ? (int) $h['process'] : ($processes > 1 ? null : 0),
             );
         }
 
@@ -137,7 +139,7 @@ final class ProfileLoader
             httpMethod: Format::sanitizeText((string) ($meta['http_method'] ?? '')),
             httpUri: Format::sanitizeText((string) ($meta['http_uri'] ?? '')),
             httpStatus: (int) ($meta['http_status'] ?? 0),
-            processes: max(1, (int) ($meta['processes'] ?? 1)),
+            processes: $processes,
             internalsMode: $internalsMode,
             extraInternals: $extraInternals,
             cpuNs: (int) ($meta['cpu_ns'] ?? 0),
@@ -155,6 +157,8 @@ final class ProfileLoader
             nodesDropped: (int) ($meta['nodes_dropped'] ?? 0),
             sessionCalls: (int) ($meta['session_calls'] ?? 0),
             sessionNs: (int) ($meta['session_ns'] ?? 0),
+            sessionMaxNs: (int) ($meta['session_max_ns'] ?? 0),
+            sessionNodeId: (int) ($meta['session_node'] ?? -1),
             sessionCaller: Format::sanitizeText((string) ($meta['session_caller'] ?? '')),
             sessionFile: Format::sanitizeText((string) ($meta['session_file'] ?? '')),
             sessionLine: (int) ($meta['session_line'] ?? 0),
@@ -198,6 +202,7 @@ final class ProfileLoader
         $sessionCalls = 0;
         $sessionNs = 0;
         $maxSessionNs = -1;
+        $sessionNodeId = -1;
         $sessionCaller = '';
         $sessionFile = '';
         $sessionLine = 0;
@@ -232,14 +237,15 @@ final class ProfileLoader
                 $lastEnd = max($lastEnd, $start + $duration);
             }
 
-            $procCount += max(1, (int) ($meta['processes'] ?? 1));
+            $batchSize = max(1, (int) ($meta['processes'] ?? 1));
             $maxWallNs = max($maxWallNs, $duration);
             $totalCpuNs += (int) ($meta['cpu_ns'] ?? 0);
             $maxPeakMem = max($maxPeakMem, (int) ($meta['peak_mem_bytes'] ?? 0));
             $totalCalls += (int) ($meta['total_calls'] ?? 0);
             $sql = $data['sql'] ?? [];
             $http = $data['http'] ?? [];
-            $eventBatches[] = [$start, $sql, $http];
+            $eventBatches[] = [$start, $sql, $http, $procCount, $batchSize];
+            $procCount += $batchSize;
             $totalSql += (int) ($meta['total_sql'] ?? \count($sql));
             $sqlDropped += (int) ($meta['sql_dropped'] ?? 0);
             $totalSqlNs += (int) ($meta['total_sql_ns'] ?? array_sum(array_column($sql, 'ns')));
@@ -252,18 +258,6 @@ final class ProfileLoader
             $gcFreedBytes += (int) ($meta['gc_freed_bytes'] ?? 0);
             $compileCount += (int) ($meta['compile_count'] ?? 0);
             $compileNs += (int) ($meta['compile_ns'] ?? 0);
-            $procSessionCalls = (int) ($meta['session_calls'] ?? 0);
-            $procSessionNs = (int) ($meta['session_ns'] ?? 0);
-            if ($procSessionCalls > 0) {
-                $sessionCalls += $procSessionCalls;
-                $sessionNs += $procSessionNs;
-                if ($procSessionNs > $maxSessionNs) {
-                    $maxSessionNs = $procSessionNs;
-                    $sessionCaller = (string) ($meta['session_caller'] ?? '');
-                    $sessionFile = (string) ($meta['session_file'] ?? '');
-                    $sessionLine = (int) ($meta['session_line'] ?? 0);
-                }
-            }
             $nodesDropped += (int) ($meta['nodes_dropped'] ?? 0);
 
             /** @var array<int, int> $localToGlobalFunc */
@@ -313,6 +307,19 @@ final class ProfileLoader
             foreach ($rawNodes as $idx => $n) {
                 $localToGlobalNode[(int) $n['id']] = $nodeBase + $idx;
             }
+            $procSessionCalls = (int) ($meta['session_calls'] ?? 0);
+            if ($procSessionCalls > 0) {
+                $sessionCalls += $procSessionCalls;
+                $sessionNs += (int) ($meta['session_ns'] ?? 0);
+                $procMax = (int) ($meta['session_max_ns'] ?? 0);
+                if ($procMax > $maxSessionNs) {
+                    $maxSessionNs = $procMax;
+                    $sessionNodeId = $localToGlobalNode[(int) ($meta['session_node'] ?? -1)] ?? -1;
+                    $sessionCaller = (string) ($meta['session_caller'] ?? '');
+                    $sessionFile = (string) ($meta['session_file'] ?? '');
+                    $sessionLine = (int) ($meta['session_line'] ?? 0);
+                }
+            }
             foreach ($rawNodes as $idx => $n) {
                 $oldParent = (int) ($n['parent'] ?? -1);
                 $newParent = ($oldParent >= 0 && isset($localToGlobalNode[$oldParent]))
@@ -340,7 +347,7 @@ final class ProfileLoader
         // All child clocks share the same monotonic origin. File order can differ from startup order.
         $mergedSql = [];
         $mergedHttp = [];
-        foreach ($eventBatches as [$start, $sql, $http]) {
+        foreach ($eventBatches as [$start, $sql, $http, $base, $batchSize]) {
             $offset = null === $start ? 0 : $start - $firstStart;
             foreach ($sql as $event) {
                 if ($offset && isset($event['start_ns'])) {
@@ -349,6 +356,10 @@ final class ProfileLoader
                 $mergedSql[] = $event;
             }
             foreach ($http as $event) {
+                // Anatomy uses aggregate process time. Collapse overlap only within each process.
+                if ($procCount > 1 && (1 === $batchSize || isset($event['process']))) {
+                    $event['process'] = $base + (int) ($event['process'] ?? 0);
+                }
                 if ($offset && isset($event['start_ns'])) {
                     $event['start_ns'] += $offset;
                 }
@@ -400,6 +411,8 @@ final class ProfileLoader
         if ($sessionCalls > 0) {
             $outMeta['session_calls'] = $sessionCalls;
             $outMeta['session_ns'] = $sessionNs;
+            $outMeta['session_max_ns'] = $maxSessionNs;
+            $outMeta['session_node'] = $sessionNodeId;
             $outMeta['session_caller'] = $sessionCaller;
             $outMeta['session_file'] = $sessionFile;
             $outMeta['session_line'] = $sessionLine;

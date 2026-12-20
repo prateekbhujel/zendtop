@@ -12,6 +12,114 @@ use ZendTop\Tui\WatchEntry;
 
 final class WorkerLifecycleTest extends TestCase
 {
+    public function testWorkerApiLeavesAutomaticProfilesAlone(): void
+    {
+        $out = $this->tmpDir().'/automatic.ztp';
+        $script = <<<'PHP'
+function warm() {}
+function afterStop() {}
+warm();
+echo json_encode([zendtop_start(), zendtop_stop()]);
+afterStop();
+PHP;
+        foreach (['', $out] as $path) {
+            [$code, $stdout, $err] = self::runShell([
+                PHP_BINARY, '-d', 'extension="'.self::extPath().'"',
+                '-d', 'zendtop.output="'.$path.'"', '-r', $script,
+            ], ['ZENDTOP_WORKER' => '0']);
+            $this->assertSame(0, $code, $err);
+            $this->assertSame('[false,null]', trim($stdout));
+        }
+        $this->assertContains('afterStop', array_column(ProfileLoader::loadFile($out)->funcs, 'name'));
+    }
+
+    public function testWorkerCanExecuteStatementsPreparedBeforeOrDuringAnEarlierJob(): void
+    {
+        if (!\class_exists(\SQLite3::class)) {
+            $this->markTestSkipped('Requires SQLite3');
+        }
+        $script = <<<'PHP'
+$db = new SQLite3(':memory:');
+$stmt = $db->prepare('SELECT 1');
+$stmt->execute();
+foreach ([1, 2, 3] as $id) {
+    zendtop_start('job', $argv[1].'/'.$id.'.ztp');
+    if (2 === $id) {
+        $stmt->close();
+        $stmt = $db->prepare('SELECT 2');
+    }
+    $stmt->execute();
+    zendtop_stop();
+    $stmt->execute();
+}
+PHP;
+        [$rc, , $err] = self::runShell([
+            PHP_BINARY, '-d', 'extension="'.self::extPath().'"', '-d', 'zendtop.worker=1',
+            '-r', $script, $this->tmpDir(),
+        ]);
+        $this->assertSame(0, $rc, $err);
+        foreach ([1 => 'SELECT 1', 2 => 'SELECT 2', 3 => 'SELECT 2'] as $job => $query) {
+            $profile = ProfileLoader::loadFile($this->tmpDir().'/'.$job.'.ztp');
+            $this->assertSame([$query], array_column($profile->sqlEvents, 'sql'));
+        }
+    }
+
+    public function testWorkerKeepsCurlHandlesAcrossJobsButResetsEvents(): void
+    {
+        if (!\function_exists('curl_init')) {
+            $this->markTestSkipped('Requires curl');
+        }
+        $port = self::allocateFreePort();
+        $router = $this->tmpDir().'/router.php';
+        file_put_contents($router, '<?php echo "ok";');
+        $dev = self::nullDevice();
+        $server = proc_open(
+            [PHP_BINARY, '-S', '127.0.0.1:'.$port, $router],
+            [0 => ['file', $dev, 'r'], 1 => ['file', $dev, 'w'], 2 => ['file', $dev, 'w']],
+            $pipes,
+        );
+        try {
+            $this->assertTrue(self::waitForPort($port));
+            $base = 'http://127.0.0.1:'.$port;
+            $script = <<<'PHP'
+$ch = curl_init($argv[1].'/warm?key=private');
+curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
+curl_exec($ch);
+foreach (['warm', 'reuse', 'updated', 'copy'] as $job) {
+    if ('updated' === $job) {
+        curl_setopt_array($ch, [CURLOPT_URL => $argv[1].'/updated#fragment']);
+    } elseif ('copy' === $job) {
+        $ch = curl_copy_handle($ch);
+    }
+    zendtop_start($job, $argv[2].'/'.$job.'.ztp');
+    try {
+        if ('ok' !== curl_exec($ch)) {
+            exit(2);
+        }
+        if ('warm' === $job) {
+            throw new RuntimeException('job failed');
+        }
+    } catch (RuntimeException) {
+    } finally {
+        zendtop_stop();
+    }
+}
+PHP;
+            [$rc, , $err] = self::runShell([
+                PHP_BINARY, '-d', 'extension="'.self::extPath().'"', '-d', 'zendtop.worker=1',
+                '-r', $script, $base, $this->tmpDir(),
+            ]);
+            $this->assertSame(0, $rc, $err);
+            foreach (['warm' => 'warm', 'reuse' => 'warm', 'updated' => 'updated', 'copy' => 'updated'] as $job => $path) {
+                $profile = ProfileLoader::loadFile($this->tmpDir().'/'.$job.'.ztp');
+                $this->assertSame($job, $profile->label);
+                $this->assertSame([$base.'/'.$path], array_column($profile->httpEvents, 'url'));
+            }
+        } finally {
+            self::terminateProcess($server);
+        }
+    }
+
     public function testWorkerModeProfilesPrewarmedFunctionsClosuresAndMultipleIterations(): void
     {
         $outDir = $this->tmpDir().'/worker-out';

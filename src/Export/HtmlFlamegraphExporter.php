@@ -58,7 +58,7 @@ final class HtmlFlamegraphExporter
             $httpGroups[] = [
                 'severity' => $hg->severity,
                 'count' => $hg->count,
-                'totalNs' => $hg->totalNs,
+                'wallNs' => $hg->wallNs(),
                 'avgNs' => $hg->avgNs(),
                 'maxNs' => $hg->maxNs,
                 'loc' => $hg->tableLocation(),
@@ -462,10 +462,10 @@ function renderIoTables() {
   if (DATA.http.length) {
     const rows = DATA.http.map(g => {
       const cls = g.severity === 'n+1' ? 'flag-n1' : g.severity === 'slow' ? 'flag-slow' : 'flag-http';
-      return `<tr><td class="flag ${cls}">${g.severity === 'n+1' ? 'LOOP' : g.severity === 'slow' ? 'SLOW' : 'OK'}</td><td class="num">${g.count}x</td><td class="num">${fmtNs(g.totalNs)}</td><td class="num">${fmtNs(g.avgNs)}</td><td class="loc-http" title="${esc(g.caller)}">${esc(g.loc)}</td><td class="stmt">${esc(g.url)}</td></tr>`;
+      return `<tr><td class="flag ${cls}">${g.severity === 'n+1' ? 'LOOP' : g.severity === 'slow' ? 'SLOW' : 'OK'}</td><td class="num">${g.count}x</td><td class="num">${fmtNs(g.wallNs)}</td><td class="num">${fmtNs(g.avgNs)}</td><td class="loc-http" title="${esc(g.caller)}">${esc(g.loc)}</td><td class="stmt">${esc(g.url)}</td></tr>`;
     }).join('');
-    html += `<div class="section-title"><span>Outgoing HTTP (${DATA.http.length} endpoints)</span><span>${DATA.meta.http} reqs &middot; ${fmtNs(DATA.meta.httpNs)}</span></div>`
-      + `<table><thead><tr><th>Flag</th><th class="num">Count</th><th class="num">Total</th><th class="num">Avg</th><th>Location</th><th>Endpoint (sanitized)</th></tr></thead><tbody>${rows}</tbody></table>`;
+    html += `<div class="section-title"><span>Outgoing HTTP (${DATA.http.length} endpoints)</span><span>${DATA.meta.http} reqs &middot; ${fmtNs(DATA.meta.httpWallNs)}</span></div>`
+      + `<table><thead><tr><th>Flag</th><th class="num">Count</th><th class="num">Elapsed</th><th class="num">Avg</th><th>Location</th><th>Endpoint (sanitized)</th></tr></thead><tbody>${rows}</tbody></table>`;
   }
   document.getElementById('io-wrap').innerHTML = html;
 }
@@ -496,7 +496,7 @@ HTML;
             '{{PEAK}}' => htmlspecialchars(Format::bytes($profile->peakMemBytes), \ENT_QUOTES, 'UTF-8'),
             '{{CALLS}}' => htmlspecialchars(Format::count($profile->totalCalls), \ENT_QUOTES, 'UTF-8'),
             '{{SQL_STAT}}' => $profile->totalSql > 0 ? '<span>sql <b>'.$profile->totalSql.'</b> ('.htmlspecialchars(Format::ns($profile->totalSqlNs), \ENT_QUOTES, 'UTF-8').')</span>' : '',
-            '{{HTTP_STAT}}' => $profile->totalHttp > 0 ? '<span>http <b>'.$profile->totalHttp.'</b> ('.htmlspecialchars(Format::ns($profile->totalHttpNs), \ENT_QUOTES, 'UTF-8').')</span>' : '',
+            '{{HTTP_STAT}}' => $profile->totalHttp > 0 ? '<span>http <b>'.$profile->totalHttp.'</b> ('.htmlspecialchars(Format::ns($profile->httpWallNs()), \ENT_QUOTES, 'UTF-8').')</span>' : '',
             '{{SESSION_STAT}}' => $profile->sessionNs >= 10_000_000 ? '<span>session <b>'.htmlspecialchars(Format::ns($profile->sessionNs), \ENT_QUOTES, 'UTF-8').'</b></span>' : '',
             '{{GC_STAT}}' => $profile->gcRuns > 0 ? '<span>gc <b>'.$profile->gcRuns.'x</b> ('.htmlspecialchars(Format::ns($profile->gcNs), \ENT_QUOTES, 'UTF-8').')</span>' : '',
             '{{COMPILE_STAT}}' => $profile->compileCount > 0 ? '<span>compile <b>'.$profile->compileCount.'</b> ('.htmlspecialchars(Format::ns($profile->compileNs), \ENT_QUOTES, 'UTF-8').')</span>' : '',

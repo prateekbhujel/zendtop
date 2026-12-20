@@ -52,7 +52,7 @@ final class UrlNormalizer
      */
     public static function analyze(array $events, int $loopThreshold = 3, int $slowNs = 100_000_000): array
     {
-        /** @var array<string, array{normalized: string, sample: string, caller: string, file: string, line: int, count: int, totalNs: int, maxNs: int, totalAlloc: int}> $buckets */
+        /** @var array<string, array{normalized: string, sample: string, caller: string, file: string, line: int, events: list<HttpEvent>, totalNs: int, maxNs: int, totalAlloc: int}> $buckets */
         $buckets = [];
 
         foreach ($events as $ev) {
@@ -66,14 +66,14 @@ final class UrlNormalizer
                     'caller' => $ev->caller,
                     'file' => $ev->file,
                     'line' => $ev->line,
-                    'count' => 0,
+                    'events' => [],
                     'totalNs' => 0,
                     'maxNs' => 0,
                     'totalAlloc' => 0,
                 ];
             }
 
-            $buckets[$key]['count']++;
+            $buckets[$key]['events'][] = $ev;
             $buckets[$key]['totalNs'] += $ev->ns;
             if ($ev->ns > $buckets[$key]['maxNs']) {
                 $buckets[$key]['maxNs'] = $ev->ns;
@@ -83,7 +83,8 @@ final class UrlNormalizer
 
         $groups = [];
         foreach ($buckets as $b) {
-            if ($b['count'] >= $loopThreshold) {
+            $count = \count($b['events']);
+            if ($count >= $loopThreshold) {
                 $severity = HttpGroup::SEVERITY_N_PLUS_ONE;
             } elseif ($b['maxNs'] >= $slowNs) {
                 $severity = HttpGroup::SEVERITY_SLOW;
@@ -97,11 +98,12 @@ final class UrlNormalizer
                 caller: $b['caller'],
                 file: $b['file'],
                 line: $b['line'],
-                count: $b['count'],
+                count: $count,
                 totalNs: $b['totalNs'],
                 maxNs: $b['maxNs'],
                 totalAlloc: $b['totalAlloc'],
                 severity: $severity,
+                overlapNs: HttpEvent::overlapNs($b['events']),
             );
         }
 
@@ -113,7 +115,7 @@ final class UrlNormalizer
             };
 
             return ($rank($a->severity) <=> $rank($b->severity))
-                ?: ($b->totalNs <=> $a->totalNs)
+                ?: ($b->wallNs() <=> $a->wallNs())
                 ?: ($b->count <=> $a->count);
         });
 

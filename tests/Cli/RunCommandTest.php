@@ -126,6 +126,33 @@ PHP);
         $this->assertSame($beforeSave, scandir($this->tmpDir()));
     }
 
+    public function testRunAndBenchCaptureWithWorkerSettingsInPhpIni(): void
+    {
+        $dir = $this->tmpDir();
+        file_put_contents($dir.'/worker.ini', 'extension="'.self::extPath().'"'."\nzendtop.worker=1\nzendtop.sample_rate=0\nzendtop.min_wall_ms=60000\n");
+        $env = ['PHP_INI_SCAN_DIR' => \PATH_SEPARATOR.$dir, 'ZENDTOP_WORKER' => '1'];
+        $out = $dir.'/run.ztp';
+        [$rc, , $err] = self::runShell([
+            PHP_BINARY, self::binPath(), 'run', '--summary', '-o', $out, '--', PHP_BINARY, '-r', 'echo PHP_VERSION;',
+        ], $env);
+        $this->assertSame(0, $rc, $err);
+        $this->assertFileExists($out);
+
+        $script = <<<'PHP'
+if (getenv('ZENDTOP_OUT')) {
+    file_put_contents($argv[1], json_encode([
+        (bool) ini_get('zendtop.worker'), (bool) getenv('ZENDTOP_WORKER'),
+        (float) ini_get('zendtop.sample_rate'), (int) ini_get('zendtop.min_wall_ms'),
+    ]));
+}
+PHP;
+        [$rc, , $err] = self::runShell([
+            PHP_BINARY, self::binPath(), 'bench', '--runs=1', '--', PHP_BINARY, '-r', $script, $dir.'/settings',
+        ], $env);
+        $this->assertSame(0, $rc, $err);
+        $this->assertSame('[false,false,1,0]', file_get_contents($dir.'/settings'));
+    }
+
     public function testRunHandlesPhpNoIniWhenExtensionPreloadedInCli(): void
     {
         $scanDir = $this->tmpDir().'/preloaded';

@@ -12,8 +12,11 @@ Suppose a page shows 300 orders. One query loads the list and another runs for e
 - **DUP** marks repeated queries, including identical SQL. Check whether one result could be reused.
 - **LOOP** marks at least three calls to the same HTTP endpoint from one line. Numeric IDs in the path are grouped together.
 - **SEQ** marks back-to-back outgoing HTTP calls on one request that could run in parallel, with the estimated wall-time savings.
+- **SESS** points to the slowest `session_start()`. If two requests share a session, the second may wait for the first to finish. Slow storage can look the same.
 
-The SQL view covers PDO, mysqli, SQLite3 and PostgreSQL query functions. Blade and Twig queries can point back to the template. Outgoing HTTP capture covers `curl_exec` and HTTP URLs passed to `file_get_contents`.
+The SQL view covers PDO, mysqli, SQLite3 and PostgreSQL query functions. Blade and Twig queries can point back to the template. HTTP capture covers `curl_exec`, `curl_multi_*` and HTTP streams opened with `file_get_contents`.
+
+Three parallel 100 ms calls can take about 100 ms together. The HTTP summary counts overlapping time once. The waterfall shows each call separately.
 
 ## Compare two requests
 

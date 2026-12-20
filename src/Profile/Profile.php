@@ -16,6 +16,8 @@ final class Profile
     /** @var list<HttpGroup>|null */
     private ?array $httpGroups = null;
 
+    private ?int $httpWallNs = null;
+
     /** @var list<HttpChain>|null */
     private ?array $httpChains = null;
 
@@ -71,6 +73,8 @@ final class Profile
         public readonly string $sessionFile = '',
         public readonly int $sessionLine = 0,
         public readonly string $label = '',
+        public readonly int $sessionMaxNs = 0,
+        public readonly int $sessionNodeId = -1,
     ) {}
 
     public function totalMetric(string $mode): int
@@ -89,44 +93,10 @@ final class Profile
         return $this->processes > 1 ? $this->totalMetric('time') : $this->wallNs;
     }
 
-    /** Wall-clock union of outgoing HTTP intervals (handles overlapping curl_multi calls). */
+    /** Merge overlapping HTTP intervals within each process, just like durationNs(). */
     public function httpWallNs(): int
     {
-        if ($this->processes > 1 || [] === $this->httpEvents) {
-            return max(0, $this->totalHttpNs);
-        }
-
-        $intervals = [];
-        foreach ($this->httpEvents as $ev) {
-            if (null === $ev->startNs) {
-                return max(0, $this->totalHttpNs);
-            }
-            if ($ev->ns > 0) {
-                $s = max(0, $ev->startNs);
-                $intervals[] = [$s, $s + $ev->ns];
-            }
-        }
-        if ([] === $intervals) {
-            return max(0, $this->totalHttpNs);
-        }
-
-        usort($intervals, static fn (array $a, array $b): int => ($a[0] <=> $b[0]) ?: ($a[1] <=> $b[1]));
-        $wall = 0;
-        [$curStart, $curEnd] = $intervals[0];
-        for ($i = 1, $n = \count($intervals); $i < $n; $i++) {
-            [$s, $e] = $intervals[$i];
-            if ($s <= $curEnd) {
-                if ($e > $curEnd) {
-                    $curEnd = $e;
-                }
-            } else {
-                $wall += $curEnd - $curStart;
-                $curStart = $s;
-                $curEnd = $e;
-            }
-        }
-
-        return $wall + ($curEnd - $curStart);
+        return $this->httpWallNs ??= max(0, $this->totalHttpNs - HttpEvent::overlapNs($this->httpEvents));
     }
 
     /**
@@ -316,12 +286,11 @@ final class Profile
             $coveredCallers[$hg->caller] = true;
             $node = $this->hottestNodeByName($hg->caller);
             $isLoop = HttpGroup::SEVERITY_N_PLUS_ONE === $hg->severity;
-            $parallelCumulative = $hg->totalNs > $duration;
+            $parallel = $hg->overlapNs > 0 || $hg->totalNs > $duration;
+            $elapsed = Format::ns($hg->wallNs());
             $metrics = [
                 'Requests' => Format::count($hg->count).'x',
-                'Total HTTP' => $parallelCumulative
-                    ? Format::ns($hg->totalNs).' (parallel)'
-                    : Format::ns($hg->totalNs).' ('.Format::pct($hg->totalNs, $duration).')',
+                'Total HTTP' => $elapsed.' ('.($parallel ? 'parallel' : Format::pct($hg->wallNs(), $duration)).')',
                 'Avg / Max' => Format::ns($hg->avgNs()).' / '.Format::ns($hg->maxNs),
                 'Caller' => $hg->displayCaller(),
             ];
@@ -338,13 +307,13 @@ final class Profile
                 kind: Diagnostic::KIND_HTTP,
                 badge: 'HTTP',
                 title: $hg->normalizedUrl,
-                impact: sprintf('%dx · %s', $hg->count, Format::ns($hg->totalNs)),
+                impact: sprintf('%dx · %s', $hg->count, $elapsed),
                 summary: $isLoop
-                    ? ($parallelCumulative
+                    ? ($parallel
                         ? sprintf('%d HTTP calls (%s cumulative)', $hg->count, Format::ns($hg->totalNs))
                         : sprintf('%d HTTP calls (%s of %s)', $hg->count, Format::pct($hg->totalNs, $duration), $timeLabel))
                     : sprintf('Slow HTTP %s', Format::ns($hg->maxNs)),
-                advice: sprintf('%dx %s from %s (%s total, %s avg).', $hg->count, $hg->normalizedUrl, $hg->displayCaller(), Format::ns($hg->totalNs), Format::ns($hg->avgNs())),
+                advice: sprintf('%dx %s from %s (%s elapsed, %s avg).', $hg->count, $hg->normalizedUrl, $hg->displayCaller(), $elapsed, Format::ns($hg->avgNs())),
                 file: $hg->file,
                 line: $hg->line,
                 metrics: $metrics,
@@ -396,14 +365,14 @@ final class Profile
             break;
         }
 
-        // 2c. Session lock wait (session_start blocking on concurrent session lock)
+        // session_start() includes handler I/O and decoding as well as any lock wait.
         $hasSessionDiag = false;
         if ($this->sessionCalls > 0
             && $this->sessionNs >= 10_000_000
             && (($this->sessionNs / $duration) >= 0.05 || $this->sessionNs >= 50_000_000)
         ) {
             $hasSessionDiag = true;
-            $sessNode = $this->hottestNodeByName('session_start');
+            $sessNode = $this->nodes[$this->sessionNodeId] ?? $this->hottestNodeByName('session_start');
             $parentNode = (null !== $sessNode && $sessNode->parentId >= 0) ? ($this->nodes[$sessNode->parentId] ?? null) : null;
             $callerName = '' !== $this->sessionCaller
                 ? Format::cleanFuncName($this->sessionCaller)
@@ -416,14 +385,15 @@ final class Profile
             $out[] = new Diagnostic(
                 kind: Diagnostic::KIND_SESSION,
                 badge: 'SESS',
-                title: 'session_start() lock wait',
+                title: 'session_start()',
                 impact: Format::ns($this->sessionNs),
-                summary: sprintf('Blocked %s (%s of %s) in %s', Format::ns($this->sessionNs), Format::pct($this->sessionNs, $duration), $timeLabel, $callerName),
-                advice: sprintf("session_start() waited %s. Call session_write_close() early or pass ['read_and_close' => true] for read-only requests.", Format::ns($this->sessionNs)),
+                summary: 'Slowest call in '.$callerName,
+                advice: 'Check the session handler. If requests share a lock, call session_write_close() earlier.',
                 file: $sessFile,
                 line: $sessLine,
                 metrics: [
-                    'Session Wait' => Format::ns($this->sessionNs).' ('.Format::pct($this->sessionNs, $duration).')',
+                    'Total' => Format::ns($this->sessionNs).' ('.Format::pct($this->sessionNs, $duration).')',
+                    'Slowest' => $this->sessionMaxNs > 0 ? Format::ns($this->sessionMaxNs) : 'n/a',
                     'Calls' => Format::count($this->sessionCalls),
                     'Caller' => $callerName,
                 ],

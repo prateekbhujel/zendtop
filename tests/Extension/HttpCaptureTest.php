@@ -331,6 +331,125 @@ PHP);
         }
     }
 
+    public function testCurlMultiKeepsPoolsSeparateWhenPhpReusesObjectIds(): void
+    {
+        if (!\function_exists('curl_multi_init')) {
+            $this->markTestSkipped('cURL multi not loaded');
+        }
+
+        $out = $this->tmpDir().'/pools.ztp';
+        [$code, , $err] = self::runShell([
+            PHP_BINARY, '-d', 'extension="'.self::extPath().'"', '-r', <<<'PHP'
+// An invalid port completes locally without touching the network.
+$url = 'http://127.0.0.1:65536/';
+$unused = curl_init($url.'never');
+$pool = curl_multi_init();
+curl_multi_add_handle($pool, $unused);
+unset($pool);
+$other = curl_multi_init();
+curl_multi_exec($other, $active);
+
+for ($i = 0; $i < 4; ++$i) {
+    $pool = curl_multi_init();
+    $ch = curl_init($url.'sent'.$i);
+    curl_multi_add_handle($pool, $ch);
+    curl_multi_remove_handle($other, $ch);
+    curl_multi_exec($pool, $active);
+    unset($pool, $ch);
+}
+PHP,
+        ], ['ZENDTOP_OUT' => $out]);
+        $this->assertSame(0, $code, $err);
+        $events = ProfileLoader::loadFile($out)->httpEvents;
+        $names = array_map(static fn (HttpEvent $event): string => basename($event->url), $events);
+        sort($names);
+        $this->assertSame(['sent0', 'sent1', 'sent2', 'sent3'], $names);
+    }
+
+    public function testCurlMultiRetainsCompletionTimesUntilInfoRead(): void
+    {
+        if (!\function_exists('curl_getinfo') || !\defined('CURLINFO_TOTAL_TIME_T')) {
+            $this->markTestSkipped('cURL transfer timings unavailable');
+        }
+
+        $port = self::allocateFreePort();
+        $null = self::nullDevice();
+        $server = $this->tmpDir().'/server.php';
+        file_put_contents($server, '<?php echo "ok";');
+        $srv = proc_open([PHP_BINARY, '-S', "127.0.0.1:{$port}", $server],
+            [0 => ['file', $null, 'r'], 1 => ['file', $null, 'w'], 2 => ['file', $null, 'w']], $pipes);
+        try {
+            $this->assertTrue(self::waitForPort($port));
+            $out = $this->tmpDir().'/staggered.ztp';
+            [$code, $stdout, $err] = self::runShell([
+                PHP_BINARY, '-d', 'extension="'.self::extPath().'"', '-d', 'zendtop.all_internals=1', '-r', <<<'PHP'
+$base = 'http://127.0.0.1:'.$argv[1];
+$pool = curl_multi_init();
+$first = curl_init($base.'/first');
+$bad = curl_init('http://127.0.0.1:65536/bad');
+curl_setopt($first, CURLOPT_RETURNTRANSFER, true);
+curl_multi_add_handle($pool, $first);
+curl_multi_add_handle($pool, $bad);
+curl_multi_exec($pool, $active);
+// The invalid URL has already failed. Defer reading the queue until both real calls finish.
+$late = curl_init($base.'/late');
+curl_setopt($late, CURLOPT_RETURNTRANSFER, true);
+curl_multi_add_handle($pool, $late);
+do {
+    curl_multi_exec($pool, $active);
+    if ($active) curl_multi_select($pool, 0.05);
+} while ($active);
+curl_multi_remove_handle($pool, $first);
+while ($done = curl_multi_info_read($pool)) {
+    curl_multi_remove_handle($pool, $done['handle']);
+}
+echo json_encode([curl_getinfo($bad, CURLINFO_TOTAL_TIME_T), curl_getinfo($first, CURLINFO_TOTAL_TIME_T)]);
+PHP, '--', (string) $port,
+            ], ['ZENDTOP_OUT' => $out]);
+            $this->assertSame(0, $code, $err);
+            $profile = ProfileLoader::loadFile($out);
+            $this->assertCount(3, $profile->httpEvents);
+            $byName = [];
+            foreach ($profile->httpEvents as $event) {
+                $byName[basename($event->url)] = $event;
+            }
+            $this->assertSame($byName['first']->startNs, $byName['bad']->startNs);
+            [$bad, $first] = json_decode($stdout, true, flags: \JSON_THROW_ON_ERROR);
+            // libcurl rounds to microseconds. The profiler caps transfers at the end of exec.
+            $this->assertLessThan(2_000, abs(1000 * $bad - $byName['bad']->ns));
+            $this->assertLessThan(2_000, abs(1000 * $first - $byName['first']->ns));
+            $this->assertSame(2, array_column($profile->funcs, 'calls', 'name')['curl_getinfo']);
+        } finally {
+            self::terminateProcess($srv);
+        }
+    }
+
+    public function testCurlMultiDoesNotInvokeAUserReplacementForCurlGetinfo(): void
+    {
+        if (!\function_exists('curl_multi_init')) {
+            $this->markTestSkipped('cURL multi not loaded');
+        }
+
+        $out = $this->tmpDir().'/fallback.ztp';
+        [$code, , $err] = self::runShell([
+            PHP_BINARY, '-d', 'extension="'.self::extPath().'"', '-d', 'disable_functions=curl_getinfo', '-r', <<<'PHP'
+$pool = curl_multi_init();
+$ch = curl_init('http://127.0.0.1:65536/bad');
+for ($i = 0; $i < 2; ++$i) {
+    if ($i === 1) {
+        function curl_getinfo() { throw new LogicException('unexpected callback'); }
+    }
+    curl_multi_add_handle($pool, $ch);
+    curl_multi_exec($pool, $active);
+    curl_multi_info_read($pool);
+    curl_multi_remove_handle($pool, $ch);
+}
+PHP,
+        ], ['ZENDTOP_OUT' => $out]);
+        $this->assertSame(0, $code, $err);
+        $this->assertSame(2, ProfileLoader::loadFile($out)->totalHttp);
+    }
+
     public function testCurlMultiCapturesConcurrentAndFallbackTransfersWithoutFalseSequentialFlag(): void
     {
         if (!\function_exists('curl_multi_init')) {

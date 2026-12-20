@@ -196,7 +196,7 @@ final class DashboardRenderer
                 .Ansi::style(Theme::MUTED, Theme::BG).' ('.self::compactCount($p->totalSql).')';
         }
         if ($p->totalHttp > 0) {
-            $items[] = Ansi::style(Theme::MUTED, Theme::BG).'http '.Ansi::style(Theme::HTTP, Theme::BG, true).Format::ns($p->totalHttpNs)
+            $items[] = Ansi::style(Theme::MUTED, Theme::BG).'http '.Ansi::style(Theme::HTTP, Theme::BG, true).Format::ns($p->httpWallNs())
                 .Ansi::style(Theme::MUTED, Theme::BG).' ('.self::compactCount($p->totalHttp).')';
         }
         if ($p->sessionNs >= 10_000_000) {
@@ -937,14 +937,14 @@ final class DashboardRenderer
                 $p->totalSql,
                 Format::ns($p->totalSqlNs),
                 $p->totalHttp,
-                Format::ns($p->totalHttpNs),
+                Format::ns($p->httpWallNs()),
             );
         } elseif ($p->totalHttp > 0) {
             $headerTitle = sprintf(
                 'Outgoing HTTP · %d endpoints · %d reqs · %s',
                 \count($p->httpGroups()),
                 $p->totalHttp,
-                Format::ns($p->totalHttpNs),
+                Format::ns($p->httpWallNs()),
             );
         } else {
             $headerTitle = sprintf(
@@ -1019,7 +1019,7 @@ final class DashboardRenderer
                     $isHot = HttpGroup::SEVERITY_N_PLUS_ONE === $hg->severity;
                     $locColor = $sel ? Theme::TEXT_BRIGHT : Theme::HTTP;
                     $cnt = $hg->count;
-                    $totNs = $hg->totalNs;
+                    $totNs = $hg->wallNs();
                     $avgNs = $hg->avgNs();
                     $locStr = $hg->tableLocation();
                     $stmtStr = $hg->normalizedUrl;
@@ -1115,7 +1115,7 @@ final class DashboardRenderer
             ];
             $detailRows = array_merge($detailRows, self::renderMetricGrid([
                 ['Requests', Format::count($hg->count).'x'],
-                ['Total HTTP', Format::ns($hg->totalNs).' ('.Format::pct($hg->totalNs, $duration).')'],
+                ['HTTP time', Format::ns($hg->wallNs()).' ('.Format::pct($hg->wallNs(), $duration).')'],
                 ['Avg Req', Format::ns($hg->avgNs())],
                 ['Max Req', Format::ns($hg->maxNs)],
             ], $leftW, $compactBottom));
@@ -1222,7 +1222,7 @@ final class DashboardRenderer
         }
         if ($b->totalHttp > 0 || $a->totalHttp > 0) {
             $metrics[] = ['HTTP Calls', $b->totalHttp, $a->totalHttp, Format::count($b->totalHttp), Format::count($a->totalHttp)];
-            $metrics[] = ['HTTP Time', $b->totalHttpNs, $a->totalHttpNs, Format::ns($b->totalHttpNs), Format::ns($a->totalHttpNs)];
+            $metrics[] = ['HTTP Time', $b->httpWallNs(), $a->httpWallNs(), Format::ns($b->httpWallNs()), Format::ns($a->httpWallNs())];
         }
 
         foreach ($metrics as [$label, $bv, $av, $bStr, $aStr]) {

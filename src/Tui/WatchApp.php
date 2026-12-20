@@ -494,7 +494,7 @@ final class WatchApp
                 $loops = $p->nPlusOneCount + $p->httpLoops;
                 if ($loops > 0) {
                     $issueCell = Ansi::style(Theme::RED, $rowBg, true).Ansi::pad(sprintf($p->httpLoops > 0 ? 'Loop(%d)' : 'N+1(%d)', $loops), $issW);
-                } elseif ($p->sessionNs >= 10_000_000) {
+                } elseif ($p->hasSessionFinding) {
                     $issueCell = Ansi::style(Theme::AMBER, $rowBg, true).Ansi::pad('SESS', $issW);
                 } elseif ($p->gcNs >= 5_000_000) {
                     $issueCell = Ansi::style(Theme::PURPLE, $rowBg, true).Ansi::pad('GC', $issW);

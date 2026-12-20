@@ -5,9 +5,9 @@ All notable changes to `zendtop` are documented in this file.
 ## [Unreleased]
 
 - Fixed HTTP estimates and source links when several lines call the same endpoint or one request runs inside another.
-- Added `curl_multi_*` outgoing HTTP capture (covering Symfony HttpClient, Guzzle multi, and Laravel `Http::pool()`) and wall-clock overlap accounting in the anatomy bar.
-- Added `session_start()` lock-wait detection (`SESS` finding with app callsite and `session_write_close()` advice) across TUI, `--summary`, `watch`, and HTML export.
-- Added `zendtop.worker=1` (`PHP_INI_SYSTEM`) and programmatic `zendtop_start()` / `zendtop_stop()` for long-lived worker SAPIs (Swoole, Laravel Octane, FrankenPHP worker mode, RoadRunner, and queue workers) with per-iteration profiles, custom labels, and isolated peak memory. ([#7](https://github.com/prateekbhujel/zendtop/issues/7))
+- Capture parallel `curl_multi_*` calls and count overlapping HTTP time once per process.
+- Show the slowest `session_start()` call and its source line under `SESS`.
+- Profile one job at a time with `zendtop.worker=1`, `zendtop_start()` and `zendtop_stop()`. ([#7](https://github.com/prateekbhujel/zendtop/issues/7))
 
 ## [0.2.4] - 2026-12-20
 

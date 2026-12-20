@@ -26,6 +26,9 @@ final class Application
 {
     public const VERSION = '0.2.4';
 
+    // An explicit CLI capture should also work with a worker's php.ini.
+    private const CAPTURE_SETTINGS = ['zendtop.worker=0', 'zendtop.sample_rate=1', 'zendtop.min_wall_ms=0'];
+
     public function __construct(
         private readonly string $rootDir,
     ) {}
@@ -182,6 +185,7 @@ final class Application
         $iniLines[] = 'zendtop.output=""';
         $iniLines[] = self::iniSetting('zendtop.output_dir', $runDir);
         $iniLines[] = 'zendtop.trigger=""';
+        array_push($iniLines, ...self::CAPTURE_SETTINGS);
         if ($allInternals) {
             $iniLines[] = 'zendtop.all_internals=1';
         }
@@ -366,6 +370,10 @@ final class Application
         $serverCmd[] = self::iniSetting('zendtop.output_dir', $watchDir);
         $serverCmd[] = '-d';
         $serverCmd[] = 'zendtop.trigger=';
+        foreach (self::CAPTURE_SETTINGS as $setting) {
+            $serverCmd[] = '-d';
+            $serverCmd[] = $setting;
+        }
         if ($allInternals) {
             $serverCmd[] = '-d';
             $serverCmd[] = 'zendtop.all_internals=1';
@@ -684,8 +692,9 @@ final class Application
             return 2;
         }
 
-        $extPath = $this->ensureExtensionPath();
-        if (null === $extPath) {
+        $needsExtension = !$this->isPreloadedGlobally() || self::hasNoIniFlag($cmdTokens);
+        $extPath = $needsExtension ? $this->ensureExtensionPath() : null;
+        if ($needsExtension && null === $extPath) {
             fwrite(\STDERR, "zendtop.so not found. Run `zendtop build` first.\n");
 
             return 1;
@@ -703,10 +712,10 @@ final class Application
         for ($i = 0; $i < $runs; $i++) {
             $rawTimes[] = $this->timeCommand($cmdTokens, getenv());
             $envIdle = getenv();
-            unset($envIdle['ZENDTOP_OUT'], $envIdle['ZENDTOP_OUT_DIR']);
+            unset($envIdle['ZENDTOP_OUT'], $envIdle['ZENDTOP_OUT_DIR'], $envIdle['ZENDTOP_WORKER']);
             $idleTimes[] = $this->timeCommand($profCmd, $envIdle);
             $envActive = getenv();
-            unset($envActive['ZENDTOP_TRIGGER'], $envActive['ZENDTOP_OUT_DIR']);
+            unset($envActive['ZENDTOP_TRIGGER'], $envActive['ZENDTOP_OUT_DIR'], $envActive['ZENDTOP_WORKER']);
             $envActive['ZENDTOP_OUT'] = $tmp;
             $activeTimes[] = $this->timeCommand($profCmd, $envActive);
         }
@@ -833,7 +842,7 @@ TEXT);
             $parts[] = 'N+1: '.$p->nPlusOneCount();
         }
         if ($p->totalHttp > 0) {
-            $parts[] = sprintf('HTTP: %d (%s)', $p->totalHttp, Format::ns($p->totalHttpNs));
+            $parts[] = sprintf('HTTP: %d (%s)', $p->totalHttp, Format::ns($p->httpWallNs()));
         }
         if ($p->sessionNs >= 10_000_000) {
             $parts[] = 'Session: '.Format::ns($p->sessionNs);
@@ -910,7 +919,7 @@ TEXT);
                     "  %s %4dx %8s  %-24s  %s\n",
                     $tag,
                     $hg->count,
-                    Format::ns($hg->totalNs),
+                    Format::ns($hg->wallNs()),
                     Format::truncate($hg->tableLocation(), 24),
                     Format::truncate($hg->normalizedUrl, 72),
                 ));
@@ -934,7 +943,7 @@ TEXT);
             if (Diagnostic::KIND_SESSION === $diag->kind) {
                 fwrite(\STDOUT, sprintf(
                     "\nSession:\n  [SESS] %8s  %-28s  %s\n",
-                    Format::ns($p->sessionNs),
+                    $p->sessionMaxNs > 0 ? 'max '.Format::ns($p->sessionMaxNs) : 'total '.Format::ns($p->sessionNs),
                     Format::truncate($diag->shortLocation(), 28),
                     $diag->advice,
                 ));
@@ -1314,6 +1323,10 @@ PHP;
         $flags[] = 'zendtop.output_dir=';
         $flags[] = '-d';
         $flags[] = 'zendtop.trigger=';
+        foreach (self::CAPTURE_SETTINGS as $setting) {
+            $flags[] = '-d';
+            $flags[] = $setting;
+        }
 
         return self::prependPhpFlags($cmd, $flags);
     }

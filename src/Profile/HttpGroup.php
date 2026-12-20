@@ -23,7 +23,13 @@ final readonly class HttpGroup
         public int $maxNs,
         public int $totalAlloc,
         public string $severity,
+        public int $overlapNs = 0,
     ) {}
+
+    public function wallNs(): int
+    {
+        return $this->totalNs - $this->overlapNs;
+    }
 
     public function avgNs(): int
     {

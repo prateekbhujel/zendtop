@@ -191,6 +191,7 @@ final class ServeCommandTest extends TestCase
         $docroot = $this->tmpDir().'/sig-serve-docroot';
         mkdir($docroot, 0777, true);
         file_put_contents($docroot.'/index.php', '<?php echo "OK";');
+        file_put_contents($this->tmpDir().'/worker.ini', "zendtop.worker=1\nzendtop.sample_rate=0\nzendtop.min_wall_ms=60000\n");
 
         $port = self::allocateFreePort();
         $stdout = $this->tmpDir().'/sig-serve.stdout';
@@ -200,9 +201,11 @@ final class ServeCommandTest extends TestCase
             [0 => ['file', '/dev/null', 'r'], 1 => ['file', $stdout, 'w'], 2 => ['file', $stderr, 'w']],
             $pipes,
             self::rootDir(),
+            array_merge(getenv(), ['PHP_INI_SCAN_DIR' => \PATH_SEPARATOR.$this->tmpDir()]),
         );
 
         $watchDir = null;
+        $profiles = [];
         $dirMode = 0;
         if (\is_resource($proc)) {
             $deadline = microtime(true) + 4.0;
@@ -212,6 +215,8 @@ final class ServeCommandTest extends TestCase
                     $watchDir = $dm[1];
                     clearstatcache(true, $watchDir);
                     $dirMode = is_dir($watchDir) ? (fileperms($watchDir) & 0777) : 0;
+                    file_get_contents("http://127.0.0.1:{$port}/");
+                    $profiles = glob($watchDir.'/*.ztp') ?: [];
                     break;
                 }
                 usleep(50_000);
@@ -228,6 +233,7 @@ final class ServeCommandTest extends TestCase
         }
 
         $this->assertNotNull($watchDir);
+        $this->assertCount(1, $profiles);
         $this->assertSame(0700, $dirMode);
         clearstatcache(true, $watchDir);
         $this->assertDirectoryDoesNotExist($watchDir);

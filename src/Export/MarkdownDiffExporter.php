@@ -48,7 +48,7 @@ final class MarkdownDiffExporter
         $lines[] = sprintf('| SQL Time | %s | %s | **%s** |', Format::ns($b->totalSqlNs), Format::ns($a->totalSqlNs), Format::deltaPct($b->totalSqlNs, $a->totalSqlNs));
         $lines[] = sprintf('| N+1 Patterns | %d | %d | **%+d** |', $b->nPlusOneCount(), $a->nPlusOneCount(), $a->nPlusOneCount() - $b->nPlusOneCount());
         if ($b->totalHttp > 0 || $a->totalHttp > 0) {
-            $lines[] = sprintf('| HTTP Calls | %d (%s) | %d (%s) | **%s** |', $b->totalHttp, Format::ns($b->totalHttpNs), $a->totalHttp, Format::ns($a->totalHttpNs), Format::deltaPct($b->totalHttpNs, $a->totalHttpNs));
+            $lines[] = sprintf('| HTTP Calls | %d (%s) | %d (%s) | **%s** |', $b->totalHttp, Format::ns($b->httpWallNs()), $a->totalHttp, Format::ns($a->httpWallNs()), Format::deltaPct($b->httpWallNs(), $a->httpWallNs()));
         }
         if ($b->gcRuns > 0 || $a->gcRuns > 0) {
             $lines[] = sprintf('| GC Pauses | %d (%s) | %d (%s) | **%s** |', $b->gcRuns, Format::ns($b->gcNs), $a->gcRuns, Format::ns($a->gcNs), Format::deltaPct($b->gcNs, $a->gcNs));
