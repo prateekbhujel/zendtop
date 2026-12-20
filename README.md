@@ -21,7 +21,7 @@ Open [127.0.0.1:8000](http://127.0.0.1:8000). Press `Enter` on a request, `2` fo
 
 For a script, use `./vendor/bin/zendtop run report.php`.
 
-[Windows and standalone install](docs/getting-started.md) · [Keyboard shortcuts](docs/workflows.md#keys) · [PHP-FPM](docs/production.md)
+[Windows and standalone install](docs/getting-started.md) · [Keyboard shortcuts](docs/workflows.md#keys) · [PHP-FPM](docs/production.md) · [CI/CD](docs/ci.md)
 
 ## Compare two requests
 

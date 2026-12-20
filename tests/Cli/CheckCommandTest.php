@@ -23,6 +23,7 @@ final class CheckCommandTest extends TestCase
         $this->assertSame((int) round(1.5 * 1024 * 1024 * 1024), ProfileChecker::parseBytes('1.5GB'));
         $this->assertNull(ProfileChecker::parseBytes('-5M'));
         $this->assertNull(ProfileChecker::parseBytes('64TB'));
+        $this->assertNull(ProfileChecker::parseBytes('8589934592G'));
 
         $this->assertSame(500, ProfileChecker::parseDurationNs('500ns'));
         $this->assertSame(250_000, ProfileChecker::parseDurationNs('250us'));
@@ -30,10 +31,13 @@ final class CheckCommandTest extends TestCase
         $this->assertSame(1_500_000_000, ProfileChecker::parseDurationNs('1.5s'));
         $this->assertNull(ProfileChecker::parseDurationNs('200'));
         $this->assertNull(ProfileChecker::parseDurationNs('-10ms'));
+        $this->assertNull(ProfileChecker::parseDurationNs('9223372036854775808ns'));
 
         $this->assertSame(['kind' => 'pct', 'value' => 15.0], ProfileChecker::parseDelta('15%', ProfileChecker::parseNonNegativeInt(...)));
-        $this->assertSame(['kind' => 'abs', 'value' => 5_242_880.0], ProfileChecker::parseDelta('5M', ProfileChecker::parseBytes(...)));
+        $this->assertSame(['kind' => 'abs', 'value' => 5_242_880], ProfileChecker::parseDelta('5M', ProfileChecker::parseBytes(...)));
         $this->assertNull(ProfileChecker::parseDelta('-5%', ProfileChecker::parseNonNegativeInt(...)));
+        $this->assertNull(ProfileChecker::parseDelta('2000000%', ProfileChecker::parseNonNegativeInt(...)));
+        $this->assertNull(ProfileChecker::parseDelta(str_repeat('9', 400).'%', ProfileChecker::parseNonNegativeInt(...)));
         $this->assertNull(ProfileChecker::parseDelta('bad', ProfileChecker::parseDurationNs(...)));
     }
 
@@ -117,6 +121,16 @@ final class CheckCommandTest extends TestCase
             ],
         ], \JSON_THROW_ON_ERROR));
 
+        // --help exits 0
+        [$rcHelp, $outHelp] = self::runShell([PHP_BINARY, self::binPath(), 'check', '--help']);
+        $this->assertSame(0, $rcHelp);
+        $this->assertStringContainsString('Usage: zendtop check', $outHelp);
+
+        // Missing or unreadable profile -> exit 2 (distinct from budget failure exit 1)
+        [$rcMissing, , $errMissing] = self::runShell([PHP_BINARY, self::binPath(), 'check', $this->tmpDir().'/missing.ztp', '--no-n1']);
+        $this->assertSame(2, $rcMissing);
+        $this->assertStringContainsString('does not exist', $errMissing);
+
         // 0 checks -> exit 2
         [$rc0, , $err0] = self::runShell([PHP_BINARY, self::binPath(), 'check', $profPath]);
         $this->assertSame(2, $rc0);
@@ -131,6 +145,17 @@ final class CheckCommandTest extends TestCase
         [$rcDelta, , $errDelta] = self::runShell([PHP_BINARY, self::binPath(), 'check', $profPath, '--max-sql-delta=0']);
         $this->assertSame(2, $rcDelta);
         $this->assertStringContainsString('require two profile files', $errDelta);
+
+        // Two profiles without a baseline delta rule -> exit 2 (never silently skip first profile)
+        [$rcTwoNoBase, , $errTwoNoBase] = self::runShell([PHP_BINARY, self::binPath(), 'check', $profPath, $profPath, '--no-n1']);
+        $this->assertSame(2, $rcTwoNoBase);
+        $this->assertStringContainsString('require a baseline rule', $errTwoNoBase);
+
+        // Dropped SQL events are counted toward --max-sql (3 recorded + 1 dropped = 4 > 3)
+        [$rcDropSql, $outDropSql] = self::runShell([PHP_BINARY, self::binPath(), 'check', $profPath, '--max-sql=3']);
+        $this->assertSame(1, $rcDropSql);
+        $this->assertStringContainsString('[FAIL] SQL queries', $outDropSql);
+        $this->assertStringContainsString('4', $outDropSql);
 
         // HTTP loop + dropped-event warning + sanitized Markdown label
         [$rcHttp, $md] = self::runShell([
@@ -166,25 +191,49 @@ final class CheckCommandTest extends TestCase
         $this->assertStringContainsString('[FAIL] Peak memory delta', $outNewLoop);
         $this->assertStringContainsString('[FAIL] Wall time delta', $outNewLoop);
 
-        // --no-new-n1 highlights only the newly introduced N+1 callsite, not pre-existing ones
-        $oldQ = static fn (int $i): array => [
-            'sql' => "SELECT * FROM legacy WHERE id = {$i}", 'ns' => 1000, 'caller' => 'oldFn', 'file' => 'old.php', 'line' => 5,
+        // --no-new-n1 highlights only the newly introduced N+1 callsite even when an existing N+1 shifts lines
+        $oldQ = static fn (int $line) => static fn (int $i): array => [
+            'sql' => "SELECT * FROM legacy WHERE id = {$i}", 'ns' => 1000, 'caller' => 'oldFn', 'file' => 'old.php', 'line' => $line,
         ];
         $newQ = static fn (int $i): array => [
             'sql' => "SELECT * FROM fresh WHERE id = {$i}", 'ns' => 1000, 'caller' => 'newFn', 'file' => 'new.php', 'line' => 12,
         ];
         $baseN1 = $this->tmpDir().'/base_n1.ztp';
         $prN1 = $this->tmpDir().'/pr_n1.ztp';
-        $legacyRows = array_map($oldQ, range(1, 5));
+        $prDupFileN1 = $this->tmpDir().'/pr_dup_n1.ztp';
+        $legacyRows = array_map($oldQ(5), range(1, 5));
+        $shiftedLegacyRows = array_map($oldQ(9), range(1, 5));
+        $secondSameFileRows = array_map($oldQ(40), range(1, 5));
         $freshRows = array_map($newQ, range(1, 5));
-        file_put_contents($baseN1, json_encode(['version' => 1, 'meta' => ['wall_ns' => 1000], 'sql' => $legacyRows], \JSON_THROW_ON_ERROR));
-        file_put_contents($prN1, json_encode(['version' => 1, 'meta' => ['wall_ns' => 1000], 'sql' => [...$legacyRows, ...$freshRows]], \JSON_THROW_ON_ERROR));
+        file_put_contents($baseN1, json_encode(['version' => 1, 'meta' => ['wall_ns' => 1000, 'total_sql' => 5], 'sql' => $legacyRows], \JSON_THROW_ON_ERROR));
+        file_put_contents($prN1, json_encode(['version' => 1, 'meta' => ['wall_ns' => 1000, 'total_sql' => 10], 'sql' => [...$shiftedLegacyRows, ...$freshRows]], \JSON_THROW_ON_ERROR));
+        file_put_contents($prDupFileN1, json_encode(['version' => 1, 'meta' => ['wall_ns' => 1000, 'total_sql' => 10], 'sql' => [...$legacyRows, ...$secondSameFileRows]], \JSON_THROW_ON_ERROR));
 
         [$rcOnlyNew, $outOnlyNew] = self::runShell([
             PHP_BINARY, self::binPath(), 'check', $baseN1, $prN1, '--no-new-n1',
         ]);
         $this->assertSame(1, $rcOnlyNew);
         $this->assertStringContainsString('new.php:12', $outOnlyNew);
-        $this->assertStringNotContainsString('old.php:5', $outOnlyNew);
+        $this->assertStringNotContainsString('old.php:9', $outOnlyNew);
+
+        [$rcDupFile, $outDupFile] = self::runShell([
+            PHP_BINARY, self::binPath(), 'check', $baseN1, $prDupFileN1, '--no-new-n1',
+        ]);
+        $this->assertSame(1, $rcDupFile);
+        $this->assertStringContainsString('old.php:40', $outDupFile);
+        $this->assertStringNotContainsString('old.php:5', $outDupFile);
+
+        // Dropped SQL events also count in baseline --max-sql-delta
+        $droppedTarget = $this->tmpDir().'/dropped_target.ztp';
+        file_put_contents($droppedTarget, json_encode([
+            'version' => 1,
+            'meta' => ['wall_ns' => 1000, 'total_sql' => 5, 'sql_dropped' => 2],
+            'sql' => $legacyRows,
+        ], \JSON_THROW_ON_ERROR));
+        [$rcDropDelta, $outDropDelta] = self::runShell([
+            PHP_BINARY, self::binPath(), 'check', $baseN1, $droppedTarget, '--max-sql-delta=0',
+        ]);
+        $this->assertSame(1, $rcDropDelta);
+        $this->assertStringContainsString('5 -> 7 (+2)', $outDropDelta);
     }
 }

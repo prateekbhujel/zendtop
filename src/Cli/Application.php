@@ -642,8 +642,22 @@ final class Application
             return null;
         };
 
+        $afterSeparator = false;
         for ($i = 0, $n = \count($args); $i < $n; $i++) {
             $a = $args[$i];
+            if ($afterSeparator) {
+                $files[] = $a;
+                continue;
+            }
+            if ('--' === $a) {
+                $afterSeparator = true;
+                continue;
+            }
+            if ('-h' === $a || '--help' === $a) {
+                fwrite(\STDOUT, $usage);
+
+                return 0;
+            }
             if ('--markdown' === $a || '--md' === $a) {
                 $markdown = true;
                 continue;
@@ -778,9 +792,20 @@ final class Application
 
             return 2;
         }
+        if (2 === \count($files) && !$usesBaselineRule) {
+            fwrite(\STDERR, "Two profile files require a baseline rule (for example --no-new-n1 or --max-sql-delta=0). Run zendtop check separately for each file.\n");
 
-        $baseline = 2 === \count($files) ? ProfileLoader::loadFile($files[0]) : null;
-        $target = ProfileLoader::loadFile(2 === \count($files) ? $files[1] : $files[0]);
+            return 2;
+        }
+
+        try {
+            $baseline = 2 === \count($files) ? ProfileLoader::loadFile($files[0]) : null;
+            $target = ProfileLoader::loadFile(2 === \count($files) ? $files[1] : $files[0]);
+        } catch (\RuntimeException $e) {
+            fwrite(\STDERR, 'zendtop: '.$e->getMessage()."\n");
+
+            return 2;
+        }
 
         $result = ProfileChecker::evaluate($target, $rules, $baseline);
         $output = $markdown

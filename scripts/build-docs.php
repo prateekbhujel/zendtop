@@ -756,7 +756,7 @@ $skillMd = preg_replace('/\A\s*#\s+[^\r\n]+\r?\n/', '', $skillMd) ?? $skillMd;
 $siteOrigin = 'https://prateekbhujel.github.io/zendtop';
 $agentsHeader = <<<HTML
 <h1>AI agents</h1>
-<p><code>zendtop run --summary</code> returns ~25 lines (~300 tokens) with wall time, peak memory, top functions, and SQL N+1 <code>file:line</code> callsites so coding agents can measure instead of guessing.</p>
+<p><code>zendtop run --summary</code> returns ~25 lines (~300 tokens) with wall and CPU time, peak memory, GC pauses, slow sessions, top functions, SQL N+1s, and outgoing HTTP calls with <code>file:line</code> callsites so coding agents can measure instead of guessing.</p>
 <ul>
   <li>Index: <a href="{$baseUrl}/llms.txt"><code>{$siteOrigin}/llms.txt</code></a></li>
   <li>Skill file: <a href="{$baseUrl}/SKILL.md"><code>{$siteOrigin}/SKILL.md</code></a></li>

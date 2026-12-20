@@ -21,10 +21,10 @@ final class ProfileChecker
      *     max_wall_ns?: int,
      *     no_new_n1?: bool,
      *     no_new_http_loops?: bool,
-     *     max_sql_delta?: array{kind: 'abs'|'pct', value: float},
-     *     max_http_delta?: array{kind: 'abs'|'pct', value: float},
-     *     max_mem_delta?: array{kind: 'abs'|'pct', value: float},
-     *     max_wall_delta?: array{kind: 'abs'|'pct', value: float},
+     *     max_sql_delta?: array{kind: 'abs', value: int}|array{kind: 'pct', value: float},
+     *     max_http_delta?: array{kind: 'abs', value: int}|array{kind: 'pct', value: float},
+     *     max_mem_delta?: array{kind: 'abs', value: int}|array{kind: 'pct', value: float},
+     *     max_wall_delta?: array{kind: 'abs', value: int}|array{kind: 'pct', value: float},
      * } $rules
      *
      * @return array{
@@ -89,22 +89,25 @@ final class ProfileChecker
             }
         }
 
+        $targetSql = $target->totalSql + $target->sqlDropped;
+        $targetHttp = $target->totalHttp + $target->httpDropped;
+
         if (isset($rules['max_sql'])) {
-            $ok = $target->totalSql <= $rules['max_sql'];
+            $ok = $targetSql <= $rules['max_sql'];
             $checks[] = [
                 'name' => 'SQL queries',
                 'passed' => $ok,
-                'actual' => Format::count($target->totalSql),
+                'actual' => Format::count($targetSql),
                 'limit' => '<= '.Format::count($rules['max_sql']),
             ];
         }
 
         if (isset($rules['max_http'])) {
-            $ok = $target->totalHttp <= $rules['max_http'];
+            $ok = $targetHttp <= $rules['max_http'];
             $checks[] = [
                 'name' => 'HTTP calls',
                 'passed' => $ok,
-                'actual' => Format::count($target->totalHttp),
+                'actual' => Format::count($targetHttp),
                 'limit' => '<= '.Format::count($rules['max_http']),
             ];
         }
@@ -130,14 +133,18 @@ final class ProfileChecker
         }
 
         if (null !== $baseline) {
+            $baseSql = $baseline->totalSql + $baseline->sqlDropped;
+            $baseHttp = $baseline->totalHttp + $baseline->httpDropped;
+
             if (!empty($rules['no_new_n1'])) {
                 $b = $baseline->nPlusOneCount();
                 $a = $target->nPlusOneCount();
+                $d = $a - $b;
                 $ok = $a <= $b;
                 $checks[] = [
                     'name' => 'SQL N+1 delta',
                     'passed' => $ok,
-                    'actual' => sprintf('%d -> %d (%+d)', $b, $a, $a - $b),
+                    'actual' => sprintf('%d -> %d (%s)', $b, $a, ($d > 0 ? '+' : '').$d),
                     'limit' => '<= +0',
                 ];
                 if (!$ok && empty($rules['no_n1'])) {
@@ -148,11 +155,12 @@ final class ProfileChecker
             if (!empty($rules['no_new_http_loops'])) {
                 $b = $baseline->httpNPlusOneCount();
                 $a = $target->httpNPlusOneCount();
+                $d = $a - $b;
                 $ok = $a <= $b;
                 $checks[] = [
                     'name' => 'HTTP loops delta',
                     'passed' => $ok,
-                    'actual' => sprintf('%d -> %d (%+d)', $b, $a, $a - $b),
+                    'actual' => sprintf('%d -> %d (%s)', $b, $a, ($d > 0 ? '+' : '').$d),
                     'limit' => '<= +0',
                 ];
                 if (!$ok && empty($rules['no_http_loops'])) {
@@ -163,22 +171,22 @@ final class ProfileChecker
             if (isset($rules['max_sql_delta'])) {
                 $checks[] = self::evalDelta(
                     'SQL queries delta',
-                    $baseline->totalSql,
-                    $target->totalSql,
+                    $baseSql,
+                    $targetSql,
                     $rules['max_sql_delta'],
                     static fn (int $v): string => Format::count($v),
-                    static fn (int $d): string => sprintf('%+d', $d),
+                    static fn (int $d): string => ($d > 0 ? '+' : '').Format::count($d),
                 );
             }
 
             if (isset($rules['max_http_delta'])) {
                 $checks[] = self::evalDelta(
                     'HTTP calls delta',
-                    $baseline->totalHttp,
-                    $target->totalHttp,
+                    $baseHttp,
+                    $targetHttp,
                     $rules['max_http_delta'],
                     static fn (int $v): string => Format::count($v),
-                    static fn (int $d): string => sprintf('%+d', $d),
+                    static fn (int $d): string => ($d > 0 ? '+' : '').Format::count($d),
                 );
             }
 
@@ -326,7 +334,7 @@ final class ProfileChecker
             default => 1.0,
         };
         $bytes = $num * $mult;
-        if ($bytes > (float) \PHP_INT_MAX) {
+        if (!is_finite($bytes) || $bytes >= (float) \PHP_INT_MAX) {
             return null;
         }
 
@@ -348,7 +356,7 @@ final class ProfileChecker
             default => 1.0,
         };
         $ns = $num * $mult;
-        if ($ns > (float) \PHP_INT_MAX) {
+        if (!is_finite($ns) || $ns >= (float) \PHP_INT_MAX) {
             return null;
         }
 
@@ -357,7 +365,7 @@ final class ProfileChecker
 
     /**
      * @param callable(string): ?int $absParser
-     * @return array{kind: 'abs'|'pct', value: float}|null
+     * @return array{kind: 'abs', value: int}|array{kind: 'pct', value: float}|null
      */
     public static function parseDelta(string $raw, callable $absParser): ?array
     {
@@ -367,8 +375,12 @@ final class ProfileChecker
             if (1 !== preg_match('/^\d+(?:\.\d+)?$/', $numStr)) {
                 return null;
             }
+            $pct = (float) $numStr;
+            if (!is_finite($pct) || $pct > 1_000_000.0) {
+                return null;
+            }
 
-            return ['kind' => 'pct', 'value' => (float) $numStr];
+            return ['kind' => 'pct', 'value' => $pct];
         }
 
         $abs = $absParser($raw);
@@ -376,13 +388,13 @@ final class ProfileChecker
             return null;
         }
 
-        return ['kind' => 'abs', 'value' => (float) $abs];
+        return ['kind' => 'abs', 'value' => $abs];
     }
 
     /**
-     * @param array{kind: 'abs'|'pct', value: float} $spec
-     * @param callable(int): string                  $fmtVal
-     * @param callable(int): string                  $fmtDelta
+     * @param array{kind: 'abs', value: int}|array{kind: 'pct', value: float} $spec
+     * @param callable(int): string                                           $fmtVal
+     * @param callable(int): string                                           $fmtDelta
      * @return array{name: string, passed: bool, actual: string, limit: string}
      */
     private static function evalDelta(
@@ -400,9 +412,9 @@ final class ProfileChecker
             $limit = sprintf('<= +%s%%', rtrim(rtrim(sprintf('%.2f', $spec['value']), '0'), '.'));
             $actual = sprintf('%s -> %s (%s)', $fmtVal($before), $fmtVal($after), Format::deltaPct($before, $after));
         } else {
-            $max = (int) round($spec['value']);
+            $max = $spec['value'];
             $ok = $delta <= $max;
-            $limit = '<= '.($max > 0 ? '+' : '').$fmtVal($max);
+            $limit = '<= +'.$fmtVal($max);
             $actual = sprintf('%s -> %s (%s)', $fmtVal($before), $fmtVal($after), $fmtDelta($delta));
         }
 
@@ -417,70 +429,123 @@ final class ProfileChecker
     /** @return list<string> */
     private static function describeSqlN1(Profile $p, ?Profile $baseline = null): array
     {
-        $existing = [];
+        $baseItems = [];
         if (null !== $baseline) {
             foreach ($baseline->sqlGroups() as $bg) {
                 if (SqlGroup::SEVERITY_N_PLUS_ONE === $bg->severity && !$bg->identicalRaw) {
-                    $existing[$bg->normalizedSql."\0".$bg->tableLocation()] = true;
+                    $baseItems[] = [$bg->normalizedSql, $bg->tableLocation()];
                 }
             }
         }
 
-        $all = [];
-        $onlyNew = [];
+        $targetItems = [];
         foreach ($p->sqlGroups() as $g) {
             if (SqlGroup::SEVERITY_N_PLUS_ONE === $g->severity && !$g->identicalRaw) {
-                $line = sprintf(
-                    '[N+1] %dx (%s) at %s: %s',
-                    $g->count,
-                    Format::ns($g->totalNs),
+                $targetItems[] = [
+                    $g->normalizedSql,
                     $g->tableLocation(),
-                    Format::truncate($g->normalizedSql, 80),
-                );
-                if (\count($all) < 5) {
-                    $all[] = $line;
+                    sprintf(
+                        '[N+1] %dx (%s) at %s: %s',
+                        $g->count,
+                        Format::ns($g->totalNs),
+                        $g->tableLocation(),
+                        Format::truncate($g->normalizedSql, 80),
+                    ),
+                ];
+            }
+        }
+
+        return self::filterNewOffenders($targetItems, $baseItems, null !== $baseline);
+    }
+
+    /** @return list<string> */
+    private static function describeHttpLoops(Profile $p, ?Profile $baseline = null): array
+    {
+        $baseItems = [];
+        if (null !== $baseline) {
+            foreach ($baseline->httpGroups() as $bg) {
+                if (HttpGroup::SEVERITY_N_PLUS_ONE === $bg->severity) {
+                    $baseItems[] = [$bg->normalizedUrl, $bg->tableLocation()];
                 }
-                if (null !== $baseline && !isset($existing[$g->normalizedSql."\0".$g->tableLocation()]) && \count($onlyNew) < 5) {
-                    $onlyNew[] = $line;
+            }
+        }
+
+        $targetItems = [];
+        foreach ($p->httpGroups() as $hg) {
+            if (HttpGroup::SEVERITY_N_PLUS_ONE === $hg->severity) {
+                $targetItems[] = [
+                    $hg->normalizedUrl,
+                    $hg->tableLocation(),
+                    sprintf(
+                        '[HTTP LOOP] %dx (%s) at %s: %s',
+                        $hg->count,
+                        Format::ns($hg->wallNs()),
+                        $hg->tableLocation(),
+                        Format::truncate($hg->normalizedUrl, 80),
+                    ),
+                ];
+            }
+        }
+
+        return self::filterNewOffenders($targetItems, $baseItems, null !== $baseline);
+    }
+
+    /**
+     * @param list<array{0: string, 1: string, 2: string}> $targets
+     * @param list<array{0: string, 1: string}>            $baselines
+     * @return list<string>
+     */
+    private static function filterNewOffenders(array $targets, array $baselines, bool $hasBaseline): array
+    {
+        $all = array_slice(array_column($targets, 2), 0, 5);
+        if (!$hasBaseline) {
+            return $all;
+        }
+
+        /** @var array<string, int> $exactPool */
+        $exactPool = [];
+        /** @var array<string, int> $originPool */
+        $originPool = [];
+        foreach ($baselines as [$sig, $loc]) {
+            $ek = $sig."\0".$loc;
+            $exactPool[$ek] = ($exactPool[$ek] ?? 0) + 1;
+            $ok = $sig."\0".self::stripLocationLine($loc);
+            $originPool[$ok] = ($originPool[$ok] ?? 0) + 1;
+        }
+
+        $unmatched = [];
+        foreach ($targets as $item) {
+            [$sig, $loc] = $item;
+            $ek = $sig."\0".$loc;
+            if (($exactPool[$ek] ?? 0) > 0) {
+                $exactPool[$ek]--;
+                $ok = $sig."\0".self::stripLocationLine($loc);
+                if (($originPool[$ok] ?? 0) > 0) {
+                    $originPool[$ok]--;
                 }
+                continue;
+            }
+            $unmatched[] = $item;
+        }
+
+        $onlyNew = [];
+        foreach ($unmatched as [$sig, $loc, $line]) {
+            $ok = $sig."\0".self::stripLocationLine($loc);
+            if (($originPool[$ok] ?? 0) > 0) {
+                $originPool[$ok]--;
+                continue;
+            }
+            $onlyNew[] = $line;
+            if (\count($onlyNew) >= 5) {
+                break;
             }
         }
 
         return [] !== $onlyNew ? $onlyNew : $all;
     }
 
-    /** @return list<string> */
-    private static function describeHttpLoops(Profile $p, ?Profile $baseline = null): array
+    private static function stripLocationLine(string $loc): string
     {
-        $existing = [];
-        if (null !== $baseline) {
-            foreach ($baseline->httpGroups() as $bg) {
-                if (HttpGroup::SEVERITY_N_PLUS_ONE === $bg->severity) {
-                    $existing[$bg->normalizedUrl."\0".$bg->tableLocation()] = true;
-                }
-            }
-        }
-
-        $all = [];
-        $onlyNew = [];
-        foreach ($p->httpGroups() as $hg) {
-            if (HttpGroup::SEVERITY_N_PLUS_ONE === $hg->severity) {
-                $line = sprintf(
-                    '[HTTP LOOP] %dx (%s) at %s: %s',
-                    $hg->count,
-                    Format::ns($hg->wallNs()),
-                    $hg->tableLocation(),
-                    Format::truncate($hg->normalizedUrl, 80),
-                );
-                if (\count($all) < 5) {
-                    $all[] = $line;
-                }
-                if (null !== $baseline && !isset($existing[$hg->normalizedUrl."\0".$hg->tableLocation()]) && \count($onlyNew) < 5) {
-                    $onlyNew[] = $line;
-                }
-            }
-        }
-
-        return [] !== $onlyNew ? $onlyNew : $all;
+        return preg_replace('/:\d+$/', '', $loc) ?? $loc;
     }
 }
