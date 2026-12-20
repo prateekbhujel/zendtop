@@ -25,6 +25,10 @@ final class MarkdownDiffExporter
             $diff->wallSpeedup(),
         );
         $lines[] = '';
+        if (null !== $diff->tracingNote) {
+            $lines[] = $diff->tracingNote;
+            $lines[] = '';
+        }
         $beforeDropped = $b->sqlDropped + $b->httpDropped;
         $afterDropped = $a->sqlDropped + $a->httpDropped;
         if ($beforeDropped || $afterDropped) {
@@ -38,7 +42,8 @@ final class MarkdownDiffExporter
             $lines[] = sprintf('| CPU Time | %s | %s | **%s** |', Format::ns($b->cpuNs), Format::ns($a->cpuNs), Format::deltaPct($b->cpuNs, $a->cpuNs));
         }
         $lines[] = sprintf('| Peak Memory | %s | %s | **%s** |', Format::bytes($b->peakMemBytes), Format::bytes($a->peakMemBytes), Format::deltaPct($b->peakMemBytes, $a->peakMemBytes));
-        $lines[] = sprintf('| Function Calls | %s | %s | **%s** |', Format::count($b->totalCalls), Format::count($a->totalCalls), Format::deltaPct($b->totalCalls, $a->totalCalls));
+        $callDelta = null === $diff->tracingNote ? '**'.Format::deltaPct($b->totalCalls, $a->totalCalls).'**' : 'n/a';
+        $lines[] = sprintf('| Function Calls | %s | %s | %s |', Format::count($b->totalCalls), Format::count($a->totalCalls), $callDelta);
         $lines[] = sprintf('| SQL Queries | %s | %s | **%s** |', Format::count($b->totalSql), Format::count($a->totalSql), Format::deltaPct($b->totalSql, $a->totalSql));
         $lines[] = sprintf('| SQL Time | %s | %s | **%s** |', Format::ns($b->totalSqlNs), Format::ns($a->totalSqlNs), Format::deltaPct($b->totalSqlNs, $a->totalSqlNs));
         $lines[] = sprintf('| N+1 Patterns | %d | %d | **%+d** |', $b->nPlusOneCount(), $a->nPlusOneCount(), $a->nPlusOneCount() - $b->nPlusOneCount());

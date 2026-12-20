@@ -6,6 +6,8 @@ namespace ZendTop\Profile;
 
 final readonly class ProfileDiff
 {
+    public ?string $tracingNote;
+
     /**
      * @param list<FunctionDiff> $functions
      */
@@ -13,7 +15,20 @@ final readonly class ProfileDiff
         public Profile $before,
         public Profile $after,
         public array $functions,
-    ) {}
+    ) {
+        $changed = $before->internalsMode !== $after->internalsMode
+            || ('custom' === $before->internalsMode && self::patterns($before) !== self::patterns($after));
+        $this->tracingNote = $changed ? 'Tracing settings differ. Call counts and self time may shift.' : null;
+    }
+
+    /** @return list<string> */
+    private static function patterns(Profile $profile): array
+    {
+        $patterns = array_unique(array_map('strtolower', $profile->extraInternals));
+        sort($patterns, \SORT_STRING);
+
+        return $patterns;
+    }
 
     public static function compare(Profile $before, Profile $after): self
     {

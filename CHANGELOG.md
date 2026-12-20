@@ -4,6 +4,8 @@ All notable changes to `zendtop` are documented in this file.
 
 ## [Unreleased]
 
+- Diffs show both call counts without a percentage when the two runs traced different PHP internals.
+
 ## [0.2.3] - 2026-12-20
 
 Garbage collection now has its own frame in the flamegraph. You can see what PHP collected and compare GC time across runs. [#6](https://github.com/prateekbhujel/zendtop/issues/6)

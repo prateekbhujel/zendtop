@@ -344,6 +344,11 @@ PHP);
         $this->assertSame('caller_self', $defRaw['meta']['unobserved_internals_attribution'] ?? '');
         $this->assertStringContainsString('Internals: default (untracked roll into caller', $defStdOut);
 
+        [$code, $diff] = self::runShell([PHP_BINARY, self::binPath(), 'diff', $defOut, $selOut]);
+        $this->assertSame(0, $code);
+        $this->assertStringContainsString('Tracing settings differ', $diff);
+        $this->assertStringContainsString("| Function Calls | {$defRaw['meta']['total_calls']} | {$selProf->totalCalls} | n/a |", $diff);
+
         $allOut = $this->tmpDir().'/all.ztp';
         [$allCode, $allStdOut] = self::runShell([PHP_BINARY, self::binPath(), 'run', '--summary', '--all-internals', '-o', $allOut, '--', PHP_BINARY, $script]);
         $this->assertSame(0, $allCode);

@@ -1181,7 +1181,9 @@ final class DashboardRenderer
 
         $lines = [
             Ansi::fitAnsi($strip, $cols, Theme::BG),
-            UiBox::rule($cols),
+            null === $diff->tracingNote
+                ? UiBox::rule($cols)
+                : Ansi::fitAnsi(Ansi::style(Theme::AMBER, Theme::BG).$diff->tracingNote, $cols, Theme::BG),
         ];
 
         // Compact comparison bars
@@ -1213,15 +1215,16 @@ final class DashboardRenderer
 
         foreach ($metrics as [$label, $bv, $av, $bStr, $aStr]) {
             $maxV = max(1, $bv, $av);
-            $good = $av <= $bv;
-            $delta = Format::deltaPct($bv, $av);
+            $comparable = 'Calls' !== $label || null === $diff->tracingNote;
+            $color = $comparable ? ($av <= $bv ? Theme::GREEN : Theme::RED) : Theme::MUTED;
+            $delta = $comparable ? Format::deltaPct($bv, $av) : 'n/a';
 
             $lines[] = Ansi::style(Theme::MUTED, Theme::BG).Ansi::pad($label, 13)
                 .Ansi::style(Theme::TEXT, Theme::BG).sprintf('%9s ', $bStr)
                 .Ansi::slimBar($bv / $maxV, $barW, Theme::SUBTLE, Theme::BG).'  '
                 .Ansi::style(Theme::TEXT_BRIGHT, Theme::BG).sprintf('%9s ', $aStr)
-                .Ansi::slimBar($av / $maxV, $barW, $good ? Theme::GREEN : Theme::RED, Theme::BG).' '
-                .Ansi::style($good ? Theme::GREEN : Theme::RED, Theme::BG, true).sprintf('%8s', $delta);
+                .Ansi::slimBar($av / $maxV, $barW, $color, Theme::BG).' '
+                .Ansi::style($color, Theme::BG, true).sprintf('%8s', $delta);
         }
 
         $lines[] = UiBox::rule($cols);
