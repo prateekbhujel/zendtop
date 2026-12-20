@@ -11,6 +11,7 @@ Suppose a page shows 300 orders. One query loads the list and another runs for e
 - **N+1** marks five or more queries with the same shape at one call site. Prepared statements can repeat with different values. Check the loop before changing it.
 - **DUP** marks repeated queries, including identical SQL. Check whether one result could be reused.
 - **LOOP** marks at least three calls to the same HTTP endpoint from one line. Numeric IDs in the path are grouped together.
+- **SEQ** marks back-to-back outgoing HTTP calls on one request that could run in parallel, with the estimated wall-time savings.
 
 The SQL view covers PDO, mysqli, SQLite3 and PostgreSQL query functions. Blade and Twig queries can point back to the template. Outgoing HTTP capture covers `curl_exec` and HTTP URLs passed to `file_get_contents`.
 
@@ -91,6 +92,7 @@ Review reports before sharing. A `.ztp` file contains raw SQL. HTML uses normali
 | `v` | Filter library functions in Overview |
 | `/` | Filter by name |
 | `b` `d` `c` | Mark baseline, diff, or clear list in `serve`/`watch` |
+| `a` | Cycle app filter in `watch` when multiple apps are present |
 | `e` | Export standalone HTML flamegraph |
 | `q` | Back or quit |
 

@@ -52,9 +52,25 @@ curl -H "X-ZendTop: PASTE_YOUR_RANDOM_TOKEN_HERE" https://your-site.com/slow-pag
 
 Press `Enter` on the request. If the list stays empty, check that your proxy forwards the header, the web worker can write to the directory and both processes see the same path. The trigger also accepts a `zendtop` cookie. Query parameters do not enable profiling.
 
-## 4. Finish
+## 4. Sampling, limits and multi-app watch
 
-Remove the temporary configuration and reload PHP-FPM. Delete profiles after reviewing them. zendtop does not rotate files.
+All `zendtop.*` settings are `PHP_INI_SYSTEM` and can be combined for ongoing production sampling:
+
+```ini
+zendtop.app=shop-api
+zendtop.sample_rate=0.05
+zendtop.min_wall_ms=200
+zendtop.max_nodes=50000
+zendtop.max_files=200
+```
+
+Watch multiple apps or directories at once and press `a` inside `watch` to filter by app:
+
+```sh
+zendtop watch /var/lib/zendtop/shop /var/lib/zendtop/billing
+```
+
+When finished, remove the temporary configuration, reload PHP-FPM, and delete remaining profiles.
 
 ## Containers and workers
 
