@@ -23,7 +23,7 @@ use ZendTop\Tui\WatchApp;
 
 final class Application
 {
-    public const VERSION = '0.2.3';
+    public const VERSION = '0.2.4';
 
     public function __construct(
         private readonly string $rootDir,
@@ -176,16 +176,16 @@ final class Application
         // processes (e.g. `php artisan test` -> `vendor/bin/phpunit`) inherit zendtop cleanly.
         $iniLines = [];
         if (!$preloaded) {
-            $iniLines[] = 'extension="'.str_replace('"', '', $extPath).'"';
+            $iniLines[] = self::iniSetting('extension', $extPath);
         }
         $iniLines[] = 'zendtop.output=""';
-        $iniLines[] = 'zendtop.output_dir="'.str_replace('"', '', $runDir).'"';
+        $iniLines[] = self::iniSetting('zendtop.output_dir', $runDir);
         $iniLines[] = 'zendtop.trigger=""';
         if ($allInternals) {
             $iniLines[] = 'zendtop.all_internals=1';
         }
         if ('' !== $internalsSpec) {
-            $iniLines[] = 'zendtop.internals="'.str_replace('"', '', $internalsSpec).'"';
+            $iniLines[] = self::iniSetting('zendtop.internals', $internalsSpec);
         }
         $ini = implode("\n", $iniLines)."\n";
         if (\strlen($ini) !== @file_put_contents($iniDir.\DIRECTORY_SEPARATOR.'99-zendtop.ini', $ini)) {
@@ -211,7 +211,7 @@ final class Application
             $env['ZENDTOP_ALL_INTERNALS'] = '1';
         }
         if ('' !== $internalsSpec) {
-            $env['ZENDTOP_INTERNALS'] = $internalsSpec;
+            $env['ZENDTOP_INTERNALS'] = self::sanitizeIniValue($internalsSpec);
         }
 
         try {
@@ -388,7 +388,7 @@ final class Application
             $env['ZENDTOP_ALL_INTERNALS'] = '1';
         }
         if ('' !== $internalsSpec) {
-            $env['ZENDTOP_INTERNALS'] = $internalsSpec;
+            $env['ZENDTOP_INTERNALS'] = self::sanitizeIniValue($internalsSpec);
         }
 
         $nullDev = 'Windows' === \PHP_OS_FAMILY ? 'NUL' : '/dev/null';
@@ -1334,9 +1334,14 @@ PHP;
         return self::prependPhpFlags($cmd, $flags);
     }
 
-    private static function iniSetting(string $key, string $value): string
+    public static function iniSetting(string $key, string $value): string
     {
-        return $key.'="'.str_replace('"', '', $value).'"';
+        return $key.'="'.self::sanitizeIniValue($value).'"';
+    }
+
+    private static function sanitizeIniValue(string $value): string
+    {
+        return str_replace(['"', "\r", "\n", "\0"], '', $value);
     }
 
     /**

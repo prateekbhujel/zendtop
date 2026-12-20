@@ -18,10 +18,10 @@ final class MarkdownDiffExporter
         $lines[] = '### zendtop Performance Diff';
         $lines[] = '';
         $lines[] = sprintf(
-            'Compared `%s` vs `%s` on PHP %s (**%.2fx** wall speedup).',
-            $b->displayScript(),
-            $a->displayScript(),
-            $a->phpVersion,
+            'Compared %s vs %s on PHP %s (**%.2fx** wall speedup).',
+            self::inlineCode($b->displayScript()),
+            self::inlineCode($a->displayScript()),
+            Format::sanitizeText($a->phpVersion),
             $diff->wallSpeedup(),
         );
         $lines[] = '';
@@ -67,8 +67,8 @@ final class MarkdownDiffExporter
                 continue;
             }
             $lines[] = sprintf(
-                '| `%s` | %s -> %s | %s -> %s | %s |',
-                str_replace('|', '\\|', Format::cleanFuncName($fn->name)),
+                '| %s | %s -> %s | %s -> %s | %s |',
+                self::inlineCode(Format::cleanFuncName($fn->name), true),
                 Format::count($fn->beforeCalls),
                 Format::count($fn->afterCalls),
                 Format::ns($fn->beforeSelfNs),
@@ -78,5 +78,15 @@ final class MarkdownDiffExporter
         }
 
         return implode("\n", $lines)."\n";
+    }
+
+    private static function inlineCode(string $value, bool $escapePipe = false): string
+    {
+        $clean = str_replace('`', "'", Format::sanitizeText($value));
+        if ($escapePipe) {
+            $clean = str_replace('|', '\\|', $clean);
+        }
+
+        return '`'.$clean.'`';
     }
 }

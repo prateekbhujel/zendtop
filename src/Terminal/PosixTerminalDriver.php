@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace ZendTop\Terminal;
 
+use ZendTop\Format;
+
 final class PosixTerminalDriver implements TerminalDriver
 {
     private ?string $savedStty = null;
@@ -87,7 +89,8 @@ final class PosixTerminalDriver implements TerminalDriver
 
     public function setTitle(string $title): void
     {
-        fwrite(\STDOUT, "\e]0;{$title}\x07");
+        $clean = Format::sanitizeText($title);
+        fwrite(\STDOUT, "\e]0;{$clean}\x07");
         fflush(\STDOUT);
     }
 

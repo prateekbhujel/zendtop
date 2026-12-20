@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace ZendTop\Tui;
 
+use ZendTop\Format;
 use ZendTop\Profile\Profile;
 
 /**
@@ -73,7 +74,7 @@ final readonly class WatchEntry
             return $this->httpMethod.' '.$this->httpUri;
         }
 
-        return '' !== $this->script ? basename($this->script) : basename($this->sourcePath);
+        return '' !== $this->script ? basename($this->script) : Format::sanitizeText(basename($this->sourcePath));
     }
 
     public function isHttp(): bool

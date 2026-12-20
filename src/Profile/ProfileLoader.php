@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace ZendTop\Profile;
 
+use ZendTop\Format;
+
 final class ProfileLoader
 {
     public static function loadFile(string $path): Profile
@@ -36,8 +38,8 @@ final class ProfileLoader
         foreach ($data['funcs'] ?? [] as $f) {
             $stat = new FunctionStat(
                 id: (int) $f['id'],
-                name: (string) $f['name'],
-                file: (string) ($f['file'] ?? ''),
+                name: Format::sanitizeText((string) $f['name']),
+                file: Format::sanitizeText((string) ($f['file'] ?? '')),
                 line: (int) ($f['line'] ?? 0),
                 internal: (bool) ($f['internal'] ?? false),
                 calls: (int) ($f['calls'] ?? 0),
@@ -86,8 +88,8 @@ final class ProfileLoader
                 sql: (string) ($s['sql'] ?? ''),
                 ns: (int) ($s['ns'] ?? 0),
                 alloc: (int) ($s['alloc'] ?? 0),
-                caller: (string) ($s['caller'] ?? '{main}'),
-                file: (string) ($s['file'] ?? ''),
+                caller: Format::sanitizeText((string) ($s['caller'] ?? '{main}')),
+                file: Format::sanitizeText((string) ($s['file'] ?? '')),
                 line: (int) ($s['line'] ?? 0),
                 startNs: isset($s['start_ns']) ? (int) $s['start_ns'] : null,
             );
@@ -96,11 +98,11 @@ final class ProfileLoader
         $httpEvents = [];
         foreach ($data['http'] ?? [] as $h) {
             $httpEvents[] = new HttpEvent(
-                url: (string) ($h['url'] ?? ''),
+                url: Format::sanitizeText((string) ($h['url'] ?? '')),
                 ns: (int) ($h['ns'] ?? 0),
                 alloc: (int) ($h['alloc'] ?? 0),
-                caller: (string) ($h['caller'] ?? '{main}'),
-                file: (string) ($h['file'] ?? ''),
+                caller: Format::sanitizeText((string) ($h['caller'] ?? '{main}')),
+                file: Format::sanitizeText((string) ($h['file'] ?? '')),
                 line: (int) ($h['line'] ?? 0),
                 startNs: isset($h['start_ns']) ? (int) $h['start_ns'] : null,
             );
@@ -110,7 +112,7 @@ final class ProfileLoader
         if (\is_array($meta['extra_internals'] ?? null)) {
             foreach ($meta['extra_internals'] as $pat) {
                 if (\is_string($pat) && '' !== $pat) {
-                    $extraInternals[] = $pat;
+                    $extraInternals[] = Format::sanitizeText($pat);
                 }
             }
         }
@@ -118,9 +120,9 @@ final class ProfileLoader
 
         return new Profile(
             sourcePath: $sourcePath,
-            phpVersion: (string) ($meta['php_version'] ?? PHP_VERSION),
-            sapi: (string) ($meta['sapi'] ?? 'cli'),
-            script: (string) ($meta['script'] ?? ''),
+            phpVersion: Format::sanitizeText((string) ($meta['php_version'] ?? PHP_VERSION)),
+            sapi: Format::sanitizeText((string) ($meta['sapi'] ?? 'cli')),
+            script: Format::sanitizeText((string) ($meta['script'] ?? '')),
             startedAt: (int) ($meta['started_at'] ?? 0),
             wallNs: (int) ($meta['wall_ns'] ?? 0),
             peakMemBytes: (int) ($meta['peak_mem_bytes'] ?? 0),
@@ -132,8 +134,8 @@ final class ProfileLoader
             nodes: $nodes,
             roots: $roots,
             sqlEvents: $sqlEvents,
-            httpMethod: (string) ($meta['http_method'] ?? ''),
-            httpUri: (string) ($meta['http_uri'] ?? ''),
+            httpMethod: Format::sanitizeText((string) ($meta['http_method'] ?? '')),
+            httpUri: Format::sanitizeText((string) ($meta['http_uri'] ?? '')),
             httpStatus: (int) ($meta['http_status'] ?? 0),
             processes: max(1, (int) ($meta['processes'] ?? 1)),
             internalsMode: $internalsMode,
@@ -149,7 +151,7 @@ final class ProfileLoader
             totalHttpNs: (int) ($meta['total_http_ns'] ?? array_sum(array_column($httpEvents, 'ns'))),
             httpDropped: (int) ($meta['http_dropped'] ?? 0),
             httpEvents: $httpEvents,
-            app: (string) ($meta['app'] ?? ''),
+            app: Format::sanitizeText((string) ($meta['app'] ?? '')),
             nodesDropped: (int) ($meta['nodes_dropped'] ?? 0),
         );
     }

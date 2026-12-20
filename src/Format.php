@@ -201,6 +201,23 @@ final class Format
     }
 
     /**
+     * Strips ANSI/OSC escape sequences and C0/C1 control characters from untrusted text
+     * before displaying it in a terminal, window title, or Markdown report.
+     */
+    public static function sanitizeText(string $s): string
+    {
+        if ('' === $s || 1 !== preg_match('/[\x00-\x1F\x7F]|\xC2[\x80-\x9F]/', $s)) {
+            return $s;
+        }
+
+        // Remove OSC (ESC ] ... BEL/ST), CSI (ESC [ ... or C1 0x9B ...), and 2-byte ESC sequences
+        $s = preg_replace('/\e\][^\x07\e]*(?:\x07|\e\\\\)?|\e\[[0-?]*[ -\/]*[@-~]|\xC2\x9B[0-?]*[ -\/]*[@-~]|\e[@-Z\\\\-_]/', '', $s) ?? $s;
+        $s = str_replace(["\r\n", "\r", "\n", "\t"], ' ', $s);
+
+        return preg_replace('/[\x00-\x1F\x7F]|\xC2[\x80-\x9F]/', '', $s) ?? $s;
+    }
+
+    /**
      * Resolves a Laravel compiled Blade view file (storage/framework/views/<hash>.php)
      * back to its original template name using Laravel's trailing PATH comment.
      */

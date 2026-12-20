@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace ZendTop\Sql;
 
+use ZendTop\Format;
 use ZendTop\Profile\HttpChain;
 use ZendTop\Profile\HttpEvent;
 use ZendTop\Profile\HttpGroup;
@@ -16,6 +17,7 @@ final class UrlNormalizer
      */
     public static function normalize(string $url): string
     {
+        $url = Format::sanitizeText($url);
         $parts = parse_url($url);
         if (!\is_array($parts) || empty($parts['host'])) {
             return $url;

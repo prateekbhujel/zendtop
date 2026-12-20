@@ -1634,7 +1634,7 @@ static size_t zt_sanitize_http_url(const char *raw, size_t raw_len, char *out, s
     const char *p = raw + scheme_len;
     const char *end = raw + raw_len;
     const char *auth_end = p;
-    while (auth_end < end && *auth_end != '/' && *auth_end != '?' && *auth_end != '#' && (unsigned char)*auth_end > 0x20) {
+    while (auth_end < end && *auth_end != '/' && *auth_end != '?' && *auth_end != '#' && (unsigned char)*auth_end > 0x20 && (unsigned char)*auth_end != 0x7f) {
         auth_end++;
     }
     const char *host_start = p;
@@ -1648,7 +1648,7 @@ static size_t zt_sanitize_http_url(const char *raw, size_t raw_len, char *out, s
     }
 
     const char *path_end = auth_end;
-    while (path_end < end && *path_end != '?' && *path_end != '#' && (unsigned char)*path_end > 0x20) {
+    while (path_end < end && *path_end != '?' && *path_end != '#' && (unsigned char)*path_end > 0x20 && (unsigned char)*path_end != 0x7f) {
         path_end++;
     }
 
@@ -2904,6 +2904,10 @@ static PHP_RINIT_FUNCTION(zendtop) {
     ) {
         if (out && out[0] != '\0') {
             ZTG(output_path) = strdup(out);
+            if (!ZTG(output_path)) {
+                ZTG(active) = false;
+                return SUCCESS;
+            }
             ZTG(output_final_path) = NULL;
             ZTG(output_dir_path) = NULL;
         } else {

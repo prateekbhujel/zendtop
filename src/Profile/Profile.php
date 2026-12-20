@@ -499,7 +499,7 @@ final class Profile
             return $this->httpMethod.' '.$this->httpUri;
         }
 
-        return '' !== $this->script ? basename($this->script) : basename($this->sourcePath);
+        return '' !== $this->script ? basename($this->script) : Format::sanitizeText(basename($this->sourcePath));
     }
 
     public function isHttp(): bool

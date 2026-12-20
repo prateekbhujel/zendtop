@@ -29,15 +29,18 @@ final class WatchApp
     public ?string $appFilter = null;
     public ?string $flashMessage = null;
 
+    private readonly string $targetLabel;
+
     /** @param string|list<string> $watchDir */
     public function __construct(
         private readonly TerminalDriver $driver,
         string|array $watchDir,
         private readonly string $modeTitle,
-        private readonly string $targetLabel,
+        string $targetLabel,
         private readonly string $emptyHint,
     ) {
         $this->watchDirs = \is_array($watchDir) ? array_values($watchDir) : [$watchDir];
+        $this->targetLabel = Format::sanitizeText($targetLabel);
     }
 
     public function run(): void
