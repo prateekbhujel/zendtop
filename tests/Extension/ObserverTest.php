@@ -459,7 +459,11 @@ leaker();
 churner();
 $kept = triggerGcAndAllocAfter();
 echo json_encode(gc_status());
-usleep(25000);
+// Windows can wake before the requested sleep interval.
+$deadline = hrtime(true) + 25_000_000;
+do {
+    usleep(5000);
+} while (hrtime(true) < $deadline);
 PHP);
 
         [$code, $stdout] = self::runShell([
@@ -541,12 +545,13 @@ PHP,
     public function testMissingOutputDirectoryLogsFailureWithoutChangingTheResponse(): void
     {
         $log = $this->tmpDir().'/errors.log';
-        [$code, $stdout] = self::runShell([
-            PHP_BINARY, '-d', 'extension='.self::extPath(), '-d', 'error_log='.$log,
-            '-d', 'zendtop.output_dir='.$this->tmpDir().'/missing', '-r', 'echo "ok";',
+        [$code, $stdout, $stderr] = self::runShell([
+            PHP_BINARY, '-d', 'extension="'.self::extPath().'"', '-d', 'error_log="'.$log.'"',
+            '-d', 'zendtop.output_dir="'.$this->tmpDir().'/missing"', '-r', 'echo "ok";',
         ]);
         $this->assertSame(0, $code);
         $this->assertSame('ok', $stdout);
+        $this->assertFileExists($log, $stderr);
         $this->assertStringContainsString('cannot open profile output', (string) file_get_contents($log));
     }
 

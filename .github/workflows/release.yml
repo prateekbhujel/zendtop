@@ -164,6 +164,8 @@ jobs:
           set "PHP_PREFIX=${{ steps.setup-php-sdk.outputs.prefix }}"
           echo extension_dir=ext > "%PHP_PREFIX%\php.ini"
           echo extension=pdo_sqlite >> "%PHP_PREFIX%\php.ini"
+          echo extension=sqlite3 >> "%PHP_PREFIX%\php.ini"
+          echo extension=curl >> "%PHP_PREFIX%\php.ini"
           echo extension=mbstring >> "%PHP_PREFIX%\php.ini"
           "%PHP_PREFIX%\php.exe" tests\run_tests.php || exit /b 1
           if not exist dist mkdir dist
