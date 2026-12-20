@@ -10,6 +10,24 @@ use ZendTop\Tests\TestCase;
 
 final class RunCommandTest extends TestCase
 {
+    public function testShortHelpAndDirectScriptInvocation(): void
+    {
+        [$code, $short] = self::runShell([PHP_BINARY, self::binPath()]);
+        $this->assertSame(0, $code);
+        $this->assertStringContainsString('zendtop run report.php', $short);
+        $this->assertStringNotContainsString('--internals', $short);
+        [$code, $full] = self::runShell([PHP_BINARY, self::binPath(), '--help']);
+        $this->assertSame(0, $code);
+        $this->assertStringContainsString('--internals', $full);
+
+        $script = $this->tmpDir().'/report.php';
+        file_put_contents($script, '<?php echo $argv[1], PHP_EOL;');
+        [$code, $output] = self::runShell([PHP_BINARY, self::binPath(), 'run', $script, '--report']);
+        $this->assertSame(0, $code);
+        $this->assertStringContainsString('--report', $output);
+        $this->assertStringContainsString('zendtop summary', $output);
+    }
+
     public function testDemoReportsProduceTheSamePayload(): void
     {
         $reports = [];

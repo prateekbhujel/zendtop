@@ -21,8 +21,8 @@ Press `q` to return to the request list. Mark the original request with `b`. Aft
 For a script, save both runs. Make your change between the first and second commands.
 
 ```sh
-zendtop run -o before.ztp -- php report.php
-zendtop run -o after.ztp -- php report.php
+zendtop run -o before.ztp report.php
+zendtop run -o after.ztp report.php
 zendtop diff before.ztp after.ztp
 ```
 
@@ -39,7 +39,7 @@ Press `2`. A wide frame took more time, including its children. Press `Enter` to
 ## Trace memory in a job
 
 ```sh
-zendtop run -- php artisan queue:work --once
+zendtop run artisan queue:work --once
 ```
 
 Press `s` in Overview until the sort reads **Net Mem**. A positive number means the function ended with more memory in use. A negative number means it released memory. A single positive result does not establish a leak.
@@ -51,8 +51,8 @@ Press `2` then `m` for allocations. A wide frame with a small net change can mea
 A test can replay an authenticated request or a form submission with fixed data.
 
 ```sh
-zendtop run -- php artisan test --filter=CheckoutControllerTest
-zendtop run -- vendor/bin/phpunit tests/Controller/CheckoutControllerTest.php
+zendtop run artisan test --filter=CheckoutControllerTest
+zendtop run vendor/bin/phpunit tests/Controller/CheckoutControllerTest.php
 ```
 
 Spawned PHP processes that inherit the profiler settings appear together. Their combined time can exceed wall time when they overlap.
@@ -77,6 +77,22 @@ zendtop html before.ztp -o before.html
 Open the file locally. Click a frame to zoom or an entry in the waterfall to see when a query or HTTP call started. The waterfall shows the first 250 timed events. Earlier profiles without timestamps still show grouped queries.
 
 Review reports before sharing. A `.ztp` file contains raw SQL. HTML uses normalized SQL, but identifiers, paths and incoming URLs can still contain private data. Outgoing URLs omit credentials, query strings and fragments.
+
+## Keys
+
+| Key | Action |
+| :--- | :--- |
+| `1` `2` `3` `4` / `Tab` | Switch tabs (Overview, Flamegraph, SQL or I/O, Diff) |
+| Arrows / `h` `j` `k` `l` | Navigate lists or flamegraph frames |
+| `Enter` | Inspect request, jump to SQL, or zoom flamegraph frame |
+| `Backspace` / `Esc` | Zoom out or clear filter |
+| `m` | Toggle Time / Memory in Flamegraph |
+| `s` | Sort by time, allocations, net memory or calls |
+| `v` | Filter library functions in Overview |
+| `/` | Filter by name |
+| `b` `d` `c` | Mark baseline, diff, or clear list in `serve`/`watch` |
+| `e` | Export standalone HTML flamegraph |
+| `q` | Back or quit |
 
 ## Measure overhead
 

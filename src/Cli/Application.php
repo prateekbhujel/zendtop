@@ -67,7 +67,7 @@ final class Application
             'build' => $this->cmdBuild(),
             'doctor' => $this->cmdDoctor(),
             '-v', '--version', 'version' => $this->cmdVersion(),
-            default => $this->cmdHelp(),
+            default => $this->cmdHelp(isset($argv[1])),
         };
     }
 
@@ -765,34 +765,39 @@ final class Application
         return 0;
     }
 
-    private function cmdHelp(): int
+    private function cmdHelp(bool $full): int
     {
         $ver = self::VERSION;
         fwrite(\STDOUT, <<<TEXT
-zendtop v{$ver} - Terminal profiler for PHP
+zendtop v{$ver} - PHP profiler
 
-Usage:
-  zendtop serve [options] [router.php]      Local server + live HTTP request profiler
-  zendtop run [options] -- <php cmd...>     Profile a CLI script, queue job, or test
-  zendtop watch [dir]                       Watch a directory of .ztp profiles (PHP-FPM/Herd/XAMPP)
-  zendtop view <file.ztp> [options]         Open a saved profile
-  zendtop diff <before.ztp> <after.ztp>     Compare two profiles (--markdown for PR table)
-  zendtop html <file.ztp> [-o flame.html]   Export standalone HTML flamegraph
-  zendtop bench [--runs=5] -- <php cmd...>  Measure profiler overhead
-  zendtop build                             Compile the C extension locally
-  zendtop doctor                            Show PHP, php.ini, extension, and TUI backend
+  zendtop serve                     Profile a local web app
+  zendtop run report.php            Profile a script
+  zendtop view saved.ztp            Open a profile
+  zendtop diff a.ztp b.ztp          Compare two runs
+  zendtop html saved.ztp            Export an HTML report
 
-Serve options:
-  --host=127.0.0.1  --port=8000  --docroot=public
-  --internals=<csv> --all-internals
+TEXT);
 
-Run / View options:
-  -o, --out=<file.ztp>       Save profile
-  --html=<file.html>         Export HTML flamegraph
-  --summary                  Print CLI summary (no TUI)
-  --internals=<csv>          Trace extra internals (e.g. ob_*,PDO::prepare)
-  --all-internals            Trace all PHP internals
-  --tab=overview|flame|sql|diff
+        if (!$full) {
+            fwrite(\STDOUT, "\nRun zendtop --help for all options.\n");
+
+            return 0;
+        }
+
+        fwrite(\STDOUT, <<<'TEXT'
+  zendtop watch <dir>               Watch a profile directory
+  zendtop bench -- php report.php   Measure overhead
+  zendtop build                     Compile the extension
+  zendtop doctor                    Check the installation
+
+  serve      --host=127.0.0.1  --port=8000  --docroot=public  [router.php]
+  serve/run  --internals=ob_*  --all-internals
+  run        -o saved.ztp  --html=report.html  -- php <command>
+  run/view   --summary  --tab=overview|flame|sql
+  diff       --markdown
+  html       -o report.html
+  bench      --runs=5
 
 TEXT);
 

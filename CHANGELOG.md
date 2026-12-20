@@ -6,19 +6,13 @@ All notable changes to `zendtop` are documented in this file.
 
 ## [0.2.3] - 2026-12-20
 
-I wanted to see how much time PHP spent collecting garbage during a request. The flamegraph now shows garbage collection and file compilation separately. You can also compare GC time between two runs. Closes #6.
+Garbage collection now has its own frame in the flamegraph. You can see what PHP collected and compare GC time across runs. [#6](https://github.com/prateekbhujel/zendtop/issues/6)
 
-### Reading a profile
+- Press `3` to see SQL and outgoing HTTP calls together.
+- Compare CPU and wall time, sort by net memory, or see how much time PHP spent compiling files.
+- Failed exports and dropped events are now visible.
 
-- Compare elapsed time with thread CPU time. Sort by Net Mem to see which functions kept memory and which released it.
-- Press 3 for SQL and outgoing HTTP calls. Identical queries are marked as duplicates. Repeated HTTP calls have their own loop count.
-- Open the [example report](https://prateekbhujel.github.io/zendtop/demo/flamegraph.html) and click a waterfall entry to see when it started. Older profiles still open without a timeline.
-
-### Fixes
-
-- Reused cURL handles no longer carry over a previous URL. Outgoing URLs omit credentials, query strings and fragments.
-- Failed exports return an error. Dropped events are visible, and the watcher retries incomplete copies when they change.
-- Both orders examples now produce the same report. Batching the lookups takes the query count from 607 to 9, including setup.
+[Explore the orders demo](https://prateekbhujel.github.io/zendtop/demo/flamegraph.html) · [Install or upgrade](https://prateekbhujel.github.io/zendtop/getting-started/)
 
 ## [0.2.2] - 2026-12-19
 

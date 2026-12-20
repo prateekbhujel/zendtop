@@ -20,6 +20,10 @@ curl -fsSL https://raw.githubusercontent.com/prateekbhujel/zendtop/main/install.
 
 The installer puts zendtop in `~/.zendtop` and links the command in `/usr/local/bin` or `~/.local/bin`.
 
+## Upgrade
+
+For a Composer project, run `composer update prateekbhujel/zendtop`. For a standalone install, run the installer again. If you copied the extension into your server configuration, replace that copy and restart PHP.
+
 ## First profile
 
 Start with a short PHP command. It runs without an application or database.
@@ -47,7 +51,7 @@ zendtop serve
 
 The server uses `public/` when present, otherwise the current directory. Use `zendtop serve --docroot=web` for a different folder or `zendtop serve --port=8080` if port 8000 is busy. Static assets skip profiling.
 
-For a command, put `zendtop run --` before it, such as `zendtop run -- php report.php`. [Workflows](workflows.md) covers repeated queries, memory and comparisons.
+For a script, use `zendtop run report.php`. [Workflows](workflows.md) covers repeated queries, memory and comparisons.
 
 ## Prebuilt extensions
 

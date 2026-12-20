@@ -686,7 +686,7 @@ $install = [
     'Composer' => ['sh', "composer require --dev prateekbhujel/zendtop\n./vendor/bin/zendtop serve"],
     'Windows' => ['powershell', "composer require --dev prateekbhujel/zendtop\n.\\vendor\\bin\\zendtop.bat serve"],
     'Linux / macOS' => ['sh', "curl -fsSL https://raw.githubusercontent.com/prateekbhujel/zendtop/main/install.sh | sh\nzendtop serve"],
-    'Source' => ['sh', "git clone https://github.com/prateekbhujel/zendtop.git\ncd zendtop\nmake test\n./bin/zendtop run -- php examples/demo_slow.php"],
+    'Source' => ['sh', "git clone https://github.com/prateekbhujel/zendtop.git\ncd zendtop\nmake build\n./bin/zendtop serve examples/demo_web.php"],
 ];
 $installTabs = $installPanels = '';
 foreach ($install as $label => [$language, $command]) {
@@ -697,9 +697,9 @@ foreach ($install as $label => [$language, $command]) {
 
 $views = [
     'Overview' => ['1-overview', 'Two queries ran 300 times each. Select a finding to see the line that called it.'],
-    'Flamegraph' => ['2-flamegraph', 'The widest branch leads from the dashboard to the order items query.'],
-    'SQL' => ['3-sql', 'Compare total time. Two queries with the same count can have very different costs.'],
-    'Diff' => ['4-diff', 'Batching the lookups cuts 607 queries to 9. Both examples return the same 300 orders.'],
+    'Flamegraph' => ['2-flamegraph', 'The widest branch leads to the order items query.'],
+    'SQL' => ['3-sql', 'Both queries ran 300 times. Compare their total time.'],
+    'Diff' => ['4-diff', 'Same 300 orders. 607 queries before batching, 9 after.'],
 ];
 $viewTabs = $viewPanels = '';
 foreach ($views as $label => [$file, $caption]) {
@@ -710,30 +710,22 @@ foreach ($views as $label => [$file, $caption]) {
 }
 
 $homeHtml = <<<HTML
-<h1>Find what slowed down a PHP request</h1>
-<p class="lead">zendtop is a PHP profiler for your terminal. Pick a request and see which functions, database queries and HTTP calls took the most time.</p>
+<h1>A PHP profiler for your terminal</h1>
+<p class="lead">Trace a slow request to the PHP line behind it. Requires PHP 8.2 or newer.</p>
+
+<div data-tabs id="install">
+  <div class="tabs">{$installTabs}</div>
+  {$installPanels}
+</div>
+<p>Open <a href="http://127.0.0.1:8000">127.0.0.1:8000</a> and press <kbd>Enter</kbd> on a request. <a href="{$baseUrl}/getting-started/">Setup guide</a></p>
 
 <div data-tabs id="views">
   <div class="tabs">{$viewTabs}</div>
   {$viewPanels}
 </div>
-<p><a href="{$baseUrl}/demo/flamegraph.html">Explore the interactive report ↗</a></p>
+<p><a href="{$baseUrl}/demo/flamegraph.html">Open the interactive report</a></p>
 
-<h2 id="install">Try it in your project</h2>
-<p>Run these commands in your project folder with PHP 8.2 or newer.</p>
-<div data-tabs>
-  <div class="tabs">{$installTabs}</div>
-  {$installPanels}
-</div>
-<p>With <code>serve</code> running, open <a href="http://127.0.0.1:8000">127.0.0.1:8000</a>. Press <kbd>Enter</kbd> on a request to inspect it. Press <kbd>q</kbd> to go back.</p>
-
-<h2 id="commands">Next steps</h2>
-<ul>
-  <li><a href="{$baseUrl}/getting-started/">Profile a script or set up a local server</a></li>
-  <li><a href="{$baseUrl}/workflows/">Trace a repeated query and compare the fix</a></li>
-  <li><a href="{$baseUrl}/production/">Capture one PHP-FPM request</a></li>
-</ul>
-<p><a href="https://github.com/prateekbhujel/zendtop">GitHub</a> · <a href="https://packagist.org/packages/prateekbhujel/zendtop">Packagist</a> · <a href="https://github.com/prateekbhujel/zendtop/releases/latest">Latest release</a></p>
+<p id="commands"><a href="{$baseUrl}/workflows/">Workflows</a> · <a href="{$baseUrl}/production/">PHP-FPM</a> · <a href="https://github.com/prateekbhujel/zendtop">GitHub</a></p>
 HTML;
 
 writeOut($outDir.'/index.html', renderLayout('Overview', 'home', $homeHtml, $baseUrl, $version));
