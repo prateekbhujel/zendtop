@@ -16,6 +16,154 @@ use ZendTop\Tests\TestCase;
 
 final class ProfileTest extends TestCase
 {
+    public function testLegacyProfilesKeepUntimedQueriesWithoutInventingAStart(): void
+    {
+        $p = ProfileLoader::fromJson('{"version":1,"meta":{"wall_ns":800},"sql":[{"sql":"SELECT 1","ns":25}]}');
+        $this->assertSame(1, $p->totalSql);
+        $this->assertSame(25, $p->totalSqlNs);
+        $this->assertNull($p->sqlEvents[0]->startNs);
+        $this->assertSame(800, $p->durationNs());
+        $this->assertSame([], $p->httpGroups());
+        $this->assertStringContainsString('"timeline":[]', HtmlFlamegraphExporter::export($p));
+    }
+
+    public function testBadChildCaptureCannotSilentlyReplaceACompleteProfile(): void
+    {
+        $parent = $this->tmpDir().'/parent.ztp';
+        $child = $this->tmpDir().'/child.ztp';
+        $out = $this->tmpDir().'/merged.ztp';
+        file_put_contents($parent, '{"version":1}');
+        file_put_contents($out, 'previous');
+        foreach ([null, '', '{', '{"version":0}'] as $content) {
+            if (null !== $content) {
+                file_put_contents($child, $content);
+            }
+            $this->assertSame(0, ProfileLoader::mergeFilesToFile([$parent, $child], $out));
+            $this->assertSame('previous', file_get_contents($out));
+        }
+    }
+
+    public function testWaterfallIncludesTheFirstTimedEventsAcrossBothKinds(): void
+    {
+        $sql = [];
+        for ($i = 250; $i >= 1; --$i) {
+            $sql[] = ['sql' => "SELECT 'sample'", 'start_ns' => $i, 'ns' => 1];
+        }
+        $p = ProfileLoader::fromJson(json_encode([
+            'version' => 1, 'sql' => $sql,
+            'http' => [['url' => 'https://example.test/legacy'], ['url' => 'https://example.test/first', 'start_ns' => 0]],
+        ], \JSON_THROW_ON_ERROR));
+        $html = HtmlFlamegraphExporter::export($p);
+        preg_match('/const DATA = (.+);/', $html, $matches);
+        $data = json_decode($matches[1], true, flags: \JSON_THROW_ON_ERROR);
+        $this->assertSame(251, $data['meta']['timelineTotal']);
+        $this->assertSame(range(0, 249), array_column($data['timeline'], 'startNs'));
+        $this->assertSame('http', $data['timeline'][0]['kind']);
+        $this->assertSame('SELECT ?', $data['timeline'][1]['label']);
+        $this->assertStringNotContainsString('sample', $html);
+    }
+
+    public function testMergingRebasesEventsAndKeepsProcessTimeSeparateFromElapsedTime(): void
+    {
+        $parent = $this->tmpDir().'/parent.ztp';
+        $child = $this->tmpDir().'/child.ztp';
+        $out = $this->tmpDir().'/merged.ztp';
+        $profile = [
+            'version' => 1,
+            'meta' => [
+                'script' => 'parent.php', 'request_start_ns' => 1000, 'wall_ns' => 300, 'cpu_ns' => 45,
+                'gc_runs' => 2, 'gc_collected' => 10, 'gc_freed_bytes' => 640, 'gc_ns' => 30,
+                'compile_count' => 3, 'compile_ns' => 20, 'sql_dropped' => 1, 'http_dropped' => 2,
+            ],
+            'funcs' => [['id' => 0, 'name' => 'work', 'incl_ns' => 300, 'self_net_alloc' => 80]],
+            'nodes' => [['id' => 0, 'func' => 0, 'parent' => -1, 'incl_ns' => 300, 'incl_net_alloc' => 80]],
+            'sql' => [['sql' => 'SELECT 1', 'ns' => 10, 'start_ns' => 0]],
+            'http' => [['url' => 'https://example.test/users/1', 'ns' => 80, 'start_ns' => 20]],
+        ];
+        file_put_contents($parent, json_encode($profile, \JSON_THROW_ON_ERROR));
+        $profile['meta']['script'] = 'child.php';
+        $profile['meta']['request_start_ns'] = 1100;
+        $profile['funcs'][0]['self_net_alloc'] = -50;
+        $profile['nodes'][0]['incl_net_alloc'] = -50;
+        file_put_contents($child, json_encode($profile, \JSON_THROW_ON_ERROR));
+
+        // Capture files may be discovered in child-first order.
+        $this->assertSame(2, ProfileLoader::mergeFilesToFile([$child, $parent], $out));
+        $merged = ProfileLoader::loadFile($out);
+        $this->assertSame('parent.php', $merged->script);
+        $this->assertSame(400, $merged->wallNs);
+        $this->assertSame(600, $merged->durationNs());
+        $this->assertSame(90, $merged->cpuNs);
+        $this->assertSame(30, $merged->funcs[0]->selfNetAlloc);
+        $this->assertSame([-50, 80], array_column($merged->roots, 'inclNetAlloc'));
+        $this->assertSame([4, 20, 1280, 60], [$merged->gcRuns, $merged->gcCollected, $merged->gcFreedBytes, $merged->gcNs]);
+        $this->assertSame([6, 40], [$merged->compileCount, $merged->compileNs]);
+        $this->assertSame([2, 20, 2], [$merged->totalSql, $merged->totalSqlNs, $merged->sqlDropped]);
+        $this->assertSame([2, 160, 4], [$merged->totalHttp, $merged->totalHttpNs, $merged->httpDropped]);
+        $this->assertSame([100, 0], array_column($merged->sqlEvents, 'startNs'));
+        $this->assertSame([120, 20], array_column($merged->httpEvents, 'startNs'));
+        $this->assertStringContainsString('10.0%', $merged->diagnostics()[0]->summary);
+        $html = HtmlFlamegraphExporter::export($merged);
+        $this->assertStringContainsString('"durationNs":600', $html);
+        $this->assertStringContainsString('Dropped 6 events', $html);
+        $this->assertStringContainsString('Partial capture', MarkdownDiffExporter::export(ProfileDiff::compare($merged, $merged)));
+        [$rc, $text] = self::runShell([PHP_BINARY, self::binPath(), 'view', $out, '--summary']);
+        $this->assertSame(0, $rc);
+        $this->assertStringContainsString('Dropped 2 SQL and 4 HTTP events', $text);
+    }
+
+    public function testDuplicateSqlAndRepeatedHttpHaveSeparateCounts(): void
+    {
+        $p = ProfileLoader::fromJson(json_encode([
+            'version' => 1,
+            'meta' => ['wall_ns' => 1000],
+            'sql' => array_fill(0, 6, ['sql' => "SELECT 'siteurl'", 'ns' => 10]),
+            'http' => [
+                ['url' => 'https://EXAMPLE.test/users/1', 'ns' => 30],
+                ['url' => 'https://example.test/users/2', 'ns' => 20],
+                ['url' => 'https://example.test/users/3', 'ns' => 10],
+                ['url' => 'https://example.test/users/4', 'ns' => 50, 'line' => 5],
+            ],
+        ], \JSON_THROW_ON_ERROR));
+        $this->assertSame(0, $p->nPlusOneCount());
+        $this->assertSame('DUP', $p->diagnostics()[0]->badge);
+        $this->assertSame(1, $p->httpNPlusOneCount());
+        $html = HtmlFlamegraphExporter::export($p);
+        $this->assertStringContainsString('1 HTTP loop', $html);
+        $this->assertStringNotContainsString('1 N+1', $html);
+        $this->assertSame(110, $p->totalHttpNs);
+        $this->assertCount(2, $p->httpGroups());
+        $loop = $p->httpGroups()[0];
+        $this->assertSame('https://example.test/users/{id}', $loop->normalizedUrl);
+        $this->assertSame([3, 60, 30, 20], [$loop->count, $loop->totalNs, $loop->maxNs, $loop->avgNs()]);
+    }
+
+    public function testFindingsSeparateSelfTimeFromCpuAndTraceTheLargestAllocation(): void
+    {
+        $p = ProfileLoader::fromJson(json_encode([
+            'version' => 1,
+            'meta' => ['wall_ns' => 1000, 'cpu_ns' => 15],
+            'funcs' => [
+                ['id' => 0, 'name' => 'wait'],
+                ['id' => 1, 'name' => 'retain'],
+                ['id' => 2, 'name' => 'work', 'calls' => 2, 'self_alloc' => 600000, 'self_net_alloc' => 600000],
+                ['id' => 3, 'name' => 'usleep', 'internal' => true, 'calls' => 1, 'self_ns' => 800, 'incl_ns' => 800],
+            ],
+            'nodes' => [
+                ['id' => 0, 'func' => 0, 'parent' => -1, 'incl_ns' => 900],
+                ['id' => 1, 'func' => 1, 'parent' => -1, 'incl_ns' => 100, 'incl_alloc' => 600000],
+                ['id' => 2, 'func' => 2, 'parent' => 0, 'incl_ns' => 900],
+                ['id' => 3, 'func' => 2, 'parent' => 1, 'incl_ns' => 100, 'incl_alloc' => 600000],
+                ['id' => 4, 'func' => 3, 'parent' => 2, 'incl_ns' => 800],
+            ],
+        ], \JSON_THROW_ON_ERROR));
+        $this->assertSame(2, $p->hottestNodeForFunc(2)->id);
+        $this->assertSame(3, $p->hottestNodeForFunc(2, 'memory')->id);
+        $this->assertSame(['retain', 'work'], $p->diagnostics()[0]->callPath);
+        $this->assertSame('SELF', $p->diagnostics()[1]->badge);
+        $this->assertSame('usleep', $p->diagnostics()[1]->title);
+    }
+
     public function testDiffDiagnosticsSourceSnippetAndExporters(): void
     {
         $demo = self::demoProfiles();
@@ -40,6 +188,9 @@ final class ProfileTest extends TestCase
         $html = HtmlFlamegraphExporter::export($slow);
         $this->assertStringContainsString('Time Flamegraph', $html);
         $this->assertStringContainsString('Memory Flamegraph', $html);
+        $this->assertStringContainsString('Dim vendor', $html);
+        $this->assertStringContainsString('I/O Waterfall', $html);
+        $this->assertStringContainsString('"timeline":[', $html);
     }
 
     public function testHtmlExporterHandlesDeepRecursion(): void
@@ -192,5 +343,25 @@ PHP);
         $this->assertTrue($wpStat->isVendorOrCore());
         $this->assertTrue($vendorStat->isVendorOrCore());
         $this->assertFalse($appStat->isVendorOrCore());
+    }
+
+    public function testFormatShortNameAndClosureCleanup(): void
+    {
+        $this->assertSame('new', \ZendTop\Format::deltaPct(0, 500));
+        $this->assertSame('0.0%', \ZendTop\Format::deltaPct(10_000, 9_999));
+        $this->assertSame('', \ZendTop\Format::shortName('OrderItemRepository::findForOrder', 0));
+        $this->assertSame('findForOrder', \ZendTop\Format::shortName('OrderItemRepository::findForOrder', 12));
+        $this->assertSame(
+            'OrderDashboardService::build(){:156}',
+            \ZendTop\Format::cleanFuncName('OrderDashboardService::{closure:OrderDashboardService::build():156}'),
+        );
+        $this->assertSame(
+            'Builder::getModels',
+            \ZendTop\Format::shortName('Illuminate\\Database\\Eloquent\\Builder::getModels', 24),
+        );
+        $this->assertSame(
+            'OrderItem…::findForOrder',
+            \ZendTop\Format::shortName('OrderItemRepository::findForOrder', 24),
+        );
     }
 }

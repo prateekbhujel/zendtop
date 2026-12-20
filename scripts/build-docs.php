@@ -307,7 +307,6 @@ function renderLayout(string $title, string $activeNav, string $bodyHtml, string
         ['id' => 'getting-started', 'label' => 'Getting started', 'href' => $baseUrl.'/getting-started/'],
         ['id' => 'workflows', 'label' => 'Workflows', 'href' => $baseUrl.'/workflows/'],
         ['id' => 'production', 'label' => 'Production', 'href' => $baseUrl.'/production/'],
-        ['id' => 'agents', 'label' => 'AI agents', 'href' => $baseUrl.'/agents/'],
     ];
 
     $navHtml = '';
@@ -325,30 +324,30 @@ function renderLayout(string $title, string $activeNav, string $bodyHtml, string
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{$pageTitle}</title>
-<meta name="description" content="Terminal profiler for PHP 8.2 through 8.6 built on zend_observer. Live HTTP request streaming, flamegraphs, heap allocations, and SQL N+1 detection.">
+<meta name="description" content="Find slow functions, repeated SQL queries and outgoing HTTP calls in a PHP request. Try zendtop in your terminal or open the interactive example.">
 <style>
 :root {
-  --bg: #ffffff;
+  --bg: #faf9f5;
   --surface: #f7f7f5;
   --border: #e5e5e2;
   --text: #27272a;
   --ink: #09090b;
-  --muted: #6b6b73;
-  --accent: #b45309;
+  --muted: #646468;
+  --accent: #a44918;
   --code-bg: #f4f4f1;
   --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
   --sans: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
 }
 @media (prefers-color-scheme: dark) {
   :root {
-    --bg: #111214;
-    --surface: #181a1e;
-    --border: #272a30;
-    --text: #d4d4d8;
-    --ink: #fafafa;
-    --muted: #93939d;
-    --accent: #f59e0b;
-    --code-bg: #1c1f24;
+    --bg: #131315;
+    --surface: #1a1a1d;
+    --border: #333339;
+    --text: #e4e2dc;
+    --ink: #f5f3ed;
+    --muted: #a6a39b;
+    --accent: #e08e4a;
+    --code-bg: #222226;
   }
 }
 * { box-sizing: border-box; }
@@ -435,8 +434,10 @@ a:hover { text-decoration: underline; }
 }
 .side-meta a:hover { color: var(--ink); }
 main {
-  padding: 36px 48px 56px;
-  max-width: 780px;
+  padding: 36px 40px 56px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  max-width: 860px;
   width: 100%;
 }
 h1 {
@@ -564,18 +565,10 @@ img {
 }
 .tab-panel { display: none; }
 .tab-panel.active { display: block; }
-.shots {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 16px;
-  margin: 14px 0 20px;
-}
-.shots img { margin: 0 0 6px; }
-.shot-label {
-  font-family: var(--mono);
-  font-size: 12px;
-  color: var(--muted);
-}
+figure { margin: 16px 0 24px; }
+figure img { width: 100%; margin: 0; }
+figcaption { margin-top: 8px; font-size: 14px; color: var(--muted); }
+.tab-btn:focus-visible, a:focus-visible, .copy-btn:focus-visible { outline: 2px solid var(--accent); }
 .site-footer {
   margin-top: 48px;
   padding-top: 16px;
@@ -589,7 +582,7 @@ img {
 .site-footer a { color: var(--muted); }
 .site-footer a:hover { color: var(--ink); }
 @media (max-width: 780px) {
-  .shell { grid-template-columns: 1fr; }
+  .shell { grid-template-columns: minmax(0, 1fr); }
   .sidebar {
     position: static;
     height: auto;
@@ -601,9 +594,11 @@ img {
   .nav { flex-direction: row; flex-wrap: wrap; gap: 6px 14px; }
   .nav a { border-left: none; padding: 3px 0; }
   .nav a.active { border-left: none; color: var(--accent); }
-  .side-meta { flex-direction: row; flex-wrap: wrap; gap: 12px; margin-top: 12px; padding-top: 10px; }
+  .side-meta { display:none; }
   main { padding: 24px 18px 40px; }
-  .shots { grid-template-columns: 1fr; }
+  .tabs { gap: 10px; }
+  .tab-btn { font-size: 12px; }
+  pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 }
 </style>
 </head>
@@ -618,14 +613,14 @@ img {
       <a href="https://github.com/prateekbhujel/zendtop" target="_blank" rel="noopener">GitHub</a>
       <a href="https://packagist.org/packages/prateekbhujel/zendtop" target="_blank" rel="noopener">Packagist</a>
       <a href="https://github.com/prateekbhujel/zendtop/releases" target="_blank" rel="noopener">Releases</a>
-      <a href="{$baseUrl}/llms.txt">llms.txt</a>
-      <a href="{$baseUrl}/SKILL.md">SKILL.md</a>
+
     </div>
   </aside>
   <main>
     {$bodyHtml}
     <footer class="site-footer">
       <span>MIT License</span>
+      <a href="{$baseUrl}/agents/">Agent setup</a>
       <a href="https://github.com/prateekbhujel/zendtop/blob/main/CONTRIBUTING.md" target="_blank" rel="noopener">Contributing</a>
       <a href="https://github.com/prateekbhujel/zendtop/blob/main/SECURITY.md" target="_blank" rel="noopener">Security</a>
       <a href="mailto:prateekbhujelpb@gmail.com">prateekbhujelpb@gmail.com</a>
@@ -635,21 +630,35 @@ img {
 <script>
 document.querySelectorAll('[data-copy]').forEach(function(btn) {
   btn.addEventListener('click', function() {
-    var code = btn.closest('.code-wrap').querySelector('code').textContent;
-    navigator.clipboard.writeText(code).then(function() {
-      btn.textContent = 'Copied';
-      setTimeout(function() { btn.textContent = 'Copy'; }, 1200);
-    });
+    var code = btn.closest('.code-wrap').querySelector('code');
+    function selectCode() {
+      var range = document.createRange();
+      range.selectNodeContents(code);
+      var selection = window.getSelection();
+      selection.removeAllRanges();
+      selection.addRange(range);
+      btn.textContent = 'Selected';
+    }
+    if (navigator.clipboard) {
+      navigator.clipboard.writeText(code.textContent).then(function() {
+        btn.textContent = 'Copied';
+      }, selectCode);
+    } else {
+      selectCode();
+    }
+    setTimeout(function() { btn.textContent = 'Copy'; }, 1400);
   });
 });
 document.querySelectorAll('[data-tabs]').forEach(function(group) {
   var btns = group.querySelectorAll('.tab-btn');
   var panels = group.querySelectorAll('.tab-panel');
   btns.forEach(function(btn, idx) {
+    btn.setAttribute('aria-pressed', String(btn.classList.contains('active')));
     btn.addEventListener('click', function() {
-      btns.forEach(function(b) { b.classList.remove('active'); });
+      btns.forEach(function(b) { b.classList.remove('active'); b.setAttribute('aria-pressed', 'false'); });
       panels.forEach(function(p) { p.classList.remove('active'); });
       btn.classList.add('active');
+      btn.setAttribute('aria-pressed', 'true');
       panels[idx].classList.add('active');
     });
   });
@@ -665,7 +674,7 @@ mkdir($outDir, 0755, true);
 
 mkdir($outDir.'/demo', 0755, true);
 foreach (scandir($root.'/demo') ?: [] as $entry) {
-    if (str_ends_with($entry, '.png') || str_ends_with($entry, '.gif')) {
+    if (str_ends_with($entry, '.png') || str_ends_with($entry, '.gif') || 'flamegraph.html' === $entry) {
         copy($root.'/demo/'.$entry, $outDir.'/demo/'.$entry);
     }
 }
@@ -673,54 +682,50 @@ foreach (scandir($root.'/demo') ?: [] as $entry) {
 copy($root.'/llms.txt', $outDir.'/llms.txt');
 copy($root.'/skills/zendtop/SKILL.md', $outDir.'/SKILL.md');
 
-$installTabs = '<div data-tabs>'
-    .'<div class="tabs">'
-    .'<button type="button" class="tab-btn active">Linux / macOS</button>'
-    .'<button type="button" class="tab-btn">Windows</button>'
-    .'<button type="button" class="tab-btn">Composer</button>'
-    .'<button type="button" class="tab-btn">Source</button>'
-    .'</div>'
-    .'<div class="tab-panel active">'.renderCodeBlock('sh', "curl -fsSL https://raw.githubusercontent.com/prateekbhujel/zendtop/main/install.sh | sh\nzendtop serve").'</div>'
-    .'<div class="tab-panel">'.renderCodeBlock('powershell', "composer require --dev prateekbhujel/zendtop\n.\\vendor\\bin\\zendtop.bat serve").'</div>'
-    .'<div class="tab-panel">'.renderCodeBlock('sh', "composer require --dev prateekbhujel/zendtop\n./vendor/bin/zendtop serve").'</div>'
-    .'<div class="tab-panel">'.renderCodeBlock('sh', "git clone https://github.com/prateekbhujel/zendtop.git\ncd zendtop\nmake test\n./bin/zendtop run -- php examples/demo_slow.php").'</div>'
-    .'</div>';
+$install = [
+    'Composer' => ['sh', "composer require --dev prateekbhujel/zendtop\n./vendor/bin/zendtop serve"],
+    'Windows' => ['powershell', "composer require --dev prateekbhujel/zendtop\n.\\vendor\\bin\\zendtop.bat serve"],
+    'Linux / macOS' => ['sh', "curl -fsSL https://raw.githubusercontent.com/prateekbhujel/zendtop/main/install.sh | sh\nzendtop serve"],
+    'Source' => ['sh', "git clone https://github.com/prateekbhujel/zendtop.git\ncd zendtop\nmake build\n./bin/zendtop serve examples/demo_web.php"],
+];
+$installTabs = $installPanels = '';
+foreach ($install as $label => [$language, $command]) {
+    $active = array_key_first($install) === $label ? ' active' : '';
+    $installTabs .= '<button type="button" class="tab-btn'.$active.'">'.$label.'</button>';
+    $installPanels .= '<div class="tab-panel'.$active.'">'.renderCodeBlock($language, $command).'</div>';
+}
 
-$quickCommands = renderCodeBlock('sh', "zendtop serve                           # local web app + live HTTP stream\nzendtop run -- php artisan queue:work --once\nzendtop watch /tmp/zendtop              # tail PHP-FPM, Herd, Laragon, or XAMPP\nzendtop diff before.ztp after.ztp       # terminal diff (or --markdown for PRs)");
+$views = [
+    'Overview' => ['1-overview', 'Two queries ran 300 times each. Select a finding to see the line that called it.'],
+    'Flamegraph' => ['2-flamegraph', 'The widest branch leads to the order items query.'],
+    'SQL' => ['3-sql', 'Both queries ran 300 times. Compare their total time.'],
+    'Diff' => ['4-diff', 'Same 300 orders. 607 queries before batching, 9 after.'],
+];
+$viewTabs = $viewPanels = '';
+foreach ($views as $label => [$file, $caption]) {
+    $active = array_key_first($views) === $label ? ' active' : '';
+    $src = $baseUrl.'/demo/screen-'.$file.'.png';
+    $viewTabs .= '<button type="button" class="tab-btn'.$active.'">'.$label.'</button>';
+    $viewPanels .= '<figure class="tab-panel'.$active.'"><a href="'.$src.'"><img src="'.$src.'" alt="Orders demo · '.$label.'" width="1308" height="772"></a><figcaption>'.$caption.'</figcaption></figure>';
+}
 
 $homeHtml = <<<HTML
-<h1>zendtop</h1>
-<p class="lead">Terminal profiler for PHP 8.2 through 8.6 built on <code>zend_observer</code>. Captures function wall time, Zend heap allocations, and SQL queries (<code>PDO</code>, <code>mysqli</code>, <code>SQLite3</code>, <code>pg_query</code>) with PHP callsites, then opens a flamegraph, N+1 table, and source view in your terminal.</p>
+<h1>A PHP profiler for your terminal</h1>
+<p class="lead">Trace a slow request to the PHP line behind it. Requires PHP 8.2 or newer.</p>
 
-<img src="{$baseUrl}/demo/zendtop-demo.gif" alt="zendtop terminal profiler demo">
-
-<h2 id="install">Install</h2>
-<p>Runs on Linux (glibc and Alpine musl), macOS, and Windows (NTS and TS). First run fetches the matching prebuilt binary from GitHub Releases and verifies it against <code>SHA256SUMS.txt</code>, or compiles locally via <code>phpize</code>. No <code>php.ini</code> changes needed for local use.</p>
-{$installTabs}
-
-<h2 id="commands">Commands</h2>
-{$quickCommands}
-<p>See <a href="{$baseUrl}/getting-started/">Getting started</a> for Herd, Laragon, and XAMPP setup, <a href="{$baseUrl}/workflows/">Workflows</a> for N+1 and memory debugging, or <a href="{$baseUrl}/production/">Production</a> for trigger-gated PHP-FPM profiling.</p>
-
-<h2 id="views">Views</h2>
-<div class="shots">
-  <div>
-    <img src="{$baseUrl}/demo/screen-1-overview.png" alt="Overview tab" loading="lazy">
-    <div class="shot-label">1. Overview</div>
-  </div>
-  <div>
-    <img src="{$baseUrl}/demo/screen-2-flamegraph.png" alt="Flamegraph tab" loading="lazy">
-    <div class="shot-label">2. Flamegraph</div>
-  </div>
-  <div>
-    <img src="{$baseUrl}/demo/screen-3-sql.png" alt="SQL tab" loading="lazy">
-    <div class="shot-label">3. SQL and N+1</div>
-  </div>
-  <div>
-    <img src="{$baseUrl}/demo/screen-4-diff.png" alt="Diff tab" loading="lazy">
-    <div class="shot-label">4. Diff</div>
-  </div>
+<div data-tabs id="install">
+  <div class="tabs">{$installTabs}</div>
+  {$installPanels}
 </div>
+<p>Open <a href="http://127.0.0.1:8000">127.0.0.1:8000</a> and press <kbd>Enter</kbd> on a request. <a href="{$baseUrl}/getting-started/">Setup guide</a></p>
+
+<div data-tabs id="views">
+  <div class="tabs">{$viewTabs}</div>
+  {$viewPanels}
+</div>
+<p><a href="{$baseUrl}/demo/flamegraph.html">Open the interactive report</a></p>
+
+<p id="commands"><a href="{$baseUrl}/workflows/">Workflows</a> · <a href="{$baseUrl}/production/">PHP-FPM</a> · <a href="https://github.com/prateekbhujel/zendtop">GitHub</a></p>
 HTML;
 
 writeOut($outDir.'/index.html', renderLayout('Overview', 'home', $homeHtml, $baseUrl, $version));

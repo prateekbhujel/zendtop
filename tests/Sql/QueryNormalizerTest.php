@@ -58,4 +58,73 @@ final class QueryNormalizerTest extends TestCase
         $this->assertSame(SqlGroup::SEVERITY_OK, $byKey['PRAGMA foreign_keys = ON|{main:wp-cron.php}'] ?? null);
         $this->assertSame(SqlGroup::SEVERITY_SLOW, $byKey['COMMIT|{main:slow.php}'] ?? null);
     }
+
+    public function testDistinguishesIdenticalLiteralQueriesFromPreparedAndVaryingLoops(): void
+    {
+        $events = [];
+        for ($i = 1; $i <= 6; $i++) {
+            $events[] = new SqlEvent("SELECT * FROM wp_options WHERE option_name = 'siteurl'", 5_000, 0, 'getOption', '/opt.php', 10);
+            $events[] = new SqlEvent('SELECT * FROM order_items WHERE order_id = ?', 5_000, 0, 'findItems', '/repo.php', 20);
+            $events[] = new SqlEvent("SELECT * FROM users WHERE id = {$i}", 5_000, 0, 'findUser', '/user.php', 30);
+        }
+
+        $byCaller = [];
+        foreach (QueryNormalizer::analyze($events) as $g) {
+            $byCaller[$g->caller] = $g;
+        }
+
+        $this->assertTrue($byCaller['getOption']->identicalRaw);
+        $this->assertFalse($byCaller['findItems']->identicalRaw);
+        $this->assertFalse($byCaller['findUser']->identicalRaw);
+    }
+
+    public function testIgnoresTransactionTerminatorsAndModes(): void
+    {
+        foreach (['BEGIN IMMEDIATE TRANSACTION;', 'COMMIT;', 'ROLLBACK TRANSACTION ;', 'START TRANSACTION;'] as $sql) {
+            $events = array_fill(0, 5, new SqlEvent($sql, 100, 0, 'save', 'Repo.php', 10));
+            $this->assertSame(SqlGroup::SEVERITY_OK, QueryNormalizer::analyze($events)[0]->severity, $sql);
+        }
+        $this->assertFalse(QueryNormalizer::isControlStatement('COMMIT; SELECT ?'));
+    }
+
+    public function testRecognizesBoundParametersOutsideQuotedTextAndComments(): void
+    {
+        foreach (['$1::integer', '@name', '$name', ':name', '?1'] as $param) {
+            $sql = 'SELECT * FROM items WHERE id = '.$param;
+            $events = array_fill(0, 5, new SqlEvent($sql, 100, 0, 'find', 'Repo.php', 10));
+            $this->assertFalse(QueryNormalizer::analyze($events)[0]->identicalRaw, $sql);
+        }
+        $this->assertSame('SELECT $1::integer', QueryNormalizer::normalize('SELECT $1::integer'));
+        $this->assertFalse(QueryNormalizer::hasPlaceholders('SELECT "?", 42::int, \'$1 :test\' /* ? */ -- @a'));
+        $this->assertTrue(QueryNormalizer::hasPlaceholders("SELECT -- ?\n :name"));
+    }
+
+    public function testLongValuesAndClippedStatementsStayNormalized(): void
+    {
+        $long = str_repeat('x', 13_000);
+        $this->assertSame('SELECT ?, ?', QueryNormalizer::normalize("SELECT '$long', 1"));
+        $this->assertSame('SELECT ?', QueryNormalizer::normalize("SELECT '$long"));
+        $this->assertSame("SELECT ?", QueryNormalizer::normalize("SELECT 'it''s a test'"));
+        $this->assertTrue(QueryNormalizer::hasPlaceholders("SELECT '$long', :id"));
+    }
+
+    public function testCommentsDoNotTurnTransactionControlsIntoDuplicates(): void
+    {
+        foreach (['/* db */ BEGIN;', 'COMMIT; -- saved', "/* one\n two */ ROLLBACK;"] as $sql) {
+            $events = array_fill(0, 6, new SqlEvent($sql, 100, 0, 'save', 'db.php', 15));
+            $this->assertSame(SqlGroup::SEVERITY_OK, QueryNormalizer::analyze($events)[0]->severity);
+        }
+        $this->assertSame('SELECT ? FROM t', QueryNormalizer::normalize("SELECT '--' /* note */ FROM t"));
+    }
+
+    public function testPreservesWhitespaceWithinLiteralValues(): void
+    {
+        $events = [
+            new SqlEvent("SELECT 'New York'", 100, 0, 'find', 'Repo.php', 10),
+            new SqlEvent("SELECT   'New York'", 100, 0, 'find', 'Repo.php', 10),
+        ];
+        $this->assertTrue(QueryNormalizer::analyze($events)[0]->identicalRaw);
+        $events[] = new SqlEvent("SELECT 'New  York'", 100, 0, 'find', 'Repo.php', 10);
+        $this->assertFalse(QueryNormalizer::analyze($events)[0]->identicalRaw);
+    }
 }

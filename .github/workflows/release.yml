@@ -164,6 +164,8 @@ jobs:
           set "PHP_PREFIX=${{ steps.setup-php-sdk.outputs.prefix }}"
           echo extension_dir=ext > "%PHP_PREFIX%\php.ini"
           echo extension=pdo_sqlite >> "%PHP_PREFIX%\php.ini"
+          echo extension=sqlite3 >> "%PHP_PREFIX%\php.ini"
+          echo extension=curl >> "%PHP_PREFIX%\php.ini"
           echo extension=mbstring >> "%PHP_PREFIX%\php.ini"
           "%PHP_PREFIX%\php.exe" tests\run_tests.php || exit /b 1
           if not exist dist mkdir dist
@@ -209,39 +211,9 @@ jobs:
             index($0, ver) == 1 { found=1; next }
             found && /^## \[/ { exit }
             found { print }
-          ' CHANGELOG.md > changelog-section.md
+          ' CHANGELOG.md > release-notes.md
 
-          test -s changelog-section.md
-          {
-            cat changelog-section.md
-            echo
-            echo '### Install'
-            echo
-            echo 'Linux and macOS'
-            echo
-            echo '```sh'
-            echo "curl -fsSL https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/${GITHUB_REF_NAME}/install.sh | sh"
-            echo '```'
-            cat <<'EOF'
-
-          Composer on Windows, Linux and macOS
-
-          ```sh
-          composer require --dev prateekbhujel/zendtop
-          ./vendor/bin/zendtop serve
-          ```
-
-          ### Prebuilt extensions
-
-          | Platform | PHP versions |
-          | --- | --- |
-          | Linux x86_64 (glibc) | 8.2 to 8.6 |
-          | Alpine Linux x86_64 (musl) | 8.2 to 8.5 |
-          | macOS arm64 | 8.2 to 8.5 |
-          | Windows x64 (NTS and TS) | 8.2 to 8.5 |
-          EOF
-          } > release-notes.md
-
+          test -s release-notes.md
           gh release create "${GITHUB_REF_NAME}" dist/* --verify-tag \
             --repo "${GITHUB_REPOSITORY}" \
             --title "zendtop ${GITHUB_REF_NAME}" \

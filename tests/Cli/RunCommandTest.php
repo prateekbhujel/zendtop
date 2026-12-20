@@ -10,6 +10,40 @@ use ZendTop\Tests\TestCase;
 
 final class RunCommandTest extends TestCase
 {
+    public function testShortHelpAndDirectScriptInvocation(): void
+    {
+        [$code, $short] = self::runShell([PHP_BINARY, self::binPath()]);
+        $this->assertSame(0, $code);
+        $this->assertStringContainsString('zendtop run report.php', $short);
+        $this->assertStringNotContainsString('--internals', $short);
+        [$code, $full] = self::runShell([PHP_BINARY, self::binPath(), '--help']);
+        $this->assertSame(0, $code);
+        $this->assertStringContainsString('--internals', $full);
+
+        $script = $this->tmpDir().'/report.php';
+        file_put_contents($script, '<?php echo $argv[1], PHP_EOL;');
+        [$code, $output] = self::runShell([PHP_BINARY, self::binPath(), 'run', $script, '--report']);
+        $this->assertSame(0, $code);
+        $this->assertStringContainsString('--report', $output);
+        $this->assertStringContainsString('zendtop summary', $output);
+    }
+
+    public function testDemoReportsProduceTheSamePayload(): void
+    {
+        $reports = [];
+        foreach (['slow', 'fast'] as $version) {
+            [$rc, $output, $err] = self::runShell([
+                PHP_BINARY, '-r', 'require $argv[1]; echo $payload;',
+                self::rootDir()."/examples/demo_{$version}.php",
+            ]);
+            $this->assertSame(0, $rc, $err);
+            $this->assertStringContainsString('"audit_bytes"', $output);
+            $this->assertStringContainsString('"checksum"', $output);
+            $reports[] = $output;
+        }
+        $this->assertSame($reports[0], $reports[1]);
+    }
+
     public function testDemoSlowAndFastEndToEndWithHtmlAndMarkdownDiff(): void
     {
         $demo = self::demoProfiles();
@@ -117,6 +151,45 @@ PHP);
         $this->assertNotSame(0, $code);
         $this->assertStringContainsString('could not save profile', $err);
         $this->assertStringNotContainsString('Uncaught RuntimeException', $err);
+    }
+
+    public function testHtmlWriteErrorsNeverReportSuccessOrReplaceTheInput(): void
+    {
+        $bad = $this->tmpDir().'/missing/view.html';
+        $profile = $this->tmpDir().'/saved.ztp';
+        [$rc, $out, $err] = self::runShell([
+            PHP_BINARY, self::binPath(), 'run', '--summary', '-o', $profile, '--html='.$bad,
+            '--', PHP_BINARY, '-r', 'exit(7);',
+        ]);
+        $this->assertSame(7, $rc);
+        $this->assertStringContainsString('Could not write HTML', $err);
+        $this->assertStringContainsString('zendtop summary', $out);
+        $this->assertStringNotContainsString('Wrote HTML', $out);
+        $saved = file_get_contents($profile);
+        foreach ([$bad, $profile] as $dest) {
+            [$code, $stdout, $stderr] = self::runShell([PHP_BINARY, self::binPath(), 'html', $profile, '-o', $dest]);
+            $this->assertSame(1, $code);
+            $this->assertSame('', $stdout);
+            $this->assertStringContainsString($dest, $stderr);
+            $this->assertSame($saved, file_get_contents($profile));
+        }
+        [$rc] = self::runShell([PHP_BINARY, self::binPath(), 'html', $profile]);
+        $this->assertSame(0, $rc);
+        $this->assertFileExists($this->tmpDir().'/saved.html');
+    }
+
+    public function testProfileErrorsAreReadableWithoutAStackTrace(): void
+    {
+        $file = $this->tmpDir().'/broken.ztp';
+        foreach ([null, '{', '{"version":0}'] as $content) {
+            if (null !== $content) {
+                file_put_contents($file, $content);
+            }
+            [$rc, , $err] = self::runShell([PHP_BINARY, self::binPath(), 'view', $file, '--summary']);
+            $this->assertSame(1, $rc);
+            $this->assertStringContainsString($file, $err);
+            $this->assertStringNotContainsString('Stack trace', $err);
+        }
     }
 
     public function testDoctorOutputsExtensionPhpIniAndBackend(): void

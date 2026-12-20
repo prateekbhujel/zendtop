@@ -4,6 +4,16 @@ All notable changes to `zendtop` are documented in this file.
 
 ## [Unreleased]
 
+## [0.2.3] - 2026-12-20
+
+Garbage collection now has its own frame in the flamegraph. You can see what PHP collected and compare GC time across runs. [#6](https://github.com/prateekbhujel/zendtop/issues/6)
+
+- Press `3` to see SQL and outgoing HTTP calls together.
+- Compare CPU and wall time, sort by net memory, or see how much time PHP spent compiling files.
+- Failed exports and dropped events are now visible.
+
+[Explore the orders demo](https://prateekbhujel.github.io/zendtop/demo/flamegraph.html) · [Install or upgrade](https://prateekbhujel.github.io/zendtop/getting-started/)
+
 ## [0.2.2] - 2026-12-19
 
 Tested across Laravel 9 to 13, Symfony 8 (Doctrine + Twig), and WordPress 7.

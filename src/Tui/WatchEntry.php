@@ -26,6 +26,11 @@ final readonly class WatchEntry
         public int $httpStatus,
         public int $nPlusOneCount,
         public ?string $topFinding,
+        public int $gcNs = 0,
+        public int $gcRuns = 0,
+        public int $compileCount = 0,
+        public int $totalHttp = 0,
+        public int $httpLoops = 0,
     ) {}
 
     public static function fromProfile(Profile $p): self
@@ -33,7 +38,7 @@ final readonly class WatchEntry
         $diags = $p->diagnostics();
         $top = $diags[0] ?? null;
         $topFinding = null !== $top
-            ? "[{$top->badge}] {$top->title} ({$top->impact}) · {$top->shortLocation()}"
+            ? "{$top->badge} {$top->title} ({$top->impact}) · {$top->shortLocation()}"
             : null;
 
         return new self(
@@ -50,6 +55,11 @@ final readonly class WatchEntry
             httpStatus: $p->httpStatus,
             nPlusOneCount: $p->nPlusOneCount(),
             topFinding: $topFinding,
+            gcNs: $p->gcNs,
+            gcRuns: $p->gcRuns,
+            compileCount: $p->compileCount,
+            totalHttp: $p->totalHttp,
+            httpLoops: $p->httpNPlusOneCount(),
         );
     }
 

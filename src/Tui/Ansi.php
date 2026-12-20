@@ -38,7 +38,6 @@ final class Ansi
             return self::$color256Cache[$key];
         }
 
-        // 6x6x6 RGB cube levels (indices 16..231)
         static $levels = [0, 95, 135, 175, 215, 255];
         $ri = self::nearestLevel($r, $levels);
         $gi = self::nearestLevel($g, $levels);
@@ -49,7 +48,6 @@ final class Ansi
         $db = $b - $levels[$bi];
         $cubeDist = ($dr * $dr) + ($dg * $dg) + ($db * $db);
 
-        // 24-step grayscale ramp (indices 232..255: 8, 18, ..., 238)
         $grayAvg = (int) round(($r + $g + $b) / 3);
         $grayStep = max(0, min(23, (int) round(($grayAvg - 8) / 10)));
         $grayVal = 8 + ($grayStep * 10);
@@ -130,20 +128,52 @@ final class Ansi
     }
 
     /**
-     * Rich, high-contrast flamegraph palette (>= 5:1 contrast with white TEXT_BRIGHT labels).
+     * Restrained flamegraph palette: warm copper for userland app code, dimmed charcoal-slate
+     * for vendor/wp-includes, verdigris for SQL/HTTP I/O, plum for {gc}, ochre for {compile}.
      *
      * @return array{0: int, 1: int, 2: int}
      */
-    public static function flameColor(string $funcName, string $mode, bool $isInternal): array
+    public static function flameColor(string $funcName, string $mode, bool $isInternal, bool $isVendor = false): array
     {
+        if ('{gc}' === $funcName) {
+            return [120, 82, 148];
+        }
+        if ('{compile}' === $funcName) {
+            return [142, 112, 48];
+        }
+
         $h = abs(crc32($funcName));
 
-        if (str_starts_with($funcName, 'PDO') || str_starts_with($funcName, 'mysqli') || str_contains($funcName, 'Query') || str_contains($funcName, 'Repository') || str_contains($funcName, 'Database')) {
+        if (str_starts_with($funcName, 'curl_')
+            || 'file_get_contents' === $funcName
+        ) {
             $palette = [
-                [16, 108, 102],
-                [15, 96, 110],
-                [20, 116, 106],
-                [14, 88, 96],
+                [56, 98, 134],
+                [50, 90, 126],
+            ];
+
+            return $palette[$h % \count($palette)];
+        }
+
+        if (str_starts_with($funcName, 'PDO')
+            || str_starts_with($funcName, 'mysqli')
+            || str_starts_with($funcName, 'SQLite3')
+            || str_starts_with($funcName, 'pg_query')
+        ) {
+            $palette = [
+                [42, 108, 104],
+                [38, 98, 102],
+                [48, 114, 108],
+            ];
+
+            return $palette[$h % \count($palette)];
+        }
+
+        if ($isVendor) {
+            $palette = [
+                [56, 56, 62],
+                [62, 62, 68],
+                [52, 53, 58],
             ];
 
             return $palette[$h % \count($palette)];
@@ -151,11 +181,10 @@ final class Ansi
 
         if ('memory' === $mode) {
             $palette = [
-                [98, 56, 174],
-                [112, 66, 186],
-                [84, 54, 158],
-                [122, 72, 178],
-                [78, 70, 174],
+                [108, 72, 148],
+                [118, 78, 158],
+                [98, 68, 138],
+                [124, 84, 152],
             ];
 
             return $palette[$h % \count($palette)];
@@ -163,21 +192,20 @@ final class Ansi
 
         if ($isInternal) {
             $palette = [
-                [42, 86, 162],
-                [38, 76, 146],
-                [52, 80, 154],
+                [56, 78, 110],
+                [50, 72, 102],
+                [62, 82, 114],
             ];
 
             return $palette[$h % \count($palette)];
         }
 
         $palette = [
-            [162, 58, 46],
-            [168, 72, 38],
-            [154, 52, 62],
-            [156, 84, 34],
-            [148, 64, 42],
-            [160, 78, 46],
+            [156, 84, 46],
+            [146, 74, 50],
+            [162, 94, 44],
+            [138, 78, 52],
+            [150, 88, 48],
         ];
 
         return $palette[$h % \count($palette)];
@@ -204,6 +232,13 @@ final class Ansi
         }
 
         return $text.str_repeat(' ', $width - $len);
+    }
+
+    public static function padLeft(string $text, int $width): string
+    {
+        $text = Format::truncate($text, $width);
+
+        return str_repeat(' ', $width - Format::strLen($text)).$text;
     }
 
     /**
@@ -260,7 +295,7 @@ final class Ansi
      *
      * @param array{0: int, 1: int, 2: int} $bg
      */
-    public static function fitAnsi(string $ansiText, int $width, array $bg = Theme::SURFACE): string
+    public static function fitAnsi(string $ansiText, int $width, array $bg = Theme::BG): string
     {
         if ($width <= 0) {
             return '';
@@ -278,12 +313,12 @@ final class Ansi
     }
 
     /**
-     * Sleek thin horizontal progress bar using `━` filled + `─` track.
+     * Thin horizontal progress bar using `━` filled + `─` track.
      *
      * @param array{0: int, 1: int, 2: int} $fillRgb
      * @param array{0: int, 1: int, 2: int} $bg
      */
-    public static function slimBar(float $ratio, int $width, array $fillRgb, array $bg = Theme::SURFACE): string
+    public static function slimBar(float $ratio, int $width, array $fillRgb, array $bg = Theme::BG): string
     {
         $width = max(1, $width);
         $ratio = max(0.0, min(1.0, $ratio));
@@ -304,26 +339,12 @@ final class Ansi
         return $out;
     }
 
-    /**
-     * Legacy block bar retained for backwards compatibility.
-     */
     public static function bar(float $ratio, int $width): string
     {
         $ratio = max(0.0, min(1.0, $ratio));
         $filled = (int) round($ratio * $width);
 
         return str_repeat('█', $filled).str_repeat('░', max(0, $width - $filled));
-    }
-
-    /**
-     * Subtle dark pill badge (` N+1 `, ` MEM `, ` CPU `, ` OK `).
-     *
-     * @param array{0: int, 1: int, 2: int} $fg
-     * @param array{0: int, 1: int, 2: int} $bg
-     */
-    public static function pill(string $label, array $fg, array $bg): string
-    {
-        return self::style($fg, $bg, true).' '.$label.' '.self::RESET;
     }
 
     /** @return list<string> */
@@ -338,17 +359,24 @@ final class Ansi
         $current = '';
 
         foreach ($words as $w) {
-            if ('' === $current) {
-                $current = Format::strLen($w) > $width ? Format::strSub($w, 0, $width - 1).'…' : $w;
-            } elseif (Format::strLen($current) + 1 + Format::strLen($w) <= $width) {
-                $current .= ' '.$w;
-            } else {
+            if ('' !== $current && Format::strLen($current) + 1 + Format::strLen($w) > $width) {
                 $lines[] = $current;
                 if (\count($lines) >= $maxLines) {
                     return $lines;
                 }
-                $current = Format::strLen($w) > $width ? Format::strSub($w, 0, $width - 1).'…' : $w;
+                $current = '';
             }
+            // Long endpoints can occupy several rows without spaces.
+            while (Format::strLen($w) > $width) {
+                if (\count($lines) + 1 >= $maxLines) {
+                    $lines[] = Format::truncate($w, $width);
+
+                    return $lines;
+                }
+                $lines[] = Format::strSub($w, 0, $width);
+                $w = Format::strSub($w, $width);
+            }
+            $current .= ('' === $current ? '' : ' ').$w;
         }
 
         if ('' !== $current && \count($lines) < $maxLines) {

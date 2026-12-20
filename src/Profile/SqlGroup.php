@@ -24,6 +24,7 @@ final readonly class SqlGroup
         public int $maxNs,
         public int $totalAlloc,
         public string $severity,
+        public bool $identicalRaw = false,
     ) {}
 
     public function avgNs(): int
@@ -46,7 +47,7 @@ final readonly class SqlGroup
             }
         }
 
-        return $this->caller;
+        return Format::cleanFuncName($this->caller);
     }
 
     public function sourceFile(): string
@@ -71,6 +72,28 @@ final readonly class SqlGroup
         }
 
         return $this->line;
+    }
+
+    public function tableLocation(): string
+    {
+        if (str_starts_with($this->caller, '{main:')) {
+            $blade = Format::bladeViewPath($this->file);
+            if (null !== $blade) {
+                return $blade;
+            }
+        }
+        if (str_starts_with($this->caller, '__TwigTemplate_')) {
+            $twig = Format::twigTemplateCallsite($this->file, $this->line);
+            if (null !== $twig) {
+                return $twig['line'] > 0 ? "{$twig['name']}:{$twig['line']}" : $twig['name'];
+            }
+        }
+
+        if ('' !== $this->file) {
+            return basename($this->file).($this->line > 0 ? ':'.$this->line : '');
+        }
+
+        return Format::cleanFuncName($this->caller);
     }
 
     public function shortCallsite(): string

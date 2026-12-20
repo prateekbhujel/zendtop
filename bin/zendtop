@@ -21,4 +21,9 @@ if (is_file($autoload)) {
     });
 }
 
-exit((new ZendTop\Cli\Application($rootDir))->run($argv));
+try {
+    exit((new ZendTop\Cli\Application($rootDir))->run($argv));
+} catch (RuntimeException $e) {
+    fwrite(STDERR, 'zendtop: '.$e->getMessage()."\n");
+    exit(1);
+}

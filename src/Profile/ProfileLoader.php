@@ -17,7 +17,11 @@ final class ProfileLoader
             throw new \RuntimeException(sprintf('Unable to read profile file "%s".', $path));
         }
 
-        return self::fromJson($raw, $path);
+        try {
+            return self::fromJson($raw, $path);
+        } catch (\JsonException $e) {
+            throw new \RuntimeException(sprintf('Invalid profile "%s". %s.', $path, $e->getMessage()), 0, $e);
+        }
     }
 
     public static function fromJson(string $json, string $sourcePath = '<memory>'): Profile
@@ -41,6 +45,8 @@ final class ProfileLoader
                 inclNs: (int) ($f['incl_ns'] ?? 0),
                 selfAlloc: (int) ($f['self_alloc'] ?? 0),
                 inclAlloc: (int) ($f['incl_alloc'] ?? 0),
+                selfNetAlloc: (int) ($f['self_net_alloc'] ?? 0),
+                inclNetAlloc: (int) ($f['incl_net_alloc'] ?? 0),
             );
             $funcs[$stat->id] = $stat;
         }
@@ -59,6 +65,8 @@ final class ProfileLoader
                 inclNs: (int) ($n['incl_ns'] ?? 0),
                 selfAlloc: (int) ($n['self_alloc'] ?? 0),
                 inclAlloc: (int) ($n['incl_alloc'] ?? 0),
+                selfNetAlloc: (int) ($n['self_net_alloc'] ?? 0),
+                inclNetAlloc: (int) ($n['incl_net_alloc'] ?? 0),
             );
             $nodes[$node->id] = $node;
         }
@@ -81,6 +89,20 @@ final class ProfileLoader
                 caller: (string) ($s['caller'] ?? '{main}'),
                 file: (string) ($s['file'] ?? ''),
                 line: (int) ($s['line'] ?? 0),
+                startNs: isset($s['start_ns']) ? (int) $s['start_ns'] : null,
+            );
+        }
+
+        $httpEvents = [];
+        foreach ($data['http'] ?? [] as $h) {
+            $httpEvents[] = new HttpEvent(
+                url: (string) ($h['url'] ?? ''),
+                ns: (int) ($h['ns'] ?? 0),
+                alloc: (int) ($h['alloc'] ?? 0),
+                caller: (string) ($h['caller'] ?? '{main}'),
+                file: (string) ($h['file'] ?? ''),
+                line: (int) ($h['line'] ?? 0),
+                startNs: isset($h['start_ns']) ? (int) $h['start_ns'] : null,
             );
         }
 
@@ -104,7 +126,7 @@ final class ProfileLoader
             peakMemBytes: (int) ($meta['peak_mem_bytes'] ?? 0),
             totalCalls: (int) ($meta['total_calls'] ?? 0),
             totalSql: (int) ($meta['total_sql'] ?? \count($sqlEvents)),
-            totalSqlNs: (int) ($meta['total_sql_ns'] ?? 0),
+            totalSqlNs: (int) ($meta['total_sql_ns'] ?? array_sum(array_column($sqlEvents, 'ns'))),
             sqlDropped: (int) ($meta['sql_dropped'] ?? 0),
             funcs: $funcs,
             nodes: $nodes,
@@ -116,6 +138,17 @@ final class ProfileLoader
             processes: max(1, (int) ($meta['processes'] ?? 1)),
             internalsMode: $internalsMode,
             extraInternals: $extraInternals,
+            cpuNs: (int) ($meta['cpu_ns'] ?? 0),
+            gcRuns: (int) ($meta['gc_runs'] ?? 0),
+            gcCollected: (int) ($meta['gc_collected'] ?? 0),
+            gcNs: (int) ($meta['gc_ns'] ?? 0),
+            gcFreedBytes: (int) ($meta['gc_freed_bytes'] ?? 0),
+            compileCount: (int) ($meta['compile_count'] ?? 0),
+            compileNs: (int) ($meta['compile_ns'] ?? 0),
+            totalHttp: (int) ($meta['total_http'] ?? \count($httpEvents)),
+            totalHttpNs: (int) ($meta['total_http_ns'] ?? array_sum(array_column($httpEvents, 'ns'))),
+            httpDropped: (int) ($meta['http_dropped'] ?? 0),
+            httpEvents: $httpEvents,
         );
     }
 
@@ -131,46 +164,77 @@ final class ProfileLoader
         /** @var array<string, int> $funcKeyToId */
         $funcKeyToId = [];
         $mergedNodes = [];
-        $mergedSql = [];
+        $eventBatches = [];
 
         $primaryMeta = null;
+        $firstStart = null;
+        $lastEnd = 0;
         $maxWallNs = max(0, $wallNs);
+        $totalCpuNs = 0;
         $maxPeakMem = 0;
         $totalCalls = 0;
         $totalSql = 0;
         $sqlDropped = 0;
         $totalSqlNs = 0;
+        $totalHttp = 0;
+        $httpDropped = 0;
+        $totalHttpNs = 0;
+        $gcRuns = 0;
+        $gcCollected = 0;
+        $gcNs = 0;
+        $gcFreedBytes = 0;
+        $compileCount = 0;
+        $compileNs = 0;
         $procCount = 0;
 
         foreach ($paths as $path) {
             if (!is_file($path) || !is_readable($path)) {
-                continue;
+                return 0;
             }
             $raw = @file_get_contents($path);
             if (!\is_string($raw) || '' === $raw) {
-                continue;
+                return 0;
             }
             try {
                 $data = json_decode($raw, true, 512, \JSON_THROW_ON_ERROR | \JSON_INVALID_UTF8_SUBSTITUTE);
-            } catch (\Throwable) {
-                continue;
+            } catch (\JsonException) {
+                return 0;
             }
             if (!\is_array($data) || 1 !== ($data['version'] ?? null)) {
-                continue;
+                return 0;
             }
 
             $meta = \is_array($data['meta'] ?? null) ? $data['meta'] : [];
-            if (null === $primaryMeta) {
+            $start = isset($meta['request_start_ns']) ? (int) $meta['request_start_ns'] : null;
+            $duration = (int) ($meta['wall_ns'] ?? 0);
+            if (null === $primaryMeta || (null !== $start && (null === $firstStart || $start < $firstStart))) {
                 $primaryMeta = $meta;
+                $firstStart = $start;
+            }
+            if (null !== $start) {
+                $lastEnd = max($lastEnd, $start + $duration);
             }
 
-            $procCount++;
-            $maxWallNs = max($maxWallNs, (int) ($meta['wall_ns'] ?? 0));
+            $procCount += max(1, (int) ($meta['processes'] ?? 1));
+            $maxWallNs = max($maxWallNs, $duration);
+            $totalCpuNs += (int) ($meta['cpu_ns'] ?? 0);
             $maxPeakMem = max($maxPeakMem, (int) ($meta['peak_mem_bytes'] ?? 0));
             $totalCalls += (int) ($meta['total_calls'] ?? 0);
-            $totalSql += (int) ($meta['total_sql'] ?? 0);
+            $sql = $data['sql'] ?? [];
+            $http = $data['http'] ?? [];
+            $eventBatches[] = [$start, $sql, $http];
+            $totalSql += (int) ($meta['total_sql'] ?? \count($sql));
             $sqlDropped += (int) ($meta['sql_dropped'] ?? 0);
-            $totalSqlNs += (int) ($meta['total_sql_ns'] ?? 0);
+            $totalSqlNs += (int) ($meta['total_sql_ns'] ?? array_sum(array_column($sql, 'ns')));
+            $totalHttp += (int) ($meta['total_http'] ?? \count($http));
+            $httpDropped += (int) ($meta['http_dropped'] ?? 0);
+            $totalHttpNs += (int) ($meta['total_http_ns'] ?? array_sum(array_column($http, 'ns')));
+            $gcRuns += (int) ($meta['gc_runs'] ?? 0);
+            $gcCollected += (int) ($meta['gc_collected'] ?? 0);
+            $gcNs += (int) ($meta['gc_ns'] ?? 0);
+            $gcFreedBytes += (int) ($meta['gc_freed_bytes'] ?? 0);
+            $compileCount += (int) ($meta['compile_count'] ?? 0);
+            $compileNs += (int) ($meta['compile_ns'] ?? 0);
 
             /** @var array<int, int> $localToGlobalFunc */
             $localToGlobalFunc = [];
@@ -196,6 +260,8 @@ final class ProfileLoader
                         'incl_ns' => 0,
                         'self_alloc' => 0,
                         'incl_alloc' => 0,
+                        'self_net_alloc' => 0,
+                        'incl_net_alloc' => 0,
                     ];
                 }
 
@@ -206,6 +272,8 @@ final class ProfileLoader
                 $mergedFuncs[$gid]['incl_ns'] += (int) ($f['incl_ns'] ?? 0);
                 $mergedFuncs[$gid]['self_alloc'] += (int) ($f['self_alloc'] ?? 0);
                 $mergedFuncs[$gid]['incl_alloc'] += (int) ($f['incl_alloc'] ?? 0);
+                $mergedFuncs[$gid]['self_net_alloc'] += (int) ($f['self_net_alloc'] ?? 0);
+                $mergedFuncs[$gid]['incl_net_alloc'] += (int) ($f['incl_net_alloc'] ?? 0);
             }
 
             /** @var array<int, int> $localToGlobalNode */
@@ -229,11 +297,9 @@ final class ProfileLoader
                     'incl_ns' => (int) ($n['incl_ns'] ?? 0),
                     'self_alloc' => (int) ($n['self_alloc'] ?? 0),
                     'incl_alloc' => (int) ($n['incl_alloc'] ?? 0),
+                    'self_net_alloc' => (int) ($n['self_net_alloc'] ?? 0),
+                    'incl_net_alloc' => (int) ($n['incl_net_alloc'] ?? 0),
                 ];
-            }
-
-            foreach ($data['sql'] ?? [] as $s) {
-                $mergedSql[] = $s;
             }
         }
 
@@ -241,20 +307,54 @@ final class ProfileLoader
             return 0;
         }
 
+        // All child clocks share the same monotonic origin. File order can differ from startup order.
+        $mergedSql = [];
+        $mergedHttp = [];
+        foreach ($eventBatches as [$start, $sql, $http]) {
+            $offset = null === $start ? 0 : $start - $firstStart;
+            foreach ($sql as $event) {
+                if ($offset && isset($event['start_ns'])) {
+                    $event['start_ns'] += $offset;
+                }
+                $mergedSql[] = $event;
+            }
+            foreach ($http as $event) {
+                if ($offset && isset($event['start_ns'])) {
+                    $event['start_ns'] += $offset;
+                }
+                $mergedHttp[] = $event;
+            }
+        }
+        unset($eventBatches);
+
         $outMeta = [
             'php_version' => (string) ($primaryMeta['php_version'] ?? PHP_VERSION),
             'sapi' => (string) ($primaryMeta['sapi'] ?? 'cli'),
             'script' => (string) ($primaryMeta['script'] ?? ''),
             'started_at' => (int) ($primaryMeta['started_at'] ?? time()),
             'wall_ns' => $maxWallNs,
+            'cpu_ns' => $totalCpuNs,
             'peak_mem_bytes' => $maxPeakMem,
             'total_calls' => $totalCalls,
             'total_sql' => $totalSql,
             'sql_dropped' => $sqlDropped,
             'total_sql_ns' => $totalSqlNs,
+            'total_http' => $totalHttp,
+            'http_dropped' => $httpDropped,
+            'total_http_ns' => $totalHttpNs,
+            'gc_runs' => $gcRuns,
+            'gc_collected' => $gcCollected,
+            'gc_ns' => $gcNs,
+            'gc_freed_bytes' => $gcFreedBytes,
+            'compile_count' => $compileCount,
+            'compile_ns' => $compileNs,
             'processes' => $procCount,
             'internals_mode' => (string) ($primaryMeta['internals_mode'] ?? 'default'),
         ];
+        if (null !== $firstStart) {
+            $outMeta['request_start_ns'] = $firstStart;
+            $outMeta['wall_ns'] = max($maxWallNs, $lastEnd - $firstStart);
+        }
         if ('all' !== $outMeta['internals_mode']) {
             $outMeta['unobserved_internals_attribution'] = 'caller_self';
         }
@@ -273,10 +373,13 @@ final class ProfileLoader
             'funcs' => $mergedFuncs,
             'nodes' => $mergedNodes,
             'sql' => $mergedSql,
+            'http' => $mergedHttp,
         ], \JSON_THROW_ON_ERROR | \JSON_INVALID_UTF8_SUBSTITUTE);
 
-        // Publish a complete profile with the same permissions as the native writer.
-        $tmp = tempnam(\dirname($outPath), '.zendtop-');
+        if ('' === $outPath || !is_dir(\dirname($outPath))) {
+            return 0;
+        }
+        $tmp = @tempnam(\dirname($outPath), '.zendtop-');
         if (false === $tmp) {
             return 0;
         }

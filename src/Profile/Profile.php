@@ -6,11 +6,15 @@ namespace ZendTop\Profile;
 
 use ZendTop\Format;
 use ZendTop\Sql\QueryNormalizer;
+use ZendTop\Sql\UrlNormalizer;
 
 final class Profile
 {
     /** @var list<SqlGroup>|null */
     private ?array $sqlGroups = null;
+
+    /** @var list<HttpGroup>|null */
+    private ?array $httpGroups = null;
 
     /** @var list<Diagnostic>|null */
     private ?array $diagnostics = null;
@@ -21,6 +25,7 @@ final class Profile
      * @param list<CallNode>           $roots
      * @param list<SqlEvent>           $sqlEvents
      * @param list<string>             $extraInternals
+     * @param list<HttpEvent>          $httpEvents
      */
     public function __construct(
         public readonly string $sourcePath,
@@ -44,6 +49,17 @@ final class Profile
         public readonly int $processes = 1,
         public readonly string $internalsMode = 'default',
         public readonly array $extraInternals = [],
+        public readonly int $cpuNs = 0,
+        public readonly int $gcRuns = 0,
+        public readonly int $gcCollected = 0,
+        public readonly int $gcNs = 0,
+        public readonly int $gcFreedBytes = 0,
+        public readonly int $compileCount = 0,
+        public readonly int $compileNs = 0,
+        public readonly int $totalHttp = 0,
+        public readonly int $totalHttpNs = 0,
+        public readonly int $httpDropped = 0,
+        public readonly array $httpEvents = [],
     ) {}
 
     public function totalMetric(string $mode): int
@@ -54,6 +70,12 @@ final class Profile
         }
 
         return $sum > 0 ? $sum : ('memory' === $mode ? $this->peakMemBytes : $this->wallNs);
+    }
+
+    /** Time base for aggregate percentages. Child processes can run concurrently. */
+    public function durationNs(): int
+    {
+        return $this->processes > 1 ? $this->totalMetric('time') : $this->wallNs;
     }
 
     /**
@@ -67,6 +89,7 @@ final class Profile
             'incl_ns' => ($b->inclNs <=> $a->inclNs) ?: ($b->selfNs <=> $a->selfNs),
             'self_alloc' => ($b->selfAlloc <=> $a->selfAlloc) ?: ($b->inclAlloc <=> $a->inclAlloc),
             'incl_alloc' => ($b->inclAlloc <=> $a->inclAlloc) ?: ($b->selfAlloc <=> $a->selfAlloc),
+            'self_net' => ($b->selfNetAlloc <=> $a->selfNetAlloc) ?: ($b->selfAlloc <=> $a->selfAlloc),
             'calls' => ($b->calls <=> $a->calls) ?: ($b->selfNs <=> $a->selfNs),
             default => ($b->selfNs <=> $a->selfNs) ?: ($b->inclNs <=> $a->inclNs),
         });
@@ -82,11 +105,19 @@ final class Profile
         return $this->sqlGroups ??= QueryNormalizer::analyze($this->sqlEvents);
     }
 
+    /**
+     * @return list<HttpGroup>
+     */
+    public function httpGroups(): array
+    {
+        return $this->httpGroups ??= UrlNormalizer::analyze($this->httpEvents);
+    }
+
     public function nPlusOneCount(): int
     {
         $n = 0;
         foreach ($this->sqlGroups() as $g) {
-            if (SqlGroup::SEVERITY_N_PLUS_ONE === $g->severity) {
+            if (SqlGroup::SEVERITY_N_PLUS_ONE === $g->severity && !$g->identicalRaw) {
                 $n++;
             }
         }
@@ -94,11 +125,23 @@ final class Profile
         return $n;
     }
 
-    public function hottestNodeForFunc(int $funcId): ?CallNode
+    public function httpNPlusOneCount(): int
+    {
+        $n = 0;
+        foreach ($this->httpGroups() as $g) {
+            if (HttpGroup::SEVERITY_N_PLUS_ONE === $g->severity) {
+                $n++;
+            }
+        }
+
+        return $n;
+    }
+
+    public function hottestNodeForFunc(int $funcId, string $metric = 'time'): ?CallNode
     {
         $best = null;
         foreach ($this->nodes as $node) {
-            if ($node->funcId === $funcId && (null === $best || $node->inclNs > $best->inclNs)) {
+            if ($node->funcId === $funcId && (null === $best || $node->metric($metric) > $best->metric($metric))) {
                 $best = $node;
             }
         }
@@ -132,8 +175,7 @@ final class Profile
         $cur = $node;
         while (null !== $cur && !isset($seen[$cur->id])) {
             $seen[$cur->id] = true;
-            $name = str_starts_with($cur->func->name, '{main:') ? '{main}' : $cur->func->name;
-            $chain[] = $name;
+            $chain[] = Format::cleanFuncName($cur->func->name);
             $cur = $cur->parentId >= 0 ? ($this->nodes[$cur->parentId] ?? null) : null;
         }
 
@@ -141,8 +183,6 @@ final class Profile
     }
 
     /**
-     * Synthesizes top actionable findings (N+1 queries, slow SQL, memory spikes, CPU hotspots).
-     *
      * @return list<Diagnostic>
      */
     public function diagnostics(): array
@@ -152,11 +192,12 @@ final class Profile
         }
 
         $out = [];
-        $totalWall = max(1, $this->wallNs);
+        $duration = max(1, $this->durationNs());
+        $timeLabel = $this->processes > 1 ? 'total time' : 'wall time';
         $totalAlloc = max(1, $this->totalMetric('memory'));
         $coveredCallers = [];
 
-        // 1. N+1 and slow SQL findings
+        // 1. SQL N+1 and slow SQL
         foreach ($this->sqlGroups() as $idx => $g) {
             if (SqlGroup::SEVERITY_N_PLUS_ONE !== $g->severity && SqlGroup::SEVERITY_SLOW !== $g->severity) {
                 continue;
@@ -167,23 +208,30 @@ final class Profile
             $node = $this->hottestNodeByName($g->caller);
 
             $out[] = new Diagnostic(
-                kind: $isN1 ? Diagnostic::KIND_N_PLUS_ONE : Diagnostic::KIND_SQL_SLOW,
-                badge: $isN1 ? 'N+1' : 'SQL',
+                kind: $isN1 ? ($g->identicalRaw ? Diagnostic::KIND_SQL_DUP : Diagnostic::KIND_N_PLUS_ONE) : Diagnostic::KIND_SQL_SLOW,
+                badge: $isN1 ? ($g->identicalRaw ? 'DUP' : 'N+1') : 'SQL',
                 title: $displayCaller,
                 impact: sprintf('%dx · %s', $g->count, Format::ns($g->totalNs)),
                 summary: $isN1
-                    ? sprintf('%dx (%s wall) at %s', $g->count, Format::pct($g->totalNs, $totalWall), $g->shortCallsite())
-                    : sprintf('Max %s at %s', Format::ns($g->maxNs), $g->shortCallsite()),
+                    ? sprintf('%dx %s (%s of %s)', $g->count, $g->identicalRaw ? 'identical SQL' : 'SQL loop', Format::pct($g->totalNs, $duration), $timeLabel)
+                    : sprintf('Slow SQL max %s', Format::ns($g->maxNs)),
                 advice: $isN1
-                    ? sprintf('Executed %dx in %s. Batch with IN (?) or eager-load.', $g->count, $displayCaller)
-                    : 'Query >10ms. Check indexes and EXPLAIN.',
+                    ? ($g->identicalRaw
+                        ? sprintf('Same query %dx at %s.', $g->count, $g->tableLocation())
+                        : sprintf('Executed %dx from %s (%s total, %s avg).', $g->count, $displayCaller, Format::ns($g->totalNs), Format::ns($g->avgNs())))
+                    : sprintf('Max %s at %s (%s total).', Format::ns($g->maxNs), $g->tableLocation(), Format::ns($g->totalNs)),
                 file: $g->sourceFile(),
                 line: $g->sourceLine(),
                 metrics: [
                     'Executions' => Format::count($g->count).'x',
-                    'Total SQL' => Format::ns($g->totalNs).' ('.Format::pct($g->totalNs, $totalWall).')',
-                    'Avg Query' => Format::ns($g->avgNs()),
-                    'Max Query' => Format::ns($g->maxNs),
+                    'Total SQL' => Format::ns($g->totalNs).' ('.Format::pct($g->totalNs, $duration).')',
+                    'Avg / Max' => Format::ns($g->avgNs()).' / '.Format::ns($g->maxNs),
+                    'Pattern' => match (true) {
+                        $g->identicalRaw => 'identical SQL',
+                        QueryNormalizer::hasPlaceholders($g->sampleSql) => 'parameterized',
+                        $g->count > 1 => 'varying SQL',
+                        default => 'single query',
+                    },
                 ],
                 callPath: $this->callPathForNode($node),
                 sqlQuery: $g->normalizedSql,
@@ -196,51 +244,148 @@ final class Profile
             }
         }
 
-        // 2. Top userland memory allocator (selfAlloc >= 512 KB or >= 25% of total alloc)
-        foreach ($this->sortedFuncs('self_alloc') as $f) {
-            if ($f->internal || str_starts_with($f->name, '{main')) {
+        // 2. Outgoing HTTP loops or slow HTTP calls
+        foreach ($this->httpGroups() as $idx => $hg) {
+            if (HttpGroup::SEVERITY_N_PLUS_ONE !== $hg->severity && HttpGroup::SEVERITY_SLOW !== $hg->severity) {
                 continue;
             }
-            if ($f->selfAlloc < 512 * 1024 && ($f->selfAlloc / $totalAlloc) < 0.25) {
-                break;
-            }
-            $node = $this->hottestNodeForFunc($f->id);
+            $coveredCallers[$hg->caller] = true;
+            $node = $this->hottestNodeByName($hg->caller);
+            $isLoop = HttpGroup::SEVERITY_N_PLUS_ONE === $hg->severity;
             $out[] = new Diagnostic(
-                kind: Diagnostic::KIND_MEMORY,
-                badge: 'MEM',
-                title: $f->name,
-                impact: Format::bytes($f->selfAlloc).' self',
-                summary: sprintf('Allocates %s (%s of heap) across %s calls', Format::bytes($f->selfAlloc), Format::pct($f->selfAlloc, $totalAlloc), Format::count($f->calls)),
-                advice: sprintf('%s allocates %s self (%s incl). Stream or reuse buffers.', $f->name, Format::bytes($f->selfAlloc), Format::bytes($f->inclAlloc)),
-                file: $f->file,
-                line: $f->line,
+                kind: Diagnostic::KIND_HTTP,
+                badge: 'HTTP',
+                title: $hg->normalizedUrl,
+                impact: sprintf('%dx · %s', $hg->count, Format::ns($hg->totalNs)),
+                summary: $isLoop
+                    ? sprintf('%d HTTP calls (%s of %s)', $hg->count, Format::pct($hg->totalNs, $duration), $timeLabel)
+                    : sprintf('Slow HTTP %s', Format::ns($hg->maxNs)),
+                advice: sprintf('%dx %s from %s (%s total, %s avg).', $hg->count, $hg->normalizedUrl, $hg->displayCaller(), Format::ns($hg->totalNs), Format::ns($hg->avgNs())),
+                file: $hg->file,
+                line: $hg->line,
                 metrics: [
-                    'Self Alloc' => Format::bytes($f->selfAlloc).' ('.Format::pct($f->selfAlloc, $totalAlloc).')',
-                    'Incl Alloc' => Format::bytes($f->inclAlloc),
-                    'Self / Incl' => Format::ns($f->selfNs).' / '.Format::ns($f->inclNs),
-                    'Calls' => Format::count($f->calls),
+                    'Requests' => Format::count($hg->count).'x',
+                    'Total HTTP' => Format::ns($hg->totalNs).' ('.Format::pct($hg->totalNs, $duration).')',
+                    'Avg / Max' => Format::ns($hg->avgNs()).' / '.Format::ns($hg->maxNs),
+                    'Caller' => $hg->displayCaller(),
                 ],
                 callPath: $this->callPathForNode($node),
-                funcId: $f->id,
+                funcId: $node?->funcId,
+                httpGroupIndex: $idx,
             );
             break;
         }
 
-        // 3. Top non-SQL CPU hotspot (userland or expensive internal)
-        $cpuDenom = $this->processes > 1 ? max(1, $this->totalMetric('time')) : $totalWall;
+        // 3. Cyclic GC pause finding
+        if ($this->gcRuns > 0 && ($this->gcNs >= 2_000_000 || ($this->gcNs / $duration) >= 0.05 || $this->gcRuns >= 3)) {
+            $gcNode = $this->hottestNodeByName('{gc}');
+            $parentNode = (null !== $gcNode && $gcNode->parentId >= 0) ? ($this->nodes[$gcNode->parentId] ?? null) : null;
+            $triggerName = null !== $parentNode ? Format::cleanFuncName($parentNode->func->name) : '{gc}';
+            $out[] = new Diagnostic(
+                kind: Diagnostic::KIND_GC,
+                badge: 'GC',
+                title: $triggerName,
+                impact: sprintf('%dx · %s', $this->gcRuns, Format::ns($this->gcNs)),
+                summary: sprintf('%d GC %s (%s of %s, %s collected)', $this->gcRuns, 1 === $this->gcRuns ? 'run' : 'runs', Format::pct($this->gcNs, $duration), $timeLabel, Format::count($this->gcCollected)),
+                advice: sprintf('GC freed %s in total.', Format::bytes($this->gcFreedBytes)),
+                file: $parentNode?->func->file ?? '',
+                line: $parentNode?->func->line ?? 0,
+                metrics: [
+                    'GC Runs' => Format::count($this->gcRuns),
+                    'GC Pause' => Format::ns($this->gcNs).' ('.Format::pct($this->gcNs, $duration).')',
+                    'Collected' => Format::count($this->gcCollected),
+                    'Freed' => Format::bytes($this->gcFreedBytes),
+                ],
+                callPath: $this->callPathForNode($gcNode),
+                funcId: $gcNode?->funcId,
+            );
+        }
+
+        // 4. PHP file compilation
+        if ($this->compileCount >= 10 && $this->compileNs >= 2_000_000 && ($this->compileNs / $duration) >= 0.05) {
+            $cmpNode = $this->hottestNodeByName('{compile}');
+            $parentNode = (null !== $cmpNode && $cmpNode->parentId >= 0) ? ($this->nodes[$cmpNode->parentId] ?? null) : null;
+            $out[] = new Diagnostic(
+                kind: Diagnostic::KIND_COMPILE,
+                badge: 'CMP',
+                title: sprintf('%d PHP files compiled', $this->compileCount),
+                impact: Format::ns($this->compileNs),
+                summary: sprintf('Compilation took %s of %s', Format::pct($this->compileNs, $duration), $timeLabel),
+                advice: sprintf('%d files compiled in %s.', $this->compileCount, Format::ns($this->compileNs)),
+                file: $parentNode?->func->file ?? '',
+                line: $parentNode?->func->line ?? 0,
+                metrics: [
+                    'Compiled' => Format::count($this->compileCount).' files',
+                    'Compile Time' => Format::ns($this->compileNs).' ('.Format::pct($this->compileNs, $duration).')',
+                    'Avg / File' => Format::ns(intdiv($this->compileNs, max(1, $this->compileCount))),
+                ],
+                callPath: $this->callPathForNode($cmpNode),
+                funcId: $cmpNode?->funcId,
+            );
+        }
+
+        // 5. Top userland memory allocator (prefers retained net memory when >= 512 KB)
+        $memPick = null;
+        foreach ($this->sortedFuncs('self_net') as $f) {
+            if ($f->internal || str_starts_with($f->name, '{main')) {
+                continue;
+            }
+            if ($f->selfNetAlloc >= 512 * 1024) {
+                $memPick = $f;
+            }
+            break;
+        }
+        if (null === $memPick) {
+            foreach ($this->sortedFuncs('self_alloc') as $f) {
+                if ($f->internal || str_starts_with($f->name, '{main')) {
+                    continue;
+                }
+                if ($f->selfAlloc >= 512 * 1024 || ($f->selfAlloc / $totalAlloc) >= 0.25) {
+                    $memPick = $f;
+                }
+                break;
+            }
+        }
+        if (null !== $memPick) {
+            $node = $this->hottestNodeForFunc($memPick->id, 'memory');
+            $netStr = Format::signedBytes($memPick->selfNetAlloc);
+            $out[] = new Diagnostic(
+                kind: Diagnostic::KIND_MEMORY,
+                badge: 'MEM',
+                title: Format::cleanFuncName($memPick->name),
+                impact: $memPick->selfNetAlloc >= 512 * 1024
+                    ? $netStr.' net'
+                    : Format::bytes($memPick->selfAlloc).' alloc',
+                summary: sprintf('%s allocated, %s net', Format::bytes($memPick->selfAlloc), $netStr),
+                advice: sprintf('%s allocated %s self (%s net retained, %s incl).', Format::cleanFuncName($memPick->name), Format::bytes($memPick->selfAlloc), $netStr, Format::bytes($memPick->inclAlloc)),
+                file: $memPick->file,
+                line: $memPick->line,
+                metrics: [
+                    'Self Alloc' => Format::bytes($memPick->selfAlloc).' ('.Format::pct($memPick->selfAlloc, $totalAlloc).')',
+                    'Self Net' => $netStr,
+                    'Incl Alloc' => Format::bytes($memPick->inclAlloc),
+                    'Calls' => Format::count($memPick->calls),
+                ],
+                callPath: $this->callPathForNode($node),
+                funcId: $memPick->id,
+            );
+        }
+
+        // 6. Function self time includes waits. CPU time is measured per request.
         foreach ($this->sortedFuncs('self_ns') as $f) {
-            if (str_starts_with($f->name, '{main')) {
+            if (str_starts_with($f->name, '{main') || $f->isEngineSynthetic()) {
                 continue;
             }
             if (str_starts_with($f->name, 'PDO')
                 || str_starts_with($f->name, 'mysqli')
                 || str_starts_with($f->name, 'SQLite3')
                 || str_starts_with($f->name, 'pg_query')
+                || str_starts_with($f->name, 'curl_')
                 || isset($coveredCallers[$f->name])
             ) {
                 continue;
             }
-            if (($f->selfNs / $cpuDenom) < 0.03) {
+            if (($f->selfNs / $duration) < 0.03) {
                 break;
             }
             $already = false;
@@ -254,18 +399,19 @@ final class Profile
                 continue;
             }
             $node = $this->hottestNodeForFunc($f->id);
+            $cleanName = Format::cleanFuncName($f->name);
             $out[] = new Diagnostic(
                 kind: Diagnostic::KIND_CPU,
-                badge: 'CPU',
-                title: $f->name,
+                badge: 'SELF',
+                title: $cleanName,
                 impact: Format::ns($f->selfNs).' self',
-                summary: sprintf('%s of %s across %s calls', Format::pct($f->selfNs, $cpuDenom), $this->processes > 1 ? 'total time' : 'wall time', Format::count($f->calls)),
-                advice: sprintf('%s spends %s self across %s calls (%s avg).', $f->name, Format::ns($f->selfNs), Format::count($f->calls), Format::ns(intdiv($f->selfNs, max(1, $f->calls)))),
+                summary: sprintf('%s of %s across %s %s', Format::pct($f->selfNs, $duration), $timeLabel, Format::count($f->calls), 1 === $f->calls ? 'call' : 'calls'),
+                advice: sprintf('%s averaged %s self per call.', $cleanName, Format::ns(intdiv($f->selfNs, max(1, $f->calls)))),
                 file: $f->file,
                 line: $f->line,
                 metrics: [
-                    'Self Time' => Format::ns($f->selfNs).' ('.Format::pct($f->selfNs, $cpuDenom).')',
-                    'Incl Time' => Format::ns($f->inclNs).' ('.Format::pct($f->inclNs, $cpuDenom).')',
+                    'Self Time' => Format::ns($f->selfNs).' ('.Format::pct($f->selfNs, $duration).')',
+                    'Incl Time' => Format::ns($f->inclNs).' ('.Format::pct($f->inclNs, $duration).')',
                     'Self Alloc' => Format::bytes($f->selfAlloc),
                     'Calls' => Format::count($f->calls),
                 ],

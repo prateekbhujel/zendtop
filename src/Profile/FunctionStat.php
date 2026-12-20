@@ -17,12 +17,14 @@ final readonly class FunctionStat
         public int $inclNs,
         public int $selfAlloc,
         public int $inclAlloc,
+        public int $selfNetAlloc = 0,
+        public int $inclNetAlloc = 0,
     ) {}
 
     public function shortLocation(): string
     {
         if ($this->internal || '' === $this->file) {
-            return '[internal]';
+            return '' !== $this->file ? $this->file : '[internal]';
         }
 
         return basename($this->file).($this->line > 0 ? ':'.$this->line : '');
@@ -34,5 +36,10 @@ final readonly class FunctionStat
             || str_contains($this->file, '\\vendor\\')
             || str_contains($this->file, '/wp-includes/')
             || str_contains($this->file, '\\wp-includes\\');
+    }
+
+    public function isEngineSynthetic(): bool
+    {
+        return '{gc}' === $this->name || '{compile}' === $this->name;
     }
 }

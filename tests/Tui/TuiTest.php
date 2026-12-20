@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace ZendTop\Tests\Tui;
 
 use ZendTop\Profile\ProfileDiff;
+use ZendTop\Profile\ProfileLoader;
 use ZendTop\Terminal\WindowsTerminalDriver;
 use ZendTop\Tests\TestCase;
 use ZendTop\Tui\Ansi;
@@ -13,6 +14,7 @@ use ZendTop\Tui\AppState;
 use ZendTop\Tui\DashboardRenderer;
 use ZendTop\Tui\FlamegraphLayout;
 use ZendTop\Tui\WatchApp;
+use ZendTop\Tui\WatchEntry;
 
 final class TuiTest extends TestCase
 {
@@ -78,6 +80,12 @@ final class TuiTest extends TestCase
         $this->assertStringContainsString("\e[?2026l", $tooSmall);
         $this->assertStringContainsString("\e[J", $tooSmall);
 
+        $app = new App(self::dummyDriver());
+        $app->handleKey($state, 'end', 65, 18);
+        $app->handleKey($state, 'down', 65, 18);
+        $this->assertSame(0, $state->diffCursor);
+        $this->assertFalse($app->handleKey($state, 'q', 65, 18));
+
         foreach ([AppState::TAB_OVERVIEW, AppState::TAB_FLAME, AppState::TAB_SQL, AppState::TAB_DIFF] as $tab) {
             $state->tab = $tab;
             $f80 = DashboardRenderer::renderFrame($state, 80, 22);
@@ -133,16 +141,243 @@ final class TuiTest extends TestCase
         $df80 = Ansi::strip(DashboardRenderer::renderFrame($state, 80, 24));
         $wa80 = Ansi::strip($bulkWatch->renderFrame(80, 24));
 
-        $this->assertStringContainsString('Executed 300x', $ov80);
-        $this->assertStringContainsString('Quit', $ov80);
-        $this->assertStringContainsString('Quit', $fl80);
-        $this->assertStringContainsString('N+1 loop:', $sq80);
-        $this->assertStringContainsString('Quit', $sq80);
+        $this->assertStringContainsString('300x', $ov80);
+        $this->assertStringContainsString('quit', $ov80);
+        $this->assertStringContainsString('quit', $fl80);
+        $this->assertStringContainsString('N+1 loop', $sq80);
+        $this->assertStringContainsString('quit', $sq80);
         $this->assertStringContainsString('Alloc Δ', $df80);
-        $this->assertStringContainsString('Quit', $df80);
+        $this->assertStringContainsString('quit', $df80);
         $this->assertStringContainsString('Issues', $wa80);
         $this->assertStringContainsString('N+1(2)', $wa80);
-        $this->assertStringContainsString('Quit', $wa80);
+        $this->assertStringContainsString('quit', $wa80);
+    }
+
+    public function testCompactOverviewKeepsUnitsOnLargeSignedValues(): void
+    {
+        $p = ProfileLoader::fromJson(json_encode([
+            'version' => 1,
+            'meta' => ['sql_dropped' => 2, 'http_dropped' => 3],
+            'funcs' => [
+                ['id' => 1, 'name' => 'fill', 'calls' => 101000, 'self_net_alloc' => 110 * 1024 ** 2],
+                ['id' => 2, 'name' => 'clear', 'calls' => 1000000000, 'self_net_alloc' => -(1024 ** 3)],
+            ],
+        ], \JSON_THROW_ON_ERROR));
+        $state = new AppState($p, null, 'test');
+        $state->sortBy = 'self_net';
+        $frame = Ansi::strip(DashboardRenderer::renderFrame($state, 80, 22));
+        foreach (['101.0k', '+110.0M', '-1.0G', '1.0B', '5 dropped'] as $text) {
+            $this->assertStringContainsString($text, $frame);
+        }
+    }
+
+    public function testSelfNetSortAndHttpDiagnosticJumpToIoTab(): void
+    {
+        $httpEvents = [];
+        for ($i = 1; $i <= 4; $i++) {
+            $httpEvents[] = new \ZendTop\Profile\HttpEvent(
+                url: 'https://api.example.com/v1/orders/'.$i,
+                ns: 2_000_000,
+                alloc: 1024,
+                caller: 'OrderSync::fetch',
+                file: __FILE__,
+                line: __LINE__,
+                startNs: $i * 2_000_000,
+            );
+        }
+        $sqlEvents = [
+            new \ZendTop\Profile\SqlEvent(
+                sql: 'SELECT id FROM orders WHERE id = 1',
+                ns: 500_000,
+                alloc: 256,
+                caller: 'OrderSync::fetch',
+                file: __FILE__,
+                line: __LINE__,
+                startNs: 100_000,
+            ),
+        ];
+        $fn = new \ZendTop\Profile\FunctionStat(1, 'OrderSync::fetch', __FILE__, __LINE__, false, 1, 1_000_000, 9_500_000, 1_048_576, 1_048_576, 786_432, 786_432);
+        $node = new \ZendTop\Profile\CallNode(0, -1, 1, $fn, 1, 1_000_000, 9_500_000, 1_048_576, 1_048_576, 786_432, 786_432);
+
+        $profile = new \ZendTop\Profile\Profile(
+            sourcePath: '/tmp/http-test.ztp',
+            phpVersion: PHP_VERSION,
+            sapi: 'cli',
+            script: '/app/sync.php',
+            startedAt: time(),
+            wallNs: 12_000_000,
+            peakMemBytes: 4_194_304,
+            totalCalls: 40,
+            totalSql: 1,
+            totalSqlNs: 500_000,
+            sqlDropped: 0,
+            funcs: [1 => $fn],
+            nodes: [0 => $node],
+            roots: [$node],
+            sqlEvents: $sqlEvents,
+            cpuNs: 3_000_000,
+            gcRuns: 2,
+            gcCollected: 120,
+            gcNs: 1_500_000,
+            gcFreedBytes: 262_144,
+            compileCount: 12,
+            compileNs: 800_000,
+            totalHttp: 4,
+            totalHttpNs: 8_000_000,
+            httpDropped: 0,
+            httpEvents: $httpEvents,
+        );
+
+        $state = new AppState($profile);
+        $app = new App(self::dummyDriver());
+
+        // Cycle sort until self_net and verify Net column renders
+        while ('self_net' !== $state->sortBy) {
+            $app->handleKey($state, 's', 120, 32);
+        }
+        $ov = Ansi::strip(DashboardRenderer::renderFrame($state, 120, 32));
+        $this->assertStringContainsString('Net Mem', $ov);
+        $this->assertStringContainsString('http 8.00ms (4)', $ov);
+        $this->assertStringContainsString('gc 1.50ms (2)', $ov);
+        $this->assertStringContainsString('cmp 800.0us (12)', $ov);
+        $this->assertStringContainsString('1-3 tabs', $ov);
+
+        // Diagnostic 0 is the HTTP N+1 loop -> Enter jumps to Tab 3 pointing at index 1 (after 1 SQL group)
+        $state->overviewCursor = 0;
+        $app->handleKey($state, 'enter', 120, 32);
+        $this->assertSame(AppState::TAB_SQL, $state->tab);
+        $this->assertSame(1, $state->sqlCursor);
+
+        $ioFrame = Ansi::strip(DashboardRenderer::renderFrame($state, 120, 32));
+        $this->assertStringContainsString('HTTP Details', $ioFrame);
+        $this->assertStringContainsString('LOOP', $ioFrame);
+        $this->assertStringContainsString('https://api.example.com/v1/orders/{id}', $ioFrame);
+        $state->searchQuery = 'missing';
+        $filtered = Ansi::strip(DashboardRenderer::renderFrame($state, 80, 22));
+        $this->assertStringContainsString('No matches.', $filtered);
+        $this->assertStringNotContainsString('No SQL or HTTP calls captured.', $filtered);
+    }
+
+    public function testAllFindingsAreVisibleAndGcOpensInTimeModeAfterMemory(): void
+    {
+        $sql = [];
+        foreach (['customers', 'orders', 'products'] as $table) {
+            $sql[] = ['sql' => "SELECT id FROM $table", 'ns' => 11_000_000];
+        }
+        $profile = ProfileLoader::fromJson(json_encode([
+            'version' => 1,
+            'meta' => ['wall_ns' => 100_000_000, 'gc_runs' => 3, 'gc_ns' => 5_000_000, 'compile_count' => 12, 'compile_ns' => 8_000_000],
+            'funcs' => [
+                ['id' => 1, 'name' => 'reserveStock', 'self_alloc' => 1_000_000],
+                ['id' => 2, 'name' => '{gc}', 'internal' => true],
+            ],
+            'nodes' => [
+                ['id' => 0, 'parent' => -1, 'func' => 1, 'incl_alloc' => 1_000_000, 'incl_ns' => 100_000_000],
+                ['id' => 1, 'parent' => 0, 'func' => 2, 'incl_ns' => 5_000_000],
+            ],
+            'sql' => $sql,
+            'http' => array_fill(0, 3, ['url' => 'https://example.org/orders/1', 'ns' => 500_000]),
+        ], \JSON_THROW_ON_ERROR));
+        $app = new App(self::dummyDriver());
+        $state = new AppState($profile);
+        $state->overviewCursor = 6;
+        $frame = Ansi::strip(DashboardRenderer::renderFrame($state, 80, 22));
+        $this->assertStringContainsString('▌ MEM  reserveStock', $frame);
+        $app->handleKey($state, 'enter', 80, 22);
+        $this->assertSame('memory', $state->metricMode);
+        foreach (['1', 'up', 'up', 'enter'] as $key) {
+            $app->handleKey($state, $key, 80, 22);
+        }
+        $this->assertSame('time', $state->metricMode);
+        $this->assertStringContainsString('{gc} 100%', Ansi::strip(DashboardRenderer::renderFrame($state, 80, 22)));
+    }
+
+    public function testFlameKeyboardReachesLastVisibleFrame(): void
+    {
+        $data = ['version' => 1];
+        for ($i = 0; $i < 24; $i++) {
+            $data['funcs'][] = ['id' => $i, 'name' => "depth$i"];
+            $data['nodes'][] = ['id' => $i, 'parent' => $i - 1, 'func' => $i, 'incl_ns' => 1000];
+        }
+        $state = new AppState(ProfileLoader::fromJson(json_encode($data, \JSON_THROW_ON_ERROR)), initialTab: AppState::TAB_FLAME);
+        $app = new App(self::dummyDriver());
+        foreach ([[80, 22], [120, 32]] as [$cols, $rows]) {
+            $depth = \count(DashboardRenderer::flameLayout($state, $cols, $rows));
+            for ($i = 0; $i < $depth; $i++) {
+                $app->handleKey($state, 'down', $cols, $rows);
+            }
+            $frame = Ansi::strip(DashboardRenderer::renderFrame($state, $cols, $rows));
+            $this->assertSame($depth, preg_match_all('/ depth\d+ 100% /', $frame));
+            $this->assertStringContainsString('▸ depth'.($depth - 1), $frame);
+        }
+    }
+
+    public function testCompactDiffAndWatchIncludeGcAndHttp(): void
+    {
+        $before = ProfileLoader::fromJson('{"version":1}');
+        $after = ProfileLoader::fromJson(json_encode([
+            'version' => 1,
+            'meta' => ['wall_ns' => 10_000_000, 'gc_runs' => 2, 'gc_ns' => 1_500_000, 'total_http_ns' => 6_000_000],
+            'http' => array_fill(0, 3, ['url' => 'https://example.org/orders/1', 'ns' => 2_000_000]),
+        ], \JSON_THROW_ON_ERROR));
+        $state = new AppState($after, ProfileDiff::compare($before, $after));
+        $frame = Ansi::strip(DashboardRenderer::renderFrame($state, 80, 22));
+        $this->assertStringContainsString('1-4 tabs', $frame);
+        $this->assertStringContainsString('loops 0 → 1', $frame);
+        $this->assertMatchesRegularExpression('/GC Runs +0 .*? 2 /', $frame);
+        $this->assertMatchesRegularExpression('/GC Time +0ns .*? 1\.50ms /', $frame);
+        $this->assertMatchesRegularExpression('/HTTP Calls +0 .*? 3 /', $frame);
+        $this->assertMatchesRegularExpression('/HTTP Time +0ns .*? 6\.00ms /', $frame);
+        $this->assertStringNotContainsString('10000.00x slower', $frame);
+        $watch = new WatchApp(self::dummyDriver(), $this->tmpDir(), 'watch', '.', '');
+        $watch->profiles[] = WatchEntry::fromProfile($after);
+        $this->assertStringContainsString('Loop(1)', Ansi::strip($watch->renderFrame(80, 22)));
+    }
+
+    public function testHtmlExportReportsBothFallbackAndFailure(): void
+    {
+        $state = new AppState(ProfileLoader::fromJson('{"version":1}'));
+        $app = new App(self::dummyDriver());
+        $cwd = getcwd();
+        $fallback = sys_get_temp_dir().\DIRECTORY_SEPARATOR.'zendtop-flamegraph-'.getmypid().'.html';
+        $this->assertFalse(file_exists($fallback));
+        try {
+            chdir($this->tmpDir());
+            mkdir('zendtop-flamegraph.html');
+            $app->handleKey($state, 'e', 80, 22);
+            $this->assertFileExists($fallback);
+            $this->assertStringContainsString($fallback, $state->flashMessage);
+            unlink($fallback);
+            mkdir($fallback);
+            $app->handleKey($state, 'e', 80, 22);
+            $frame = Ansi::strip(DashboardRenderer::renderFrame($state, 80, 22));
+            $this->assertStringContainsString('Cannot write HTML', $frame);
+            $this->assertStringNotContainsString('✓', $frame);
+        } finally {
+            chdir($cwd);
+            if (is_dir($fallback)) {
+                rmdir($fallback);
+            } elseif (is_file($fallback)) {
+                unlink($fallback);
+            }
+        }
+    }
+
+    public function testWatchRetriesIncompleteCopiesWhenTheyChange(): void
+    {
+        $dir = $this->tmpDir();
+        $watch = new WatchApp(self::dummyDriver(), $dir, 'watch', $dir, '');
+        $file = $dir.'/copy.ztp';
+        file_put_contents($file, '{');
+        $this->assertSame(0, $watch->pollDirectory());
+        $this->assertSame('Cannot read copy.ztp', $watch->flashMessage);
+        $watch->handleKey('j');
+        $this->assertSame(0, $watch->pollDirectory());
+        $this->assertNull($watch->flashMessage);
+        file_put_contents($file, '{"version":1}');
+        $this->assertSame(1, $watch->pollDirectory());
+        $this->assertSame(0, $watch->pollDirectory());
+        $this->assertCount(1, $watch->profiles);
     }
 
     public function testWatchAppPrunesDeletedSeenFiles(): void

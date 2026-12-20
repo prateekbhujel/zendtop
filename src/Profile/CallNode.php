@@ -19,6 +19,8 @@ final class CallNode
         public readonly int $inclNs,
         public readonly int $selfAlloc,
         public readonly int $inclAlloc,
+        public readonly int $selfNetAlloc = 0,
+        public readonly int $inclNetAlloc = 0,
     ) {}
 
     public function metric(string $mode): int

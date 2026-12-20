@@ -5,85 +5,229 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>zendtop · demo_slow.php</title>
 <style>
-  :root { --bg:#0d1117; --panel:#161b22; --border:#30363d; --fg:#e6edf3; --muted:#8b949e; --accent:#ff9233; --red:#da3633; --teal:#2dd4bf; }
+  :root {
+    --bg:#131315; --panel:#1a1a1d; --surface:#222226; --border:#333339;
+    --fg:#e4e2dc; --fg-bright:#f5f3ed; --muted:#94928c; --subtle:#6a6864;
+    --copper:#e08e4a; --teal:#60aea8; --http:#74a4ca; --plum:#ae88c8;
+    --ochre:#d6aa56; --red:#de625c; --green:#74b884; --vendor:#3d3d43;
+  }
+  [data-theme="light"] {
+    --bg:#f6f5f0; --panel:#ffffff; --surface:#efede6; --border:#dcd9cf;
+    --fg:#242320; --fg-bright:#12110f; --muted:#68655e; --subtle:#939087;
+    --copper:#b85c22; --teal:#247872; --http:#2b6896; --plum:#784a96;
+    --ochre:#966d18; --red:#c43c36; --green:#2e7d46; --vendor:#d8d5cc;
+  }
   * { box-sizing:border-box; margin:0; padding:0; }
-  body { background:var(--bg); color:var(--fg); font:13px/1.45 ui-monospace, SFMono-Regular, Menlo, Monaco, monospace; padding:18px; }
-  header { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:12px; background:var(--panel); border:1px solid var(--border); border-radius:10px; padding:12px 16px; margin-bottom:14px; }
-  .brand { font-weight:700; color:var(--accent); font-size:15px; }
-  .kpis { display:flex; flex-wrap:wrap; gap:14px; color:var(--muted); }
-  .kpis b { color:var(--fg); }
-  .badge-red { background:var(--red); color:#fff; padding:2px 8px; border-radius:999px; font-weight:700; }
-  .toolbar { display:flex; flex-wrap:wrap; gap:8px; margin-bottom:12px; align-items:center; }
-  button, input { background:var(--panel); color:var(--fg); border:1px solid var(--border); border-radius:6px; padding:6px 10px; font:inherit; }
+  body {
+    background:var(--bg); color:var(--fg);
+    font:13px/1.5 ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    padding:16px 20px 32px; max-width:1440px; margin:0 auto;
+  }
+  header {
+    display:flex; flex-wrap:wrap; align-items:baseline; justify-content:space-between;
+    gap:10px 18px; padding-bottom:10px; border-bottom:1px solid var(--border);
+  }
+  .brand-row { display:flex; flex-wrap:wrap; align-items:baseline; gap:4px 10px; max-width:100%; }
+  .brand { font-weight:700; color:var(--copper); font-size:14px; letter-spacing:0.02em; }
+  .script { color:var(--fg-bright); font-weight:600; }
+  .php-ver { color:var(--muted); font-size:12px; }
+  .stats { display:flex; flex-wrap:wrap; gap:6px 14px; font-size:12px; color:var(--muted); }
+  .stats b { color:var(--fg-bright); font-weight:600; }
+  .stat-red { color:var(--red); font-weight:700; }
+  .anatomy { margin:12px 0 14px; }
+  .anatomy-bar { display:flex; height:8px; border-radius:2px; overflow:hidden; background:var(--surface); gap:1px; }
+  .anatomy-legend { display:flex; flex-wrap:wrap; gap:8px 16px; margin-top:6px; font-size:12px; color:var(--muted); }
+  .dot { display:inline-block; width:8px; height:8px; border-radius:1px; margin-right:5px; vertical-align:middle; }
+  .toolbar { display:flex; flex-wrap:wrap; gap:8px; margin-bottom:10px; align-items:center; }
+  button, input {
+    background:var(--panel); color:var(--fg); border:1px solid var(--border);
+    border-radius:4px; padding:5px 10px; font:inherit; font-size:12px;
+  }
   button { cursor:pointer; }
-  button.active { background:#2f81f7; border-color:#2f81f7; color:#fff; font-weight:700; }
-  input { min-width:240px; }
-  #chart { background:var(--panel); border:1px solid var(--border); border-radius:10px; padding:12px; overflow-x:auto; min-height:260px; }
-  #details { margin-top:10px; background:var(--panel); border:1px solid var(--border); border-radius:8px; padding:10px 14px; color:var(--muted); }
-  #details b { color:#facc15; }
-  table { width:100%; border-collapse:collapse; margin-top:14px; background:var(--panel); border:1px solid var(--border); border-radius:10px; overflow:hidden; }
-  th, td { text-align:left; padding:8px 10px; border-bottom:1px solid var(--border); }
-  th { color:var(--teal); background:#11161d; }
-  .sev-n\+1 { background:var(--red); color:#fff; padding:2px 6px; border-radius:4px; font-weight:700; }
-  .sev-dup { background:#facc15; color:#111; padding:2px 6px; border-radius:4px; font-weight:700; }
-  .sev-slow { background:#f59e0b; color:#111; padding:2px 6px; border-radius:4px; font-weight:700; }
-  .sev-ok { background:#163026; color:#34d399; padding:2px 6px; border-radius:4px; }
+  button:hover { border-color:var(--copper); }
+  button.active { background:var(--copper); border-color:var(--copper); color:#131315; font-weight:700; }
+  input { min-width:220px; }
+  .spacer { flex:1; }
+  .crumbs { font-size:12px; color:var(--muted); margin-bottom:8px; }
+  .crumbs a { color:var(--copper); text-decoration:none; cursor:pointer; }
+  .crumbs a:hover { text-decoration:underline; }
+  #chart {
+    background:var(--panel); border:1px solid var(--border); border-radius:4px;
+    padding:10px; overflow-x:auto; min-height:220px;
+  }
+  #details {
+    margin-top:8px; background:var(--panel); border:1px solid var(--border);
+    border-radius:4px; padding:8px 12px; color:var(--muted); font-size:12px;
+  }
+  #details b { color:var(--fg-bright); }
+  .section-title {
+    margin:20px 0 8px; font-size:12px; font-weight:700; color:var(--muted);
+    text-transform:uppercase; letter-spacing:0.06em;
+    border-bottom:1px solid var(--border); padding-bottom:4px;
+    display:flex; justify-content:space-between;
+  }
+  .wf-wrap {
+    background:var(--panel); border:1px solid var(--border); border-radius:4px;
+    padding:10px 12px; max-height:320px; overflow-y:auto;
+  }
+  .wf-row { display:grid; grid-template-columns:56px 140px 1fr 70px; gap:8px; align-items:center; padding:3px 0; font-size:12px; border-bottom:1px solid var(--surface); }
+  .wf-row:last-child { border-bottom:none; }
+  .wf-track { position:relative; height:12px; background:var(--surface); border-radius:2px; overflow:hidden; }
+  .wf-bar { position:absolute; top:1px; bottom:1px; min-width:2px; border-radius:1px; }
+  .wf-loc { color:var(--muted); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .wf-dur { text-align:right; color:var(--fg); }
+  table { width:100%; border-collapse:collapse; background:var(--panel); border:1px solid var(--border); border-radius:4px; overflow:hidden; font-size:12px; }
+  th, td { text-align:left; padding:7px 10px; border-bottom:1px solid var(--border); vertical-align:top; }
+  th { color:var(--muted); background:var(--surface); font-weight:600; }
+  td.num, th.num { text-align:right; white-space:nowrap; }
+  td.loc { color:var(--teal); white-space:nowrap; }
+  td.loc-http { color:var(--http); white-space:nowrap; }
+  td.stmt { word-break:break-word; color:var(--fg); }
+  .flag { font-weight:700; white-space:nowrap; }
+  .flag-n1 { color:var(--red); }
+  .flag-slow { color:var(--ochre); }
+  .flag-dup { color:var(--plum); }
+  .flag-ok { color:var(--green); }
+  .flag-http { color:var(--http); }
+  .frame, summary { cursor:pointer; }
+  .script, .crumbs, #details, .wf-label { overflow-wrap:anywhere; }
+  .wf-label { padding:4px 0 8px; color:var(--muted); }
+  #io-wrap { overflow-x:auto; }
+  .section-title { flex-wrap:wrap; gap:4px 12px; }
+  @media (max-width:680px) {
+    body { padding:12px; }
+    .wf-row { grid-template-columns:34px minmax(0, 1fr) minmax(60px, 1fr) 62px; gap:5px; }
+    .wf-wrap { padding:6px; }
+    thead { display:none; }
+    tr { display:flex; flex-wrap:wrap; padding:6px; border-bottom:1px solid var(--border); }
+    td { border:0; padding:2px 5px; }
+    td:nth-child(4)::before { content:"avg "; color:var(--muted); }
+    td.loc, td.loc-http, td.stmt { white-space:normal; overflow-wrap:anywhere; width:100%; }
+    input { min-width:0; flex:1 1 140px; }
+    .spacer { display:none; }
+  }
   .frame { cursor:pointer; }
-  .frame:hover rect { stroke:#facc15; stroke-width:1.5; }
+  .frame:hover rect { stroke:var(--copper); stroke-width:1.4; }
 </style>
 </head>
 <body>
 <header>
-  <div><span class="brand">⚡ zendtop</span> &nbsp; <span>zendtop · demo_slow.php</span></div>
-  <div class="kpis">
-    <span>Wall <b>12.87ms</b></span>
-    <span>Peak <b>8.04 MB</b></span>
-    <span>Calls <b>7,215</b></span>
-    <span>SQL <b>607</b></span>
-    <span class="badge-red">N+1: 2</span>
+  <div class="brand-row">
+    <span class="brand">zendtop</span>
+    <span class="script">demo_slow.php</span>
+    <span class="php-ver">PHP 8.4.27</span>
+  </div>
+  <div class="stats">
+    <span>wall <b>13.29ms</b></span>
+<span>cpu <b>13.29ms</b></span>
+    <span>peak <b>8.02 MB</b></span>
+    <span>calls <b>7,216</b></span>
+<span>sql <b>607</b> (5.12ms)</span>
+
+
+<span>compile <b>1</b> (123.0us)</span>
+<span class="stat-red">2 N+1</span>
+
+
   </div>
 </header>
+
+<div class="anatomy" id="anatomy"></div>
+
 <div class="toolbar">
   <button id="btn-time" class="active">Time Flamegraph</button>
   <button id="btn-mem">Memory Flamegraph</button>
+  <button id="btn-vendor" class="active">Dim vendor</button>
   <button id="btn-reset">Reset Zoom</button>
-  <input id="search" type="search" placeholder="Filter function name...">
+  <input id="search" type="search" aria-label="Find a function" placeholder="Find a function">
+  <span class="spacer"></span>
+  <button id="btn-theme">Light / Dark</button>
 </div>
+
+<div class="crumbs" id="crumbs"></div>
 <div id="chart"></div>
-<div id="details">Hover or click any frame to zoom.</div>
-<div id="sql-wrap"></div>
+<div id="details">Hover for details. Click to zoom.</div>
+<div id="waterfall-wrap"></div>
+<div id="io-wrap"></div>
+
 <script>
-const DATA = {"meta":{"script":"demo_slow.php","php":"8.4.27","wallNs":12872625,"peakMem":8426048,"calls":7215,"sql":607,"sqlNs":4895917,"nPlusOne":2},"nodes":[{"id":0,"parent":-1,"name":"{main:demo_slow.php}","loc":"demo_slow.php:1","internal":false,"calls":1,"selfNs":31416,"inclNs":12694083,"selfAlloc":136,"inclAlloc":7184912},{"id":1,"parent":0,"name":"OrderDatabase::bootstrap","loc":"demo_slow.php:13","internal":false,"calls":1,"selfNs":292040,"inclNs":832542,"selfAlloc":490336,"inclAlloc":490336},{"id":2,"parent":1,"name":"PDO::exec","loc":"[internal]","internal":true,"calls":6,"selfNs":540502,"inclNs":540502,"selfAlloc":0,"inclAlloc":0},{"id":3,"parent":0,"name":"CustomerRepository::__construct","loc":"demo_slow.php:47","internal":false,"calls":1,"selfNs":875,"inclNs":875,"selfAlloc":0,"inclAlloc":0},{"id":4,"parent":0,"name":"OrderItemRepository::__construct","loc":"demo_slow.php:60","internal":false,"calls":1,"selfNs":41,"inclNs":41,"selfAlloc":0,"inclAlloc":0},{"id":5,"parent":0,"name":"OrderDashboardService::__construct","loc":"demo_slow.php:143","internal":false,"calls":1,"selfNs":167,"inclNs":167,"selfAlloc":0,"inclAlloc":0},{"id":6,"parent":0,"name":"OrderDashboardService::build","loc":"demo_slow.php:151","internal":false,"calls":1,"selfNs":231698,"inclNs":11829042,"selfAlloc":148984,"inclAlloc":6694440},{"id":7,"parent":6,"name":"PDO::query","loc":"[internal]","internal":true,"calls":1,"selfNs":5583,"inclNs":5583,"selfAlloc":648,"inclAlloc":648},{"id":8,"parent":6,"name":"CustomerRepository::findById","loc":"demo_slow.php:49","internal":false,"calls":300,"selfNs":480961,"inclNs":577792,"selfAlloc":274080,"inclAlloc":485376},{"id":9,"parent":8,"name":"PDOStatement::execute","loc":"[internal]","internal":true,"calls":300,"selfNs":96831,"inclNs":96831,"selfAlloc":211296,"inclAlloc":211296},{"id":10,"parent":6,"name":"OrderItemRepository::findForOrder","loc":"demo_slow.php:62","internal":false,"calls":300,"selfNs":4850967,"inclNs":9103968,"selfAlloc":696000,"inclAlloc":911712},{"id":11,"parent":10,"name":"PDOStatement::execute","loc":"[internal]","internal":true,"calls":300,"selfNs":4253001,"inclNs":4253001,"selfAlloc":215712,"inclAlloc":215712},{"id":12,"parent":6,"name":"PriceCalculator::computeOrderSummary","loc":"demo_slow.php:73","internal":false,"calls":300,"selfNs":212406,"inclNs":847501,"selfAlloc":0,"inclAlloc":892800},{"id":13,"parent":12,"name":"PriceCalculator::lineTotal","loc":"demo_slow.php:97","internal":false,"calls":1200,"selfNs":63297,"inclNs":63297,"selfAlloc":0,"inclAlloc":0},{"id":14,"parent":12,"name":"PriceCalculator::formatLineLabel","loc":"demo_slow.php:107","internal":false,"calls":1200,"selfNs":201004,"inclNs":571798,"selfAlloc":115200,"inclAlloc":892800},{"id":15,"parent":14,"name":"json_encode","loc":"[internal]","internal":true,"calls":1200,"selfNs":97479,"inclNs":97479,"selfAlloc":115200,"inclAlloc":115200},{"id":16,"parent":14,"name":"json_decode","loc":"[internal]","internal":true,"calls":1200,"selfNs":273315,"inclNs":273315,"selfAlloc":662400,"inclAlloc":662400},{"id":17,"parent":6,"name":"ReportSerializer::renderDashboard","loc":"demo_slow.php:118","internal":false,"calls":1,"selfNs":496845,"inclNs":1062500,"selfAlloc":3642600,"inclAlloc":4254920},{"id":18,"parent":17,"name":"json_encode","loc":"[internal]","internal":true,"calls":301,"selfNs":121116,"inclNs":121116,"selfAlloc":151040,"inclAlloc":151040},{"id":19,"parent":17,"name":"ReportSerializer::formatRow","loc":"demo_slow.php:132","internal":false,"calls":300,"selfNs":252538,"inclNs":444539,"selfAlloc":124800,"inclAlloc":461280},{"id":20,"parent":19,"name":"json_decode","loc":"[internal]","internal":true,"calls":300,"selfNs":192001,"inclNs":192001,"selfAlloc":336480,"inclAlloc":336480}],"sql":[{"severity":"n+1","count":300,"totalNs":4253001,"avgNs":14176,"callsite":"OrderItemRepository::findForOrder (demo_slow.php:65)","sql":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?"},{"severity":"n+1","count":300,"totalNs":96831,"avgNs":322,"callsite":"CustomerRepository::findById (demo_slow.php:52)","sql":"SELECT id, name, tier, country FROM customers WHERE id = ?"},{"severity":"ok","count":1,"totalNs":326167,"avgNs":326167,"callsite":"OrderDatabase::bootstrap (demo_slow.php:38)","sql":"INSERT INTO order_items (order_id, sku, qty, price_cents) VALUES (?, ?, ?, ?), ...,(?, ?, ... [truncated]"},{"severity":"ok","count":1,"totalNs":86750,"avgNs":86750,"callsite":"OrderDatabase::bootstrap (demo_slow.php:37)","sql":"INSERT INTO orders (id, customer_id, total_cents, status) VALUES (?, ?, ?, ?), ..."},{"severity":"ok","count":1,"totalNs":79042,"avgNs":79042,"callsite":"OrderDatabase::bootstrap (demo_slow.php:17)","sql":"CREATE TABLE customers (id INTEGER PRIMARY KEY, name TEXT, tier TEXT, country TEXT)"},{"severity":"ok","count":1,"totalNs":19459,"avgNs":19459,"callsite":"OrderDatabase::bootstrap (demo_slow.php:26)","sql":"INSERT INTO customers (id, name, tier, country) VALUES (?, ?, ?, ?), ..."},{"severity":"ok","count":1,"totalNs":15250,"avgNs":15250,"callsite":"OrderDatabase::bootstrap (demo_slow.php:18)","sql":"CREATE TABLE orders (id INTEGER PRIMARY KEY, customer_id INTEGER, total_cents INTEGER, status TEXT)"},{"severity":"ok","count":1,"totalNs":13834,"avgNs":13834,"callsite":"OrderDatabase::bootstrap (demo_slow.php:19)","sql":"CREATE TABLE order_items (id INTEGER PRIMARY KEY, order_id INTEGER, sku TEXT, qty INTEGER, price_cents INTEGER)"},{"severity":"ok","count":1,"totalNs":5583,"avgNs":5583,"callsite":"OrderDashboardService::build (demo_slow.php:153)","sql":"SELECT id, customer_id, total_cents, status FROM orders ORDER BY id"}]};
+const DATA = {"meta":{"script":"demo_slow.php","php":"8.4.27","wallNs":13287625,"durationNs":13287625,"cpuNs":13287292,"peakMem":8409520,"calls":7216,"sql":607,"sqlNs":5121811,"http":0,"httpNs":0,"gcRuns":0,"gcNs":0,"gcCollected":0,"gcFreed":0,"compileCount":1,"compileNs":123000,"timelineTotal":607},"nodes":[{"id":0,"parent":-1,"name":"{compile}","short":"{compile}","loc":"[zend]","internal":true,"vendor":false,"calls":1,"selfNs":123000,"inclNs":123000,"selfAlloc":40328,"inclAlloc":40328,"selfNet":40328},{"id":1,"parent":-1,"name":"{main}","short":"{main}","loc":"demo_slow.php:1","internal":false,"vendor":false,"calls":1,"selfNs":55624,"inclNs":13104708,"selfAlloc":136,"inclAlloc":7184912,"selfNet":-857464},{"id":2,"parent":1,"name":"OrderDatabase::bootstrap","short":"OrderDatabase::bootstrap","loc":"demo_slow.php:13","internal":false,"vendor":false,"calls":1,"selfNs":297124,"inclNs":824959,"selfAlloc":490336,"inclAlloc":490336,"selfNet":453472},{"id":3,"parent":2,"name":"PDO::exec","short":"PDO::exec","loc":"[internal]","internal":true,"vendor":false,"calls":6,"selfNs":527835,"inclNs":527835,"selfAlloc":0,"inclAlloc":0,"selfNet":0},{"id":4,"parent":1,"name":"CustomerRepository::__construct","short":"CustomerRepository::__construct","loc":"demo_slow.php:47","internal":false,"vendor":false,"calls":1,"selfNs":1042,"inclNs":1042,"selfAlloc":0,"inclAlloc":0,"selfNet":0},{"id":5,"parent":1,"name":"OrderItemRepository::__construct","short":"OrderItemRepository::__construct","loc":"demo_slow.php:60","internal":false,"vendor":false,"calls":1,"selfNs":41,"inclNs":41,"selfAlloc":0,"inclAlloc":0,"selfNet":0},{"id":6,"parent":1,"name":"OrderDashboardService::__construct","short":"OrderDashboardService::__construct","loc":"demo_slow.php:143","internal":false,"vendor":false,"calls":1,"selfNs":208,"inclNs":208,"selfAlloc":0,"inclAlloc":0,"selfNet":0},{"id":7,"parent":1,"name":"OrderDashboardService::build","short":"OrderDashboardService::build","loc":"demo_slow.php:151","internal":false,"vendor":false,"calls":1,"selfNs":235338,"inclNs":12222834,"selfAlloc":148984,"inclAlloc":6694440,"selfNet":-5391256},{"id":8,"parent":7,"name":"PDO::query","short":"PDO::query","loc":"[internal]","internal":true,"vendor":false,"calls":1,"selfNs":5833,"inclNs":5833,"selfAlloc":648,"inclAlloc":648,"selfNet":648},{"id":9,"parent":7,"name":"CustomerRepository::findById","short":"CustomerRepository::findById","loc":"demo_slow.php:49","internal":false,"vendor":false,"calls":300,"selfNs":504901,"inclNs":599875,"selfAlloc":274080,"inclAlloc":485376,"selfNet":274080},{"id":10,"parent":9,"name":"PDOStatement::execute","short":"PDOStatement::execute","loc":"[internal]","internal":true,"vendor":false,"calls":300,"selfNs":94974,"inclNs":94974,"selfAlloc":211296,"inclAlloc":211296,"selfNet":211296},{"id":11,"parent":7,"name":"OrderItemRepository::findForOrder","short":"OrderItemRepository::findForOrder","loc":"demo_slow.php:62","internal":false,"vendor":false,"calls":300,"selfNs":4978118,"inclNs":9471287,"selfAlloc":696000,"inclAlloc":911712,"selfNet":696000},{"id":12,"parent":11,"name":"PDOStatement::execute","short":"PDOStatement::execute","loc":"[internal]","internal":true,"vendor":false,"calls":300,"selfNs":4493169,"inclNs":4493169,"selfAlloc":215712,"inclAlloc":215712,"selfNet":215712},{"id":13,"parent":7,"name":"PriceCalculator::computeOrderSummary","short":"PriceCalculator::computeOrderSummary","loc":"demo_slow.php:73","internal":false,"vendor":false,"calls":300,"selfNs":202366,"inclNs":871084,"selfAlloc":0,"inclAlloc":892800,"selfNet":-600000},{"id":14,"parent":13,"name":"PriceCalculator::lineTotal","short":"PriceCalculator::lineTotal","loc":"demo_slow.php:97","internal":false,"vendor":false,"calls":1200,"selfNs":61744,"inclNs":61744,"selfAlloc":0,"inclAlloc":0,"selfNet":0},{"id":15,"parent":13,"name":"PriceCalculator::formatLineLabel","short":"PriceCalculator::formatLineLabel","loc":"demo_slow.php:107","internal":false,"vendor":false,"calls":1200,"selfNs":208567,"inclNs":606974,"selfAlloc":115200,"inclAlloc":892800,"selfNet":48000},{"id":16,"parent":15,"name":"json_encode","short":"json_encode","loc":"[internal]","internal":true,"vendor":false,"calls":1200,"selfNs":102448,"inclNs":102448,"selfAlloc":115200,"inclAlloc":115200,"selfNet":115200},{"id":17,"parent":15,"name":"json_decode","short":"json_decode","loc":"[internal]","internal":true,"vendor":false,"calls":1200,"selfNs":295959,"inclNs":295959,"selfAlloc":662400,"inclAlloc":662400,"selfNet":662400},{"id":18,"parent":7,"name":"ReportSerializer::renderDashboard","short":"ReportSerializer::renderDashboard","loc":"demo_slow.php:118","internal":false,"vendor":false,"calls":1,"selfNs":499631,"inclNs":1039417,"selfAlloc":3642600,"inclAlloc":4254920,"selfNet":3642224},{"id":19,"parent":18,"name":"json_encode","short":"json_encode","loc":"[internal]","internal":true,"vendor":false,"calls":301,"selfNs":118241,"inclNs":118241,"selfAlloc":151040,"inclAlloc":151040,"selfNet":151040},{"id":20,"parent":18,"name":"ReportSerializer::formatRow","short":"ReportSerializer::formatRow","loc":"demo_slow.php:132","internal":false,"vendor":false,"calls":300,"selfNs":239467,"inclNs":421545,"selfAlloc":124800,"inclAlloc":461280,"selfNet":124800},{"id":21,"parent":20,"name":"json_decode","short":"json_decode","loc":"[internal]","internal":true,"vendor":false,"calls":300,"selfNs":182078,"inclNs":182078,"selfAlloc":336480,"inclAlloc":336480,"selfNet":336480}],"sql":[{"severity":"n+1","identical":false,"count":300,"totalNs":4493169,"avgNs":14977,"maxNs":31000,"loc":"demo_slow.php:65","caller":"OrderItemRepository::findForOrder","sql":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?"},{"severity":"n+1","identical":false,"count":300,"totalNs":94974,"avgNs":316,"maxNs":1625,"loc":"demo_slow.php:52","caller":"CustomerRepository::findById","sql":"SELECT id, name, tier, country FROM customers WHERE id = ?"},{"severity":"ok","identical":false,"count":1,"totalNs":315375,"avgNs":315375,"maxNs":315375,"loc":"demo_slow.php:38","caller":"OrderDatabase::bootstrap","sql":"INSERT INTO order_items (order_id, sku, qty, price_cents) VALUES (?, ?, ?, ?), ...,(?, ?, ... [truncated]"},{"severity":"ok","identical":false,"count":1,"totalNs":84375,"avgNs":84375,"maxNs":84375,"loc":"demo_slow.php:37","caller":"OrderDatabase::bootstrap","sql":"INSERT INTO orders (id, customer_id, total_cents, status) VALUES (?, ?, ?, ?), ..."},{"severity":"ok","identical":false,"count":1,"totalNs":75667,"avgNs":75667,"maxNs":75667,"loc":"demo_slow.php:17","caller":"OrderDatabase::bootstrap","sql":"CREATE TABLE customers (id INTEGER PRIMARY KEY, name TEXT, tier TEXT, country TEXT)"},{"severity":"ok","identical":false,"count":1,"totalNs":20959,"avgNs":20959,"maxNs":20959,"loc":"demo_slow.php:26","caller":"OrderDatabase::bootstrap","sql":"INSERT INTO customers (id, name, tier, country) VALUES (?, ?, ?, ?), ..."},{"severity":"ok","identical":false,"count":1,"totalNs":17750,"avgNs":17750,"maxNs":17750,"loc":"demo_slow.php:18","caller":"OrderDatabase::bootstrap","sql":"CREATE TABLE orders (id INTEGER PRIMARY KEY, customer_id INTEGER, total_cents INTEGER, status TEXT)"},{"severity":"ok","identical":false,"count":1,"totalNs":13709,"avgNs":13709,"maxNs":13709,"loc":"demo_slow.php:19","caller":"OrderDatabase::bootstrap","sql":"CREATE TABLE order_items (id INTEGER PRIMARY KEY, order_id INTEGER, sku TEXT, qty INTEGER, price_cents INTEGER)"},{"severity":"ok","identical":false,"count":1,"totalNs":5833,"avgNs":5833,"maxNs":5833,"loc":"demo_slow.php:153","caller":"OrderDashboardService::build","sql":"SELECT id, customer_id, total_cents, status FROM orders ORDER BY id"}],"http":[],"timeline":[{"kind":"sql","startNs":259583,"ns":75667,"label":"CREATE TABLE customers (id INTEGER PRIMARY KEY, name TEXT, tier TEXT, country TEXT)","loc":"demo_slow.php:17"},{"kind":"sql","startNs":337833,"ns":17750,"label":"CREATE TABLE orders (id INTEGER PRIMARY KEY, customer_id INTEGER, total_cents INTEGER, status TEXT)","loc":"demo_slow.php:18"},{"kind":"sql","startNs":356083,"ns":13709,"label":"CREATE TABLE order_items (id INTEGER PRIMARY KEY, order_id INTEGER, sku TEXT, qty INTEGER, price_cents INTEGER)","loc":"demo_slow.php:19"},{"kind":"sql","startNs":381833,"ns":20959,"label":"INSERT INTO customers (id, name, tier, country) VALUES (?, ?, ?, ?), ...","loc":"demo_slow.php:26"},{"kind":"sql","startNs":583042,"ns":84375,"label":"INSERT INTO orders (id, customer_id, total_cents, status) VALUES (?, ?, ?, ?), ...","loc":"demo_slow.php:37"},{"kind":"sql","startNs":678167,"ns":315375,"label":"INSERT INTO order_items (order_id, sku, qty, price_cents) VALUES (?, ?, ?, ?), ...,(?, ?, ... [truncated]","loc":"demo_slow.php:38"},{"kind":"sql","startNs":1008250,"ns":5833,"label":"SELECT id, customer_id, total_cents, status FROM orders ORDER BY id","loc":"demo_slow.php:153"},{"kind":"sql","startNs":1070125,"ns":1625,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":1078083,"ns":792,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":1127833,"ns":667,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":1131625,"ns":625,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":1165458,"ns":417,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":1168167,"ns":666,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":1201375,"ns":375,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":1203833,"ns":709,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":1236583,"ns":375,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":1238917,"ns":750,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":1271375,"ns":333,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":1273708,"ns":834,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":1306042,"ns":333,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":1308292,"ns":916,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":1340625,"ns":292,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":1342792,"ns":1000,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":1374875,"ns":292,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":1377083,"ns":1084,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":1409417,"ns":375,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":1411750,"ns":1250,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":1445250,"ns":375,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":1447542,"ns":1291,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":1480833,"ns":334,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":1483042,"ns":1375,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":1517042,"ns":333,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":1519250,"ns":1417,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":1552500,"ns":292,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":1554708,"ns":1500,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":1588000,"ns":292,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":1590167,"ns":1625,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":1624250,"ns":333,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":1626458,"ns":1667,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":1659958,"ns":334,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":1662167,"ns":1791,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":1695458,"ns":334,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":1697667,"ns":1916,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":1731333,"ns":292,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":1733458,"ns":2000,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":1767250,"ns":292,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":1769458,"ns":2125,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":1803042,"ns":375,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":1805333,"ns":2167,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":1839167,"ns":291,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":1841333,"ns":2417,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":1875000,"ns":292,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":1877125,"ns":2375,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":1910792,"ns":291,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":1913000,"ns":2417,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":1949375,"ns":292,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":1951542,"ns":2541,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":1985417,"ns":291,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":1987542,"ns":2625,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":2021917,"ns":291,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":2024083,"ns":2667,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":2058125,"ns":292,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":2060292,"ns":2833,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":2093625,"ns":292,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":2095708,"ns":2875,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":2129708,"ns":292,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":2131833,"ns":3334,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":2168167,"ns":333,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":2170333,"ns":3042,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":2209625,"ns":458,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":2212667,"ns":4541,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":2256542,"ns":333,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":2258667,"ns":3250,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":2292000,"ns":333,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":2294208,"ns":3334,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":2327375,"ns":292,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":2329542,"ns":3458,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":2363000,"ns":333,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":2365167,"ns":3583,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":2399292,"ns":333,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":2401500,"ns":3667,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":2434708,"ns":292,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":2436833,"ns":3750,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":2470917,"ns":416,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":2473167,"ns":3916,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":2506625,"ns":292,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":2508792,"ns":3916,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":2542167,"ns":333,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":2544333,"ns":4000,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":2578167,"ns":333,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":2580292,"ns":4083,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":2613542,"ns":333,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":2615917,"ns":4208,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":2649375,"ns":292,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":2651500,"ns":4292,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":2684750,"ns":292,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":2686833,"ns":4375,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":2720333,"ns":292,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":2722458,"ns":4542,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":2755917,"ns":291,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":2758042,"ns":4666,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":2791417,"ns":291,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":2793625,"ns":4708,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":2827333,"ns":292,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":2829458,"ns":4792,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":2862833,"ns":292,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":2864958,"ns":5000,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":2898208,"ns":334,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":2900375,"ns":5000,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":2933708,"ns":292,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":2935958,"ns":5084,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":2969208,"ns":292,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":2971375,"ns":5292,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":3004708,"ns":292,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":3006875,"ns":5250,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":3040042,"ns":291,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":3042167,"ns":5333,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":3075500,"ns":333,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":3077667,"ns":5458,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":3110875,"ns":292,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":3113000,"ns":5542,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":3146375,"ns":292,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":3148458,"ns":5667,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":3181958,"ns":292,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":3184083,"ns":5750,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":3218125,"ns":292,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":3220375,"ns":5875,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":3253750,"ns":333,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":3255917,"ns":5875,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":3290333,"ns":334,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":3292542,"ns":6000,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":3330625,"ns":417,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":3334292,"ns":6291,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":3368250,"ns":292,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":3370417,"ns":6166,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":3404083,"ns":292,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":3406250,"ns":6333,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":3439708,"ns":334,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":3441917,"ns":6333,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":3475208,"ns":292,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":3477333,"ns":6459,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":3510667,"ns":333,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":3512833,"ns":6584,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":3546083,"ns":334,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":3548208,"ns":6667,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":3581542,"ns":291,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":3583667,"ns":6750,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":3617000,"ns":292,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":3619167,"ns":6833,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":3652875,"ns":333,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":3655042,"ns":6916,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":3688208,"ns":334,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":3690375,"ns":7042,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":3723750,"ns":333,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":3727375,"ns":7292,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":3761167,"ns":333,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":3763375,"ns":7167,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":3796708,"ns":334,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":3798875,"ns":7333,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":3832250,"ns":292,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":3834375,"ns":7458,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":3867792,"ns":291,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":3870042,"ns":7458,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":3903250,"ns":292,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":3905375,"ns":7625,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":3939042,"ns":333,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":3941208,"ns":7667,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":3974542,"ns":291,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":3976625,"ns":7708,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":4009917,"ns":333,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":4012167,"ns":7833,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":4045375,"ns":292,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":4047500,"ns":7958,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":4081167,"ns":291,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":4083250,"ns":8042,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":4116667,"ns":291,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":4118792,"ns":8208,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":4152833,"ns":292,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":4155000,"ns":8250,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":4188250,"ns":292,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":4190375,"ns":8375,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":4223750,"ns":292,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":4225917,"ns":8375,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":4259708,"ns":334,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":4261875,"ns":8583,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":4295458,"ns":334,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":4297750,"ns":8583,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":4330958,"ns":334,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":4333083,"ns":8709,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":4366458,"ns":334,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":4368750,"ns":8750,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":4401917,"ns":333,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":4404083,"ns":8875,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":4438125,"ns":292,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":4440292,"ns":10708,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":4475792,"ns":250,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":4478000,"ns":9208,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":4511542,"ns":333,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":4513875,"ns":9292,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":4547250,"ns":292,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":4549375,"ns":9167,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":4583250,"ns":250,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":4585458,"ns":9334,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":4618667,"ns":333,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":4620792,"ns":9375,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":4654083,"ns":292,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":4656292,"ns":9833,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":4690458,"ns":334,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":4692625,"ns":9792,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":4726458,"ns":292,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":4730167,"ns":10000,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":4764250,"ns":333,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":4766417,"ns":9958,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":4800208,"ns":292,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":4802333,"ns":10084,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":4836750,"ns":292,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":4838875,"ns":10083,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":4872667,"ns":333,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":4874958,"ns":10459,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":4909167,"ns":291,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":4911292,"ns":10333,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":4945458,"ns":292,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":4947542,"ns":10666,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":4984083,"ns":334,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":4986458,"ns":11500,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":5023625,"ns":333,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":5026042,"ns":11708,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":5063542,"ns":333,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":5065917,"ns":11750,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":5103125,"ns":333,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":5105458,"ns":12042,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":5142833,"ns":334,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":5145167,"ns":12291,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":5182667,"ns":333,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":5185167,"ns":12250,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":5222458,"ns":334,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":5224792,"ns":12208,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":5262083,"ns":334,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":5264417,"ns":12583,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":5302000,"ns":333,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":5304333,"ns":12667,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":5341792,"ns":333,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":5348500,"ns":12250,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":5383292,"ns":291,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":5385417,"ns":11708,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":5420000,"ns":292,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":5422083,"ns":11792,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":5456208,"ns":292,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"},{"kind":"sql","startNs":5458292,"ns":11625,"label":"SELECT id, sku, qty, price_cents FROM order_items WHERE order_id = ?","loc":"demo_slow.php:65"},{"kind":"sql","startNs":5492000,"ns":292,"label":"SELECT id, name, tier, country FROM customers WHERE id = ?","loc":"demo_slow.php:52"}]};
 const esc = s => String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
 const byId = new Map();
 const ROOTS = [];
+for (const n of DATA.nodes) { n.children = []; byId.set(n.id, n); }
 for (const n of DATA.nodes) {
-  n.children = [];
-  byId.set(n.id, n);
+  if (n.parent >= 0 && byId.has(n.parent)) byId.get(n.parent).children.push(n);
+  else ROOTS.push(n);
 }
-for (const n of DATA.nodes) {
-  if (n.parent >= 0 && byId.has(n.parent)) {
-    byId.get(n.parent).children.push(n);
-  } else {
-    ROOTS.push(n);
-  }
+
+let mode = 'time', dimVendor = true, zoomStack = [], query = '';
+if (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches) {
+  document.documentElement.setAttribute('data-theme', 'light');
 }
-let mode = 'time', zoomNode = null, query = '';
-const fmtNs = n => n >= 1e9 ? (n/1e9).toFixed(2)+'s' : n >= 1e6 ? (n/1e6).toFixed(2)+'ms' : n >= 1e3 ? (n/1e3).toFixed(1)+'us' : n+'ns';
-const fmtB = b => b >= 1048576 ? (b/1048576).toFixed(2)+' MB' : b >= 1024 ? (b/1024).toFixed(1)+' KB' : b+' B';
-const metric = n => mode === 'memory' ? n.inclAlloc : n.inclNs;
-function colorFor(name, internal) {
+
+const fmtNs = n => {
+  const a = Math.abs(n), s = n < 0 ? '-' : '';
+  return a >= 1e9 ? s+(a/1e9).toFixed(2)+'s' : a >= 1e6 ? s+(a/1e6).toFixed(2)+'ms' : a >= 1e3 ? s+(a/1e3).toFixed(1)+'us' : s+a+'ns';
+};
+const fmtB = b => {
+  const a = Math.abs(b), s = b < 0 ? '-' : '';
+  return a >= 1048576 ? s+(a/1048576).toFixed(2)+' MB' : a >= 1024 ? s+(a/1024).toFixed(1)+' KB' : s+a+' B';
+};
+const fmtSignedB = b => b === 0 ? '0 B' : (b > 0 ? '+' : '') + fmtB(b);
+const metric = n => mode === 'memory' ? Math.max(0, n.inclAlloc) : Math.max(0, n.inclNs);
+
+function renderAnatomy() {
+  const m = DATA.meta;
+  const sub = m.sqlNs + m.httpNs + m.gcNs + m.compileNs;
+  const phpNs = Math.max(0, m.durationNs - sub);
+  const denom = Math.max(1, phpNs + sub);
+  const segs = [
+    { key:'App / PHP', ns:phpNs, color:'var(--copper)' },
+    { key:`SQL (${m.sql})`, ns:m.sqlNs, color:'var(--teal)' },
+    { key:`HTTP (${m.http})`, ns:m.httpNs, color:'var(--http)' },
+    { key:`GC (${m.gcRuns})`, ns:m.gcNs, color:'var(--plum)' },
+    { key:`Compile (${m.compileCount})`, ns:m.compileNs, color:'var(--ochre)' },
+  ].filter(s => s.ns > 0);
+  const bar = segs.map(s => `<div style="width:${(s.ns/denom*100).toFixed(2)}%;background:${s.color}" title="${esc(s.key)}: ${fmtNs(s.ns)}"></div>`).join('');
+  const legend = segs.map(s => `<span><i class="dot" style="background:${s.color}"></i>${esc(s.key)} <b>${fmtNs(s.ns)}</b> (${(s.ns/denom*100).toFixed(1)}%)</span>`).join('');
+  document.getElementById('anatomy').innerHTML = `<div class="anatomy-bar">${bar}</div><div class="anatomy-legend">${legend}</div>`;
+}
+
+function colorFor(node) {
+  const name = node.name;
+  if (name === '{gc}') return '#785294';
+  if (name === '{compile}') return '#8e7030';
   let h = 0; for (let i = 0; i < name.length; i++) h = ((h << 5) - h + name.charCodeAt(i)) | 0;
   h = Math.abs(h);
-  if (name.startsWith('PDO') || name.startsWith('mysqli') || name.includes('Repository')) return ['#106c66','#0f606e','#14746a'][h%3];
-  if (mode === 'memory') return ['#6238ae','#7042ba','#54369e','#7a48b2'][h%4];
-  if (internal) return ['#2a56a2','#264c92','#34509a'][h%3];
-  return ['#a23a2e','#a84826','#9a343e','#9c5422','#94402a','#a04e2e'][h%6];
+  if (name.startsWith('curl_') || name === 'file_get_contents') return ['#386286','#325a7e'][h%2];
+  if (name.startsWith('PDO') || name.startsWith('mysqli') || name.startsWith('SQLite3') || name.startsWith('pg_query')) return ['#2a6c68','#266266','#30726c'][h%3];
+  if (dimVendor && node.vendor) return document.documentElement.getAttribute('data-theme') === 'light' ? '#c8c4ba' : '#3a3a40';
+  if (mode === 'memory') return ['#6c4894','#764e9e','#62448a','#7c5498'][h%4];
+  if (node.internal) return ['#384e6e','#324866','#3e5272'][h%3];
+  return ['#9c542e','#924a32','#a25e2c','#8a4e34','#965830'][h%5];
 }
+
+function renderCrumbs() {
+  const el = document.getElementById('crumbs');
+  const items = [`<a data-idx="-1">root</a>`];
+  zoomStack.forEach((n, i) => items.push(`<a data-idx="${i}">${esc(n.short)}</a>`));
+  el.innerHTML = items.join(' &rsaquo; ');
+  el.querySelectorAll('a').forEach(a => {
+    a.onclick = () => {
+      const idx = Number(a.dataset.idx);
+      zoomStack = idx < 0 ? [] : zoomStack.slice(0, idx + 1);
+      render();
+    };
+  });
+}
+
 function render() {
+  renderCrumbs();
+  const zoomNode = zoomStack.length ? zoomStack[zoomStack.length - 1] : null;
   const roots = zoomNode ? [zoomNode] : ROOTS;
   const total = roots.reduce((s, r) => s + metric(r), 0) || 1;
-  const W = Math.max(960, document.getElementById('chart').clientWidth - 26);
+  const W = Math.max(300, document.getElementById('chart').clientWidth - 22);
   const rowH = 22, gap = 2;
   const rects = [];
   let maxD = 0;
@@ -116,40 +260,86 @@ function render() {
     }
     for (let i = childJobs.length - 1; i >= 0; i--) stack.push(childJobs[i]);
   }
-  const H = (maxD + 1) * (rowH + gap) + 12;
+  const H = (maxD + 1) * (rowH + gap) + 10;
   const q = query.toLowerCase();
+  const isLight = document.documentElement.getAttribute('data-theme') === 'light';
   const svgParts = [`<svg width="${W}" height="${H}" xmlns="http://www.w3.org/2000/svg">`];
   rects.forEach((r, idx) => {
-    const y = r.depth * (rowH + gap) + 4;
+    const y = r.depth * (rowH + gap) + 3;
     const hit = q && r.node.name.toLowerCase().includes(q);
-    const fill = hit ? '#38bdf8' : colorFor(r.node.name, r.node.internal);
-    const fg = hit ? '#0d1117' : '#ffffff';
+    const fill = hit ? '#60aea8' : colorFor(r.node);
+    const isDimmedVendor = !hit && dimVendor && r.node.vendor;
+    const fg = hit ? '#131315' : (isDimmedVendor ? (isLight ? '#3a3832' : '#b8b8bc') : '#f6f4ee');
     const pct = ((metric(r.node) / total) * 100).toFixed(1) + '%';
-    const label = r.w > 48 ? `${r.node.name} (${pct})` : '';
-    svgParts.push(`<g class="frame" data-i="${idx}"><rect x="${r.x.toFixed(1)}" y="${y}" width="${Math.max(1,r.w-1).toFixed(1)}" height="${rowH}" rx="3" fill="${fill}"/><clipPath id="c${idx}"><rect x="${r.x.toFixed(1)}" y="${y}" width="${Math.max(1,r.w-6).toFixed(1)}" height="${rowH}"/></clipPath><text x="${(r.x+5).toFixed(1)}" y="${y+15}" fill="${fg}" font-size="11" clip-path="url(#c${idx})">${esc(label)}</text></g>`);
+    const label = r.w > 44 ? `${r.node.short} (${pct})` : '';
+    svgParts.push(`<g class="frame" data-i="${idx}"><rect x="${r.x.toFixed(1)}" y="${y}" width="${Math.max(1,r.w-1).toFixed(1)}" height="${rowH}" rx="2" fill="${fill}"/><clipPath id="c${idx}"><rect x="${r.x.toFixed(1)}" y="${y}" width="${Math.max(1,r.w-6).toFixed(1)}" height="${rowH}"/></clipPath><text x="${(r.x+5).toFixed(1)}" y="${y+15}" fill="${fg}" font-size="11" clip-path="url(#c${idx})">${esc(label)}</text></g>`);
   });
   svgParts.push('</svg>');
   const chart = document.getElementById('chart');
-  chart.innerHTML = svgParts.join('');
+  chart.innerHTML = rects.length ? svgParts.join('') : (mode === 'memory' ? 'No allocations in this view.' : 'No timed calls.');
   chart.querySelectorAll('.frame').forEach(el => {
     const item = rects[Number(el.dataset.i)];
     el.addEventListener('mouseenter', () => {
       const n = item.node;
-      document.getElementById('details').innerHTML = `<b>${esc(n.name)}</b> (${esc(n.loc)}) &nbsp;|&nbsp; Incl: <b>${fmtNs(n.inclNs)}</b> &nbsp;|&nbsp; Self: <b>${fmtNs(n.selfNs)}</b> &nbsp;|&nbsp; Incl Mem: <b>${fmtB(n.inclAlloc)}</b> &nbsp;|&nbsp; Calls: <b>${n.calls}</b>`;
+      document.getElementById('details').innerHTML =
+        `<b>${esc(n.name)}</b> (${esc(n.loc)}) &middot; Incl <b>${fmtNs(n.inclNs)}</b> &middot; Self <b>${fmtNs(n.selfNs)}</b> &middot; Alloc <b>${fmtB(n.inclAlloc)}</b> &middot; Net <b>${fmtSignedB(n.selfNet)}</b> &middot; Calls <b>${n.calls}</b>`;
     });
-    el.addEventListener('click', () => { zoomNode = item.node; render(); });
+    el.addEventListener('click', () => { if (item.node !== zoomNode) { zoomStack.push(item.node); render(); } });
   });
 }
-function renderSql() {
-  if (!DATA.sql.length) return;
-  const rows = DATA.sql.map(g => `<tr><td><span class="sev-${esc(g.severity)}">${esc(g.severity.toUpperCase())}</span></td><td>${g.count}x</td><td>${fmtNs(g.totalNs)}</td><td>${fmtNs(g.avgNs)}</td><td>${esc(g.callsite)}</td><td>${esc(g.sql)}</td></tr>`).join('');
-  document.getElementById('sql-wrap').innerHTML = `<table><thead><tr><th>Status</th><th>Count</th><th>Total</th><th>Avg</th><th>Callsite</th><th>Normalized SQL</th></tr></thead><tbody>${rows}</tbody></table>`;
+
+function renderWaterfall() {
+  if (!DATA.timeline.length) return;
+  const wall = Math.max(1, DATA.meta.wallNs);
+  const rows = DATA.timeline.map(ev => {
+    const left = Math.min(99.5, (ev.startNs / wall) * 100);
+    const width = Math.max(0.4, Math.min(100 - left, (ev.ns / wall) * 100));
+    const color = ev.kind === 'http' ? 'var(--http)' : 'var(--teal)';
+    return `<details><summary class="wf-row" title="${esc(ev.label)}">`
+      + `<span class="flag ${ev.kind === 'http' ? 'flag-http' : 'flag-ok'}">${ev.kind.toUpperCase()}</span>`
+      + `<span class="wf-loc">${esc(ev.loc)}</span>`
+      + `<div class="wf-track"><div class="wf-bar" style="left:${left.toFixed(2)}%;width:${width.toFixed(2)}%;background:${color}"></div></div>`
+      + `<span class="wf-dur">${fmtNs(ev.ns)}</span></summary>`
+      + `<div class="wf-label">+${fmtNs(ev.startNs)} · ${esc(ev.label)}</div></details>`;
+  }).join('');
+  const note = DATA.meta.timelineTotal > DATA.timeline.length ? `<span>First ${DATA.timeline.length} of ${DATA.meta.timelineTotal}</span>` : `<span>0ms &rarr; ${fmtNs(wall)}</span>`;
+  document.getElementById('waterfall-wrap').innerHTML = `<div class="section-title"><span>I/O Waterfall</span>${note}</div><div class="wf-wrap">${rows}</div>`;
 }
+
+function renderIoTables() {
+  let html = '';
+  if (DATA.sql.length) {
+    const rows = DATA.sql.map(g => {
+      const label = (g.severity === 'n+1' && g.identical) ? 'DUP' : g.severity.toUpperCase();
+      const cls = g.severity === 'n+1' ? 'flag-n1' : g.severity === 'slow' ? 'flag-slow' : g.severity === 'dup' ? 'flag-dup' : 'flag-ok';
+      return `<tr><td class="flag ${cls}">${esc(label)}</td><td class="num">${g.count}x</td><td class="num">${fmtNs(g.totalNs)}</td><td class="num">${fmtNs(g.avgNs)}</td><td class="loc" title="${esc(g.caller)}">${esc(g.loc)}</td><td class="stmt">${esc(g.sql)}</td></tr>`;
+    }).join('');
+    html += `<div class="section-title"><span>SQL Queries (${DATA.sql.length} unique)</span><span>${DATA.meta.sql} total &middot; ${fmtNs(DATA.meta.sqlNs)}</span></div>`
+      + `<table><thead><tr><th>Flag</th><th class="num">Count</th><th class="num">Total</th><th class="num">Avg</th><th>Location</th><th>Normalized SQL</th></tr></thead><tbody>${rows}</tbody></table>`;
+  }
+  if (DATA.http.length) {
+    const rows = DATA.http.map(g => {
+      const cls = g.severity === 'n+1' ? 'flag-n1' : g.severity === 'slow' ? 'flag-slow' : 'flag-http';
+      return `<tr><td class="flag ${cls}">${g.severity === 'n+1' ? 'LOOP' : g.severity === 'slow' ? 'SLOW' : 'OK'}</td><td class="num">${g.count}x</td><td class="num">${fmtNs(g.totalNs)}</td><td class="num">${fmtNs(g.avgNs)}</td><td class="loc-http" title="${esc(g.caller)}">${esc(g.loc)}</td><td class="stmt">${esc(g.url)}</td></tr>`;
+    }).join('');
+    html += `<div class="section-title"><span>Outgoing HTTP (${DATA.http.length} endpoints)</span><span>${DATA.meta.http} reqs &middot; ${fmtNs(DATA.meta.httpNs)}</span></div>`
+      + `<table><thead><tr><th>Flag</th><th class="num">Count</th><th class="num">Total</th><th class="num">Avg</th><th>Location</th><th>Endpoint (sanitized)</th></tr></thead><tbody>${rows}</tbody></table>`;
+  }
+  document.getElementById('io-wrap').innerHTML = html;
+}
+
 document.getElementById('btn-time').onclick = () => { mode='time'; document.getElementById('btn-time').classList.add('active'); document.getElementById('btn-mem').classList.remove('active'); render(); };
 document.getElementById('btn-mem').onclick = () => { mode='memory'; document.getElementById('btn-mem').classList.add('active'); document.getElementById('btn-time').classList.remove('active'); render(); };
-document.getElementById('btn-reset').onclick = () => { zoomNode=null; render(); };
-document.getElementById('search').oninput = e => { query=e.target.value; render(); };
-render(); renderSql();
+document.getElementById('btn-vendor').onclick = e => { dimVendor = !dimVendor; e.target.classList.toggle('active', dimVendor); render(); };
+document.getElementById('btn-reset').onclick = () => { zoomStack = []; render(); };
+document.getElementById('search').oninput = e => { query = e.target.value; render(); };
+document.getElementById('btn-theme').onclick = () => {
+  const cur = document.documentElement.getAttribute('data-theme');
+  document.documentElement.setAttribute('data-theme', cur === 'light' ? 'dark' : 'light');
+  render();
+};
+window.addEventListener('resize', render);
+renderAnatomy(); render(); renderWaterfall(); renderIoTables();
 </script>
 </body>
 </html>

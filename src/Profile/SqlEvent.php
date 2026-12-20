@@ -13,6 +13,7 @@ final readonly class SqlEvent
         public string $caller,
         public string $file,
         public int $line,
+        public ?int $startNs = null,
     ) {}
 
     public function shortCallsite(): string

@@ -74,6 +74,13 @@ final class App
     {
         $state->flashMessage = null;
 
+        if ("\x03" === $key) {
+            return false;
+        }
+        if (DashboardRenderer::tooSmall($cols, $rows)) {
+            return 'q' !== $key;
+        }
+
         if ($state->searching) {
             if ('escape' === $key) {
                 $state->searching = false;
@@ -101,7 +108,7 @@ final class App
             return true;
         }
 
-        if ('q' === $key || "\x03" === $key) {
+        if ('q' === $key) {
             return false;
         }
 
@@ -166,11 +173,15 @@ final class App
         if ('e' === $key) {
             $html = HtmlFlamegraphExporter::export($state->profile);
             $outPath = (getcwd() ?: sys_get_temp_dir()).\DIRECTORY_SEPARATOR.'zendtop-flamegraph.html';
-            if (false === @file_put_contents($outPath, $html)) {
+            if (\strlen($html) !== @file_put_contents($outPath, $html)) {
                 $outPath = sys_get_temp_dir().\DIRECTORY_SEPARATOR.'zendtop-flamegraph-'.getmypid().'.html';
-                @file_put_contents($outPath, $html);
+                if (\strlen($html) !== @file_put_contents($outPath, $html)) {
+                    $state->flashMessage = 'Cannot write HTML to the current or temporary directory.';
+
+                    return true;
+                }
             }
-            $state->flashMessage = 'Exported HTML flamegraph -> '.$outPath;
+            $state->flashMessage = 'Exported HTML -> '.$outPath;
 
             return true;
         }
@@ -271,19 +282,15 @@ final class App
 
                     return true;
                 }
-                if (null !== $d->funcId) {
-                    $node = $p->hottestNodeForFunc($d->funcId);
-                    if (null !== $node) {
-                        $state->zoomStack = [$node];
-                        $state->flameDepth = 0;
-                        $state->flameIndex = 0;
-                    }
-                    if (Diagnostic::KIND_MEMORY === $d->kind) {
-                        $state->metricMode = 'memory';
-                    }
-                    $state->tab = AppState::TAB_FLAME;
+                if (null !== $d->httpGroupIndex) {
+                    $state->tab = AppState::TAB_SQL;
+                    $state->sqlCursor = \count($p->sqlGroups()) + $d->httpGroupIndex;
+                    $state->sqlScroll = 0;
 
                     return true;
+                }
+                if (null !== $d->funcId) {
+                    $this->openFunction($state, $d->funcId, Diagnostic::KIND_MEMORY === $d->kind ? 'memory' : 'time');
                 }
             } else {
                 $funcs = $p->sortedFuncs($state->sortBy);
@@ -301,13 +308,7 @@ final class App
                 }
                 $func = $funcs[$state->overviewCursor - $diagCount] ?? null;
                 if (null !== $func) {
-                    $node = $p->hottestNodeForFunc($func->id);
-                    if (null !== $node) {
-                        $state->zoomStack = [$node];
-                        $state->flameDepth = 0;
-                        $state->flameIndex = 0;
-                    }
-                    $state->tab = AppState::TAB_FLAME;
+                    $this->openFunction($state, $func->id, $state->sortMetric());
                 }
             }
         }
@@ -315,12 +316,24 @@ final class App
         return true;
     }
 
+    private function openFunction(AppState $state, int $id, string $metric): void
+    {
+        $node = $state->profile->hottestNodeForFunc($id, $metric);
+        if (null === $node) {
+            $state->flashMessage = 'No call frame recorded.';
+
+            return;
+        }
+        $state->metricMode = $node->inclAlloc > 0 ? $metric : 'time';
+        $state->zoomStack = [$node];
+        $state->flameDepth = 0;
+        $state->flameIndex = 0;
+        $state->tab = AppState::TAB_FLAME;
+    }
+
     private function handleFlameKey(AppState $state, string $key, int $cols, int $rows): bool
     {
-        $innerCols = max(78, $cols - 2);
-        $bodyHeight = max(20, $rows - 2);
-        $maxCapTopH = max(10, (int) round($bodyHeight * 0.56));
-        $layout = FlamegraphLayout::build($state->activeRoots(), $state->metricMode, max(20, $innerCols - 4), max(4, $maxCapTopH - 5));
+        $layout = DashboardRenderer::flameLayout($state, $cols, $rows);
 
         if ('down' === $key || 'j' === $key) {
             if (isset($layout[$state->flameDepth + 1])) {

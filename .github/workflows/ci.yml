@@ -116,12 +116,14 @@ jobs:
             exit /b 1
           )
 
-      - name: Enable pdo_sqlite and mbstring & run test suite
+      - name: Run tests with SQLite, cURL and mbstring
         shell: cmd
         run: |
           set "PHP_PREFIX=${{ steps.setup-php-sdk.outputs.prefix }}"
           echo extension_dir=ext > "%PHP_PREFIX%\php.ini"
           echo extension=pdo_sqlite >> "%PHP_PREFIX%\php.ini"
+          echo extension=sqlite3 >> "%PHP_PREFIX%\php.ini"
+          echo extension=curl >> "%PHP_PREFIX%\php.ini"
           echo extension=mbstring >> "%PHP_PREFIX%\php.ini"
           "%PHP_PREFIX%\php.exe" -m
           "%PHP_PREFIX%\php.exe" tests\run_tests.php
