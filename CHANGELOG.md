@@ -4,6 +4,8 @@ All notable changes to `zendtop` are documented in this file.
 
 ## [Unreleased]
 
+- Fixed HTTP estimates and source links when several lines call the same endpoint or one request runs inside another.
+
 ## [0.2.4] - 2026-12-20
 
 Hardens terminal, INI, and Markdown output against injection and adds production capture limits and sequential HTTP savings.

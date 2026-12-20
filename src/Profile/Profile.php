@@ -262,13 +262,12 @@ final class Profile
         }
 
         // 2. Outgoing HTTP loops or slow HTTP calls
-        $coveredHttpUrls = [];
+        $coveredChain = null;
         foreach ($this->httpGroups() as $idx => $hg) {
             if (HttpGroup::SEVERITY_N_PLUS_ONE !== $hg->severity && HttpGroup::SEVERITY_SLOW !== $hg->severity) {
                 continue;
             }
             $coveredCallers[$hg->caller] = true;
-            $coveredHttpUrls[$hg->normalizedUrl] = true;
             $node = $this->hottestNodeByName($hg->caller);
             $isLoop = HttpGroup::SEVERITY_N_PLUS_ONE === $hg->severity;
             $metrics = [
@@ -279,7 +278,8 @@ final class Profile
             ];
             if ($isLoop && $hg->totalNs > $hg->maxNs) {
                 foreach ($this->httpChains() as $chain) {
-                    if (1 === \count($chain->endpoints) && $chain->endpoints[0] === $hg->normalizedUrl && $chain->saveableNs() > 0) {
+                    if ($chain->covers($hg)) {
+                        $coveredChain = $chain;
                         $metrics['Parallel est'] = Format::ns($chain->longestNs).' (save ~'.Format::ns($chain->saveableNs()).')';
                         break;
                     }
@@ -310,14 +310,14 @@ final class Profile
             if ($saveable < 2_000_000) {
                 continue;
             }
-            if (1 === \count($chain->endpoints) && isset($coveredHttpUrls[$chain->endpoints[0]])) {
+            if ($chain === $coveredChain) {
                 continue;
             }
             $coveredCallers[$chain->caller] = true;
             $node = $this->hottestNodeByName($chain->caller);
             $groupIdx = null;
             foreach ($this->httpGroups() as $idx => $hg) {
-                if ($hg->normalizedUrl === $chain->endpoints[0]) {
+                if ($chain->startsAt($hg)) {
                     $groupIdx = $idx;
                     break;
                 }

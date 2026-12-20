@@ -157,7 +157,8 @@ final class UrlNormalizer
                 if (null !== $built) {
                     $chains[] = $built;
                 }
-                $current = [$ev];
+                // A nested request cannot start a new chain at its parent's end time.
+                $current = $evEnd < $chainEnd ? [] : [$ev];
                 $chainEnd = max($chainEnd, $evEnd);
             }
         }
@@ -186,7 +187,12 @@ final class UrlNormalizer
         $longestNs = 0;
         $endpoints = [];
         $seen = [];
+        $first = $events[0];
+        $singleCallsite = true;
         foreach ($events as $ev) {
+            if ($ev->caller !== $first->caller || $ev->file !== $first->file || $ev->line !== $first->line) {
+                $singleCallsite = false;
+            }
             $totalNs += $ev->ns;
             if ($ev->ns > $longestNs) {
                 $longestNs = $ev->ns;
@@ -202,7 +208,6 @@ final class UrlNormalizer
             return null;
         }
 
-        $first = $events[0];
         $last = $events[\count($events) - 1];
 
         return new HttpChain(
@@ -215,6 +220,7 @@ final class UrlNormalizer
             caller: $first->caller,
             file: $first->file,
             line: $first->line,
+            singleCallsite: $singleCallsite,
         );
     }
 }
