@@ -4,6 +4,7 @@ All notable changes to `zendtop` are documented in this file.
 
 ## [Unreleased]
 
+- Detect back-to-back sequential outgoing HTTP calls and estimate potential wall-time savings if run in parallel (Overview findings, CLI `--summary`, and HTML I/O Waterfall).
 - Diffs show both call counts without a percentage when the two runs traced different PHP internals.
 
 ## [0.2.3] - 2026-12-20

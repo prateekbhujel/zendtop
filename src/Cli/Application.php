@@ -899,6 +899,20 @@ TEXT);
                     Format::truncate($hg->normalizedUrl, 72),
                 ));
             }
+            foreach (\array_slice($p->httpChains(), 0, 2) as $chain) {
+                $saveable = $chain->saveableNs();
+                if ($saveable < 2_000_000) {
+                    continue;
+                }
+                fwrite(\STDOUT, sprintf(
+                    "  [SEQ ] %4dx %8s  %-24s  parallel ~%s (save ~%s)\n",
+                    $chain->count,
+                    Format::ns($chain->totalNs),
+                    Format::truncate($chain->tableLocation(), 24),
+                    Format::ns($chain->longestNs),
+                    Format::ns($saveable),
+                ));
+            }
         }
         fwrite(\STDOUT, "\n");
     }

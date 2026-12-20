@@ -526,6 +526,15 @@ final class DashboardRenderer
                 foreach (Ansi::wrapText($diag->sqlQuery, $width, $compactH ? 2 : 3) as $sqlLine) {
                     $footerLines[] = Syntax::sqlLine($sqlLine, Theme::BG);
                 }
+            } elseif (Diagnostic::KIND_HTTP_SEQ === $diag->kind && [] !== $diag->endpoints) {
+                if (!$compactH) {
+                    $footerLines[] = '';
+                }
+                $footerLines[] = UiBox::sectionHeader('Sequential Endpoints', $width);
+                foreach (\array_slice($diag->endpoints, 0, $compactH ? 2 : 4) as $eIdx => $ep) {
+                    $footerLines[] = Ansi::style(Theme::SUBTLE, Theme::BG).($eIdx + 1).'. '
+                        .Ansi::style(Theme::HTTP, Theme::BG).Format::truncate($ep, max(8, $width - 3));
+                }
             } elseif (Diagnostic::KIND_HTTP === $diag->kind) {
                 if (!$compactH) {
                     $footerLines[] = '';
@@ -1563,7 +1572,7 @@ final class DashboardRenderer
         return match ($kind) {
             Diagnostic::KIND_N_PLUS_ONE, Diagnostic::KIND_SQL_DUP => Theme::RED,
             Diagnostic::KIND_SQL_SLOW => Theme::TEAL,
-            Diagnostic::KIND_HTTP => Theme::HTTP,
+            Diagnostic::KIND_HTTP, Diagnostic::KIND_HTTP_SEQ => Theme::HTTP,
             Diagnostic::KIND_GC, Diagnostic::KIND_MEMORY => Theme::PURPLE,
             Diagnostic::KIND_COMPILE => Theme::AMBER,
             default => Theme::BRAND,

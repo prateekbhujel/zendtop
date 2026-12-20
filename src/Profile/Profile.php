@@ -16,6 +16,9 @@ final class Profile
     /** @var list<HttpGroup>|null */
     private ?array $httpGroups = null;
 
+    /** @var list<HttpChain>|null */
+    private ?array $httpChains = null;
+
     /** @var list<Diagnostic>|null */
     private ?array $diagnostics = null;
 
@@ -111,6 +114,18 @@ final class Profile
     public function httpGroups(): array
     {
         return $this->httpGroups ??= UrlNormalizer::analyze($this->httpEvents);
+    }
+
+    /**
+     * @return list<HttpChain>
+     */
+    public function httpChains(): array
+    {
+        if ($this->processes > 1) {
+            return [];
+        }
+
+        return $this->httpChains ??= UrlNormalizer::sequentialChains($this->httpEvents);
     }
 
     public function nPlusOneCount(): int
@@ -245,13 +260,29 @@ final class Profile
         }
 
         // 2. Outgoing HTTP loops or slow HTTP calls
+        $coveredHttpUrls = [];
         foreach ($this->httpGroups() as $idx => $hg) {
             if (HttpGroup::SEVERITY_N_PLUS_ONE !== $hg->severity && HttpGroup::SEVERITY_SLOW !== $hg->severity) {
                 continue;
             }
             $coveredCallers[$hg->caller] = true;
+            $coveredHttpUrls[$hg->normalizedUrl] = true;
             $node = $this->hottestNodeByName($hg->caller);
             $isLoop = HttpGroup::SEVERITY_N_PLUS_ONE === $hg->severity;
+            $metrics = [
+                'Requests' => Format::count($hg->count).'x',
+                'Total HTTP' => Format::ns($hg->totalNs).' ('.Format::pct($hg->totalNs, $duration).')',
+                'Avg / Max' => Format::ns($hg->avgNs()).' / '.Format::ns($hg->maxNs),
+                'Caller' => $hg->displayCaller(),
+            ];
+            if ($isLoop && $hg->totalNs > $hg->maxNs) {
+                foreach ($this->httpChains() as $chain) {
+                    if (1 === \count($chain->endpoints) && $chain->endpoints[0] === $hg->normalizedUrl && $chain->saveableNs() > 0) {
+                        $metrics['Parallel est'] = Format::ns($chain->longestNs).' (save ~'.Format::ns($chain->saveableNs()).')';
+                        break;
+                    }
+                }
+            }
             $out[] = new Diagnostic(
                 kind: Diagnostic::KIND_HTTP,
                 badge: 'HTTP',
@@ -263,15 +294,51 @@ final class Profile
                 advice: sprintf('%dx %s from %s (%s total, %s avg).', $hg->count, $hg->normalizedUrl, $hg->displayCaller(), Format::ns($hg->totalNs), Format::ns($hg->avgNs())),
                 file: $hg->file,
                 line: $hg->line,
-                metrics: [
-                    'Requests' => Format::count($hg->count).'x',
-                    'Total HTTP' => Format::ns($hg->totalNs).' ('.Format::pct($hg->totalNs, $duration).')',
-                    'Avg / Max' => Format::ns($hg->avgNs()).' / '.Format::ns($hg->maxNs),
-                    'Caller' => $hg->displayCaller(),
-                ],
+                metrics: $metrics,
                 callPath: $this->callPathForNode($node),
                 funcId: $node?->funcId,
                 httpGroupIndex: $idx,
+            );
+            break;
+        }
+
+        // 2b. Sequential outgoing HTTP calls that could run in parallel
+        foreach ($this->httpChains() as $chain) {
+            $saveable = $chain->saveableNs();
+            if ($saveable < 2_000_000) {
+                continue;
+            }
+            if (1 === \count($chain->endpoints) && isset($coveredHttpUrls[$chain->endpoints[0]])) {
+                continue;
+            }
+            $coveredCallers[$chain->caller] = true;
+            $node = $this->hottestNodeByName($chain->caller);
+            $groupIdx = null;
+            foreach ($this->httpGroups() as $idx => $hg) {
+                if ($hg->normalizedUrl === $chain->endpoints[0]) {
+                    $groupIdx = $idx;
+                    break;
+                }
+            }
+            $out[] = new Diagnostic(
+                kind: Diagnostic::KIND_HTTP_SEQ,
+                badge: 'SEQ',
+                title: sprintf('%d sequential HTTP calls', $chain->count),
+                impact: 'save ~'.Format::ns($saveable),
+                summary: sprintf('%s total -> ~%s in parallel (%s of %s)', Format::ns($chain->totalNs), Format::ns($chain->longestNs), Format::pct($saveable, $duration), $timeLabel),
+                advice: sprintf('%d back-to-back HTTP calls took %s; in parallel ~%s (save ~%s).', $chain->count, Format::ns($chain->totalNs), Format::ns($chain->longestNs), Format::ns($saveable)),
+                file: $chain->file,
+                line: $chain->line,
+                metrics: [
+                    'Calls' => Format::count($chain->count).' back-to-back',
+                    'Sequential' => Format::ns($chain->totalNs).' ('.Format::pct($chain->totalNs, $duration).')',
+                    'Parallel est' => '~'.Format::ns($chain->longestNs),
+                    'Potential save' => '~'.Format::ns($saveable),
+                ],
+                callPath: $this->callPathForNode($node),
+                funcId: $node?->funcId,
+                httpGroupIndex: $groupIdx,
+                endpoints: $chain->endpoints,
             );
             break;
         }
