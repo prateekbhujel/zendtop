@@ -18,15 +18,19 @@ final class MarkdownDiffExporter
         $lines[] = '### zendtop Performance Diff';
         $lines[] = '';
         $lines[] = sprintf(
-            'Compared `%s` vs `%s` on PHP %s (**%.2fx** wall speedup).',
-            $b->displayScript(),
-            $a->displayScript(),
-            $a->phpVersion,
+            'Compared %s vs %s on PHP %s (**%.2fx** wall speedup).',
+            self::inlineCode($b->displayScript()),
+            self::inlineCode($a->displayScript()),
+            Format::sanitizeText($a->phpVersion),
             $diff->wallSpeedup(),
         );
         $lines[] = '';
-        $beforeDropped = $b->sqlDropped + $b->httpDropped;
-        $afterDropped = $a->sqlDropped + $a->httpDropped;
+        if (null !== $diff->tracingNote) {
+            $lines[] = $diff->tracingNote;
+            $lines[] = '';
+        }
+        $beforeDropped = $b->sqlDropped + $b->httpDropped + $b->nodesDropped;
+        $afterDropped = $a->sqlDropped + $a->httpDropped + $a->nodesDropped;
         if ($beforeDropped || $afterDropped) {
             $lines[] = "Partial capture. Dropped events before and after were {$beforeDropped} and {$afterDropped}.";
             $lines[] = '';
@@ -38,7 +42,8 @@ final class MarkdownDiffExporter
             $lines[] = sprintf('| CPU Time | %s | %s | **%s** |', Format::ns($b->cpuNs), Format::ns($a->cpuNs), Format::deltaPct($b->cpuNs, $a->cpuNs));
         }
         $lines[] = sprintf('| Peak Memory | %s | %s | **%s** |', Format::bytes($b->peakMemBytes), Format::bytes($a->peakMemBytes), Format::deltaPct($b->peakMemBytes, $a->peakMemBytes));
-        $lines[] = sprintf('| Function Calls | %s | %s | **%s** |', Format::count($b->totalCalls), Format::count($a->totalCalls), Format::deltaPct($b->totalCalls, $a->totalCalls));
+        $callDelta = null === $diff->tracingNote ? '**'.Format::deltaPct($b->totalCalls, $a->totalCalls).'**' : 'n/a';
+        $lines[] = sprintf('| Function Calls | %s | %s | %s |', Format::count($b->totalCalls), Format::count($a->totalCalls), $callDelta);
         $lines[] = sprintf('| SQL Queries | %s | %s | **%s** |', Format::count($b->totalSql), Format::count($a->totalSql), Format::deltaPct($b->totalSql, $a->totalSql));
         $lines[] = sprintf('| SQL Time | %s | %s | **%s** |', Format::ns($b->totalSqlNs), Format::ns($a->totalSqlNs), Format::deltaPct($b->totalSqlNs, $a->totalSqlNs));
         $lines[] = sprintf('| N+1 Patterns | %d | %d | **%+d** |', $b->nPlusOneCount(), $a->nPlusOneCount(), $a->nPlusOneCount() - $b->nPlusOneCount());
@@ -62,8 +67,8 @@ final class MarkdownDiffExporter
                 continue;
             }
             $lines[] = sprintf(
-                '| `%s` | %s -> %s | %s -> %s | %s |',
-                str_replace('|', '\\|', Format::cleanFuncName($fn->name)),
+                '| %s | %s -> %s | %s -> %s | %s |',
+                self::inlineCode(Format::cleanFuncName($fn->name), true),
                 Format::count($fn->beforeCalls),
                 Format::count($fn->afterCalls),
                 Format::ns($fn->beforeSelfNs),
@@ -73,5 +78,15 @@ final class MarkdownDiffExporter
         }
 
         return implode("\n", $lines)."\n";
+    }
+
+    private static function inlineCode(string $value, bool $escapePipe = false): string
+    {
+        $clean = str_replace('`', "'", Format::sanitizeText($value));
+        if ($escapePipe) {
+            $clean = str_replace('|', '\\|', $clean);
+        }
+
+        return '`'.$clean.'`';
     }
 }

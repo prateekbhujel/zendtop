@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace ZendTop\Profile;
 
+use ZendTop\Format;
+
 final class SourceSnippet
 {
     private const MAX_CACHE_ENTRIES = 64;
@@ -34,7 +36,7 @@ final class SourceSnippet
         $raw = [];
         $minIndent = PHP_INT_MAX;
         for ($ln = $start; $ln <= $end; $ln++) {
-            $text = str_replace("\t", '    ', rtrim($allLines[$ln - 1], "\r\n"));
+            $text = Format::sanitizeText(str_replace("\t", '    ', rtrim($allLines[$ln - 1], "\r\n")));
             if ('' !== trim($text)) {
                 $indent = \strlen($text) - \strlen(ltrim($text, ' '));
                 if ($indent < $minIndent) {

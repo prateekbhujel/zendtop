@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace ZendTop\Tui;
 
+use ZendTop\Format;
 use ZendTop\Profile\Profile;
 
 /**
@@ -31,6 +32,8 @@ final readonly class WatchEntry
         public int $compileCount = 0,
         public int $totalHttp = 0,
         public int $httpLoops = 0,
+        public string $app = '',
+        public int $nodesDropped = 0,
     ) {}
 
     public static function fromProfile(Profile $p): self
@@ -60,6 +63,8 @@ final readonly class WatchEntry
             compileCount: $p->compileCount,
             totalHttp: $p->totalHttp,
             httpLoops: $p->httpNPlusOneCount(),
+            app: $p->app,
+            nodesDropped: $p->nodesDropped,
         );
     }
 
@@ -69,7 +74,7 @@ final readonly class WatchEntry
             return $this->httpMethod.' '.$this->httpUri;
         }
 
-        return '' !== $this->script ? basename($this->script) : basename($this->sourcePath);
+        return '' !== $this->script ? basename($this->script) : Format::sanitizeText(basename($this->sourcePath));
     }
 
     public function isHttp(): bool

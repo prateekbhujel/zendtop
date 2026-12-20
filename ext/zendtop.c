@@ -26,6 +26,7 @@
 #include <strings.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <dirent.h>
 #elif defined(PHP_WIN32)
 #include <windows.h>
 #include <process.h>
@@ -42,6 +43,7 @@
 #include <strings.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <dirent.h>
 #endif
 
 /* ---- Timing helper (nanoseconds, monotonic) ---- */
@@ -274,6 +276,11 @@ ZEND_BEGIN_MODULE_GLOBALS(zendtop)
     char *ini_trigger;
     bool ini_all_internals;
     char *ini_internals;
+    char *ini_app;
+    double ini_sample_rate;
+    zend_long ini_min_wall_ms;
+    zend_long ini_max_nodes;
+    zend_long ini_max_files;
 
     bool active;
     bool observe_all_internals;
@@ -281,9 +288,16 @@ ZEND_BEGIN_MODULE_GLOBALS(zendtop)
     uint32_t extra_internal_count;
     char *output_path;
     char *output_final_path;
+    char *output_dir_path;
+    char *app_name;
     char *req_script;
     char *req_uri;
     uint64_t request_seq;
+    uint64_t rng_state;
+    uint64_t min_wall_ns;
+    uint32_t max_nodes;
+    uint32_t max_files;
+    uint64_t nodes_dropped;
 
     uint64_t request_start_ns;
     uint64_t request_start_cpu_ns;
@@ -782,6 +796,11 @@ static uint32_t zt_trie_get_or_create(int32_t parent_id, uint32_t func_id) {
             }
             idx = (idx + 1) & mask;
         }
+    }
+
+    if (ZTG(max_nodes) > 0 && ZTG(node_count) >= ZTG(max_nodes)) {
+        ZTG(nodes_dropped)++;
+        return UINT32_MAX;
     }
 
     if (ZTG(node_count) >= ZTG(node_cap)) {
@@ -1615,7 +1634,7 @@ static size_t zt_sanitize_http_url(const char *raw, size_t raw_len, char *out, s
     const char *p = raw + scheme_len;
     const char *end = raw + raw_len;
     const char *auth_end = p;
-    while (auth_end < end && *auth_end != '/' && *auth_end != '?' && *auth_end != '#' && (unsigned char)*auth_end > 0x20) {
+    while (auth_end < end && *auth_end != '/' && *auth_end != '?' && *auth_end != '#' && (unsigned char)*auth_end > 0x20 && (unsigned char)*auth_end != 0x7f) {
         auth_end++;
     }
     const char *host_start = p;
@@ -1629,7 +1648,7 @@ static size_t zt_sanitize_http_url(const char *raw, size_t raw_len, char *out, s
     }
 
     const char *path_end = auth_end;
-    while (path_end < end && *path_end != '?' && *path_end != '#' && (unsigned char)*path_end > 0x20) {
+    while (path_end < end && *path_end != '?' && *path_end != '#' && (unsigned char)*path_end > 0x20 && (unsigned char)*path_end != 0x7f) {
         path_end++;
     }
 
@@ -2279,6 +2298,106 @@ static char *zt_sapi_getenv_dup(const char *name, size_t len) {
 #endif
 }
 
+static int zt_cmp_cstr(const void *a, const void *b) {
+    const char *sa = *(const char *const *)a;
+    const char *sb = *(const char *const *)b;
+    return strcmp(sa, sb);
+}
+
+static void zt_prune_output_dir(const char *dir, uint32_t max_files) {
+    if (!dir || dir[0] == '\0' || max_files == 0) {
+        return;
+    }
+
+    size_t cap = 64;
+    size_t count = 0;
+    char **names = (char **)malloc(cap * sizeof(char *));
+    if (!names) {
+        return;
+    }
+
+#ifdef PHP_WIN32
+    size_t dlen = strlen(dir);
+    char *pattern = (char *)malloc(dlen + 8);
+    if (!pattern) {
+        free(names);
+        return;
+    }
+    snprintf(pattern, dlen + 8, "%s\\*.ztp", dir);
+    WIN32_FIND_DATAA ffd;
+    HANDLE hFind = FindFirstFileA(pattern, &ffd);
+    free(pattern);
+    if (hFind != INVALID_HANDLE_VALUE) {
+        do {
+            if (ffd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                continue;
+            }
+            const char *name = ffd.cFileName;
+            size_t nlen = strlen(name);
+            if (nlen < 5 || name[0] == '.' || strcmp(name + nlen - 4, ".ztp") != 0) {
+                continue;
+            }
+            if (count >= cap) {
+                size_t next_cap = cap * 2;
+                char **next = (char **)realloc(names, next_cap * sizeof(char *));
+                if (!next) break;
+                names = next;
+                cap = next_cap;
+            }
+            char *dup = strdup(name);
+            if (dup) {
+                names[count++] = dup;
+            }
+        } while (FindNextFileA(hFind, &ffd) != 0);
+        FindClose(hFind);
+    }
+#else
+    DIR *dp = opendir(dir);
+    if (dp) {
+        struct dirent *de;
+        while ((de = readdir(dp)) != NULL) {
+            const char *name = de->d_name;
+            size_t nlen = strlen(name);
+            if (nlen < 5 || name[0] == '.' || strcmp(name + nlen - 4, ".ztp") != 0) {
+                continue;
+            }
+            if (count >= cap) {
+                size_t next_cap = cap * 2;
+                char **next = (char **)realloc(names, next_cap * sizeof(char *));
+                if (!next) break;
+                names = next;
+                cap = next_cap;
+            }
+            char *dup = strdup(name);
+            if (dup) {
+                names[count++] = dup;
+            }
+        }
+        closedir(dp);
+    }
+#endif
+
+    if (count > (size_t)max_files) {
+        qsort(names, count, sizeof(char *), zt_cmp_cstr);
+        size_t to_remove = count - (size_t)max_files;
+        size_t dlen = strlen(dir);
+        for (size_t i = 0; i < to_remove; i++) {
+            size_t plen = dlen + strlen(names[i]) + 2;
+            char *full = (char *)malloc(plen);
+            if (full) {
+                snprintf(full, plen, "%s/%s", dir, names[i]);
+                remove(full);
+                free(full);
+            }
+        }
+    }
+
+    for (size_t i = 0; i < count; i++) {
+        free(names[i]);
+    }
+    free(names);
+}
+
 static void zt_flush_profile(void) {
     if (!ZTG(output_path) || ZTG(output_path)[0] == '\0') {
         return;
@@ -2288,6 +2407,10 @@ static void zt_flush_profile(void) {
     uint64_t end_cpu_ns = zt_thread_cpu_ns();
     uint64_t wall_ns = (end_ns >= ZTG(request_start_ns)) ? (end_ns - ZTG(request_start_ns)) : 0;
     uint64_t cpu_ns = (end_cpu_ns >= ZTG(request_start_cpu_ns)) ? (end_cpu_ns - ZTG(request_start_cpu_ns)) : 0;
+
+    if (ZTG(min_wall_ns) > 0 && wall_ns < ZTG(min_wall_ns)) {
+        return;
+    }
 
     /* Unwind any remaining open frames (e.g. exit() / top-level {main}) */
     for (uint32_t s = 0; s < ZTG(stack_count); s++) {
@@ -2353,6 +2476,10 @@ static void zt_flush_profile(void) {
     zt_json_write_escaped(fp, sapi_module.name ? sapi_module.name : "unknown");
     fprintf(fp, ",\"script\":");
     zt_json_write_escaped(fp, script_name);
+    if (ZTG(app_name) && ZTG(app_name)[0] != '\0') {
+        fprintf(fp, ",\"app\":");
+        zt_json_write_escaped(fp, ZTG(app_name));
+    }
     if (http_method[0] != '\0') {
         fprintf(fp, ",\"http_method\":");
         zt_json_write_escaped(fp, http_method);
@@ -2378,6 +2505,9 @@ static void zt_flush_profile(void) {
     fprintf(fp, ",\"gc_freed_bytes\":%llu", (unsigned long long)ZTG(gc_freed_bytes));
     fprintf(fp, ",\"compile_count\":%llu", (unsigned long long)ZTG(compile_count));
     fprintf(fp, ",\"compile_ns\":%llu", (unsigned long long)ZTG(compile_ns));
+    if (ZTG(nodes_dropped) > 0) {
+        fprintf(fp, ",\"nodes_dropped\":%llu", (unsigned long long)ZTG(nodes_dropped));
+    }
     const char *int_mode = ZTG(observe_all_internals)
         ? "all"
         : (ZTG(extra_internal_count) > 0 ? "custom" : "default");
@@ -2479,6 +2609,9 @@ static void zt_flush_profile(void) {
         remove(ZTG(output_path));
         write_ok = false;
     }
+    if (is_tmp && write_ok && ZTG(max_files) > 0 && ZTG(output_dir_path)) {
+        zt_prune_output_dir(ZTG(output_dir_path), ZTG(max_files));
+    }
     if (!write_ok) {
         php_log_err("zendtop: could not finish writing the profile.");
     }
@@ -2555,10 +2688,18 @@ static void zt_cleanup_state(void) {
     ZTG(output_path) = NULL;
     free(ZTG(output_final_path));
     ZTG(output_final_path) = NULL;
+    free(ZTG(output_dir_path));
+    ZTG(output_dir_path) = NULL;
+    free(ZTG(app_name));
+    ZTG(app_name) = NULL;
     free(ZTG(req_script));
     ZTG(req_script) = NULL;
     free(ZTG(req_uri));
     ZTG(req_uri) = NULL;
+    ZTG(min_wall_ns) = 0;
+    ZTG(max_nodes) = 0;
+    ZTG(max_files) = 0;
+    ZTG(nodes_dropped) = 0;
     zt_free_extra_internals();
     ZTG(active) = false;
 }
@@ -2594,7 +2735,33 @@ PHP_INI_BEGIN()
     STD_PHP_INI_ENTRY("zendtop.trigger", "", PHP_INI_SYSTEM, OnUpdateString, ini_trigger, zend_zendtop_globals, zendtop_globals)
     STD_PHP_INI_ENTRY("zendtop.all_internals", "0", PHP_INI_SYSTEM, OnUpdateBool, ini_all_internals, zend_zendtop_globals, zendtop_globals)
     STD_PHP_INI_ENTRY("zendtop.internals", "", PHP_INI_SYSTEM, OnUpdateString, ini_internals, zend_zendtop_globals, zendtop_globals)
+    STD_PHP_INI_ENTRY("zendtop.app", "", PHP_INI_SYSTEM, OnUpdateString, ini_app, zend_zendtop_globals, zendtop_globals)
+    STD_PHP_INI_ENTRY("zendtop.sample_rate", "1.0", PHP_INI_SYSTEM, OnUpdateReal, ini_sample_rate, zend_zendtop_globals, zendtop_globals)
+    STD_PHP_INI_ENTRY("zendtop.min_wall_ms", "0", PHP_INI_SYSTEM, OnUpdateLongGEZero, ini_min_wall_ms, zend_zendtop_globals, zendtop_globals)
+    STD_PHP_INI_ENTRY("zendtop.max_nodes", "0", PHP_INI_SYSTEM, OnUpdateLongGEZero, ini_max_nodes, zend_zendtop_globals, zendtop_globals)
+    STD_PHP_INI_ENTRY("zendtop.max_files", "0", PHP_INI_SYSTEM, OnUpdateLongGEZero, ini_max_files, zend_zendtop_globals, zendtop_globals)
 PHP_INI_END()
+
+static bool zt_sample_pass(double rate) {
+    if (rate >= 1.0) {
+        return true;
+    }
+    if (rate <= 0.0) {
+        return false;
+    }
+    uint64_t x = ZTG(rng_state);
+    if (x == 0) {
+        x = zt_now_ns() ^ ((uint64_t)(uintptr_t)&ZTG(rng_state) << 13) ^ ((uint64_t)getpid() << 32) ^ 0x9e3779b97f4a7c15ULL;
+        if (x == 0) x = 0x2545f4914f6cdd1dULL;
+    }
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    ZTG(rng_state) = x;
+    uint64_t r = x * 0x2545f4914f6cdd1dULL;
+    double u = (double)(r >> 11) * (1.0 / 9007199254740992.0);
+    return u < rate;
+}
 
 static bool zt_consttime_eq(const char *a, size_t a_len, const char *b, size_t b_len) {
     if (a_len != b_len) {
@@ -2729,11 +2896,20 @@ static PHP_RINIT_FUNCTION(zendtop) {
     }
 
     const char *trigger = has_ini_trigger ? ZTG(ini_trigger) : getenv("ZENDTOP_TRIGGER");
+    double sample_rate = ZTG(ini_sample_rate);
 
-    if (((out && out[0] != '\0') || (out_dir && out_dir[0] != '\0')) && zt_trigger_matches(trigger)) {
+    if (((out && out[0] != '\0') || (out_dir && out_dir[0] != '\0'))
+        && zt_trigger_matches(trigger)
+        && zt_sample_pass(sample_rate)
+    ) {
         if (out && out[0] != '\0') {
             ZTG(output_path) = strdup(out);
+            if (!ZTG(output_path)) {
+                ZTG(active) = false;
+                return SUCCESS;
+            }
             ZTG(output_final_path) = NULL;
+            ZTG(output_dir_path) = NULL;
         } else {
             uint64_t seq = ++ZTG(request_seq);
             long pid = (long)getpid();
@@ -2745,9 +2921,11 @@ static PHP_RINIT_FUNCTION(zendtop) {
             size_t buf_len = dlen + 128;
             char *tmp = (char *)malloc(buf_len);
             char *fin = (char *)malloc(buf_len);
-            if (!tmp || !fin) {
+            char *dir_copy = zt_memdup_z(out_dir, dlen);
+            if (!tmp || !fin || !dir_copy) {
                 free(tmp);
                 free(fin);
+                free(dir_copy);
                 ZTG(active) = false;
                 return SUCCESS;
             }
@@ -2765,11 +2943,14 @@ static PHP_RINIT_FUNCTION(zendtop) {
 #endif
             ZTG(output_path) = tmp;
             ZTG(output_final_path) = fin;
+            ZTG(output_dir_path) = dir_copy;
         }
+        bool has_ini_app = (ZTG(ini_app) && ZTG(ini_app)[0] != '\0');
         bool has_ini_internals = (ZTG(ini_internals) && ZTG(ini_internals)[0] != '\0');
-        if (has_ini_output || has_ini_output_dir || has_ini_trigger || has_ini_internals) {
+        if (has_ini_output || has_ini_output_dir || has_ini_trigger || has_ini_internals || has_ini_app) {
             ZTG(observe_all_internals) = ZTG(ini_all_internals);
             zt_parse_extra_internals(has_ini_internals ? ZTG(ini_internals) : NULL);
+            ZTG(app_name) = has_ini_app ? strdup(ZTG(ini_app)) : NULL;
         } else {
             const char *all_int = getenv("ZENDTOP_ALL_INTERNALS");
             if (all_int && strcmp(all_int, "1") == 0) {
@@ -2778,7 +2959,13 @@ static PHP_RINIT_FUNCTION(zendtop) {
                 ZTG(observe_all_internals) = ZTG(ini_all_internals);
             }
             zt_parse_extra_internals(getenv("ZENDTOP_INTERNALS"));
+            const char *env_app = getenv("ZENDTOP_APP");
+            ZTG(app_name) = (env_app && env_app[0] != '\0') ? strdup(env_app) : NULL;
         }
+        ZTG(min_wall_ns) = ZTG(ini_min_wall_ms) > 0 ? (uint64_t)ZTG(ini_min_wall_ms) * 1000000ULL : 0;
+        ZTG(max_nodes) = (ZTG(ini_max_nodes) > 0 && ZTG(ini_max_nodes) < (zend_long)UINT32_MAX) ? (uint32_t)ZTG(ini_max_nodes) : 0;
+        ZTG(max_files) = (ZTG(ini_max_files) > 0 && ZTG(ini_max_files) < (zend_long)UINT32_MAX) ? (uint32_t)ZTG(ini_max_files) : 0;
+        ZTG(nodes_dropped) = 0;
         ZTG(active) = true;
         ZTG(req_script) = (SG(request_info).path_translated && SG(request_info).path_translated[0] != '\0')
             ? strdup(SG(request_info).path_translated)

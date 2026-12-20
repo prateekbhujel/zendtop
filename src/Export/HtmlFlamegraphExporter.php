@@ -67,6 +67,22 @@ final class HtmlFlamegraphExporter
             ];
         }
 
+        $httpChains = [];
+        foreach ($profile->httpChains() as $chain) {
+            $saveable = $chain->saveableNs();
+            if ($saveable < 2_000_000) {
+                continue;
+            }
+            $httpChains[] = [
+                'count' => $chain->count,
+                'totalNs' => $chain->totalNs,
+                'longestNs' => $chain->longestNs,
+                'saveableNs' => $saveable,
+                'loc' => $chain->tableLocation(),
+                'endpoints' => $chain->endpoints,
+            ];
+        }
+
         // Older captures have no offsets. Only format rows the viewer can display.
         $events = array_filter(
             [...$profile->sqlEvents, ...$profile->httpEvents],
@@ -108,12 +124,13 @@ final class HtmlFlamegraphExporter
             'nodes' => $nodes,
             'sql' => $sqlGroups,
             'http' => $httpGroups,
+            'httpChains' => $httpChains,
             'timeline' => $timeline,
         ], \JSON_THROW_ON_ERROR | \JSON_HEX_TAG | \JSON_HEX_AMP | \JSON_INVALID_UTF8_SUBSTITUTE);
 
         $nPlusOne = $profile->nPlusOneCount();
         $httpLoops = $profile->httpNPlusOneCount();
-        $dropped = $profile->sqlDropped + $profile->httpDropped;
+        $dropped = $profile->sqlDropped + $profile->httpDropped + $profile->nodesDropped;
         $template = <<<'HTML'
 <!DOCTYPE html>
 <html lang="en">
@@ -420,7 +437,10 @@ function renderWaterfall() {
       + `<div class="wf-label">+${fmtNs(ev.startNs)} · ${esc(ev.label)}</div></details>`;
   }).join('');
   const note = DATA.meta.timelineTotal > DATA.timeline.length ? `<span>First ${DATA.timeline.length} of ${DATA.meta.timelineTotal}</span>` : `<span>0ms &rarr; ${fmtNs(wall)}</span>`;
-  document.getElementById('waterfall-wrap').innerHTML = `<div class="section-title"><span>I/O Waterfall</span>${note}</div><div class="wf-wrap">${rows}</div>`;
+  const seqHint = DATA.httpChains.length
+    ? `<div style="margin-bottom:8px;font-size:12px;color:var(--http)">${DATA.httpChains[0].count} sequential HTTP calls (${esc(DATA.httpChains[0].loc)}): <b>${fmtNs(DATA.httpChains[0].totalNs)}</b> &rarr; ~<b>${fmtNs(DATA.httpChains[0].longestNs)}</b> in parallel (save ~${fmtNs(DATA.httpChains[0].saveableNs)})</div>`
+    : '';
+  document.getElementById('waterfall-wrap').innerHTML = `<div class="section-title"><span>I/O Waterfall</span>${note}</div>${seqHint}<div class="wf-wrap">${rows}</div>`;
 }
 
 function renderIoTables() {

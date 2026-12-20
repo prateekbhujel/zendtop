@@ -4,6 +4,25 @@ All notable changes to `zendtop` are documented in this file.
 
 ## [Unreleased]
 
+## [0.2.4] - 2026-12-20
+
+Hardens terminal, INI, and Markdown output against injection and adds production capture limits and sequential HTTP savings.
+
+### Security
+
+- Stripped ANSI/OSC escape sequences and C0/C1 control characters from profile metadata, SQL/HTTP labels, window titles, and source snippets before rendering to terminals or Markdown reports.
+- Stripped newlines, quotes, and NUL bytes when generating temporary PHP INI files and `-d` flags in `zendtop run` and `zendtop serve`.
+- Escaped backticks, newlines, and pipes in Markdown diff headers and function tables so untrusted request URIs cannot break out of inline code spans.
+
+### Profiling and watch
+
+- Added `PHP_INI_SYSTEM` capture controls: `zendtop.sample_rate`, `zendtop.min_wall_ms`, `zendtop.max_nodes` (with `nodes_dropped`), and `zendtop.max_files` ring-buffer pruning on `output_dir`.
+- Added `zendtop.app` tagging, multi-directory `zendtop watch <dir1> [dir2 ...]`, and `a` app filtering inside `watch`.
+- Detected back-to-back sequential outgoing HTTP calls and reported estimated parallel time and savings in Overview (`SEQ`), CLI `--summary`, and the HTML I/O Waterfall.
+- Diffs now show both call counts with `n/a` delta when comparing runs that traced different PHP internals.
+
+[Full diff](https://github.com/prateekbhujel/zendtop/compare/v0.2.3...v0.2.4)
+
 ## [0.2.3] - 2026-12-20
 
 Garbage collection now has its own frame in the flamegraph. You can see what PHP collected and compare GC time across runs. [#6](https://github.com/prateekbhujel/zendtop/issues/6)

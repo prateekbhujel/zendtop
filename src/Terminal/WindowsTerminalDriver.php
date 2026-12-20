@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace ZendTop\Terminal;
 
+use ZendTop\Format;
+
 /**
  * Fallback Windows console driver when neither ext-terminal nor zendtop native TTY is loaded.
  * Uses sapi_windows_vt100_support() for TrueColor ANSI and ext-ffi (msvcrt/kernel32) when enabled.
@@ -148,7 +150,8 @@ final class WindowsTerminalDriver implements TerminalDriver
 
     public function setTitle(string $title): void
     {
-        fwrite(\STDOUT, "\e]0;{$title}\x07");
+        $clean = Format::sanitizeText($title);
+        fwrite(\STDOUT, "\e]0;{$clean}\x07");
         fflush(\STDOUT);
     }
 

@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace ZendTop\Sql;
 
+use ZendTop\Format;
 use ZendTop\Profile\SqlEvent;
 use ZendTop\Profile\SqlGroup;
 
@@ -41,7 +42,7 @@ final class QueryNormalizer
         // Collapse VALUES (?, ...), (?, ...) multi-row inserts
         $s = preg_replace('/\bVALUES\s*(\(\s*-?\?(?:\s*,\s*-?\?)*\s*\))(?:\s*,\s*\(\s*-?\?(?:\s*,\s*-?\?)*\s*\))+/i', 'VALUES $1, ...', $s) ?? $s;
 
-        return $s;
+        return Format::sanitizeText($s);
     }
 
     public static function isControlStatement(string $normalizedSql): bool

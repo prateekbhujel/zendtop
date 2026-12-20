@@ -23,7 +23,7 @@ use ZendTop\Tui\WatchApp;
 
 final class Application
 {
-    public const VERSION = '0.2.3';
+    public const VERSION = '0.2.4';
 
     public function __construct(
         private readonly string $rootDir,
@@ -176,16 +176,16 @@ final class Application
         // processes (e.g. `php artisan test` -> `vendor/bin/phpunit`) inherit zendtop cleanly.
         $iniLines = [];
         if (!$preloaded) {
-            $iniLines[] = 'extension="'.str_replace('"', '', $extPath).'"';
+            $iniLines[] = self::iniSetting('extension', $extPath);
         }
         $iniLines[] = 'zendtop.output=""';
-        $iniLines[] = 'zendtop.output_dir="'.str_replace('"', '', $runDir).'"';
+        $iniLines[] = self::iniSetting('zendtop.output_dir', $runDir);
         $iniLines[] = 'zendtop.trigger=""';
         if ($allInternals) {
             $iniLines[] = 'zendtop.all_internals=1';
         }
         if ('' !== $internalsSpec) {
-            $iniLines[] = 'zendtop.internals="'.str_replace('"', '', $internalsSpec).'"';
+            $iniLines[] = self::iniSetting('zendtop.internals', $internalsSpec);
         }
         $ini = implode("\n", $iniLines)."\n";
         if (\strlen($ini) !== @file_put_contents($iniDir.\DIRECTORY_SEPARATOR.'99-zendtop.ini', $ini)) {
@@ -211,7 +211,7 @@ final class Application
             $env['ZENDTOP_ALL_INTERNALS'] = '1';
         }
         if ('' !== $internalsSpec) {
-            $env['ZENDTOP_INTERNALS'] = $internalsSpec;
+            $env['ZENDTOP_INTERNALS'] = self::sanitizeIniValue($internalsSpec);
         }
 
         try {
@@ -388,7 +388,7 @@ final class Application
             $env['ZENDTOP_ALL_INTERNALS'] = '1';
         }
         if ('' !== $internalsSpec) {
-            $env['ZENDTOP_INTERNALS'] = $internalsSpec;
+            $env['ZENDTOP_INTERNALS'] = self::sanitizeIniValue($internalsSpec);
         }
 
         $nullDev = 'Windows' === \PHP_OS_FAMILY ? 'NUL' : '/dev/null';
@@ -504,27 +504,35 @@ final class Application
     /** @param list<string> $args */
     private function cmdWatch(array $args): int
     {
-        $dir = $args[0] ?? (sys_get_temp_dir().'/zendtop-watch');
-        if (!is_dir($dir) && !@mkdir($dir, 0750, true) && !is_dir($dir)) {
-            fwrite(\STDERR, "Unable to create watch directory: {$dir}\n");
+        $dirs = array_values(array_filter($args, static fn (string $a): bool => '' !== $a && !str_starts_with($a, '-')));
+        if ([] === $dirs) {
+            $dirs = [sys_get_temp_dir().'/zendtop-watch'];
+        }
+        foreach ($dirs as $dir) {
+            if (!is_dir($dir) && !@mkdir($dir, 0750, true) && !is_dir($dir)) {
+                fwrite(\STDERR, "Unable to create watch directory: {$dir}\n");
 
-            return 1;
+                return 1;
+            }
         }
 
+        $targetLabel = 1 === \count($dirs) ? $dirs[0] : \count($dirs).' dirs';
         if (!stream_isatty(\STDOUT) || !stream_isatty(\STDIN)) {
-            fwrite(\STDOUT, "Watching {$dir} (interactive TTY required for TUI).\n");
+            fwrite(\STDOUT, 'Watching '.implode(', ', $dirs)." (interactive TTY required for TUI).\n");
 
             return 0;
         }
 
-        $hint = "Watching {$dir}\n\n"
+        $firstDir = $dirs[0];
+        $hint = 'Watching '.implode(', ', $dirs)."\n\n"
             ."In php.ini:\n"
-            ."  zendtop.output_dir={$dir}\n"
-            ."  zendtop.trigger=<secret>   (required on prod)\n\n"
+            ."  zendtop.output_dir={$firstDir}\n"
+            ."  zendtop.trigger=<secret>   (required on prod)\n"
+            ."  zendtop.app=my-app         (optional, for multi-app)\n\n"
             ."Trigger one request:\n"
             ."  curl -H \"X-ZendTop: <secret>\" https://your-app.com/slow-page";
 
-        $watch = new WatchApp($this->createDriver(), $dir, 'watch', $dir, $hint);
+        $watch = new WatchApp($this->createDriver(), $dirs, 'watch', $targetLabel, $hint);
         $watch->run();
 
         return 0;
@@ -832,12 +840,16 @@ TEXT);
         if ($p->compileCount > 0) {
             $parts[] = sprintf('Compile: %d (%s)', $p->compileCount, Format::ns($p->compileNs));
         }
+        if ('' !== $p->app) {
+            $parts[] = 'App: '.$p->app;
+        }
         if ($p->processes > 1) {
             $parts[] = 'Procs: '.$p->processes;
         }
         fwrite(\STDOUT, '   '.implode(' | ', $parts)."\n");
-        if ($p->sqlDropped || $p->httpDropped) {
-            fwrite(\STDOUT, "   Partial capture. Dropped {$p->sqlDropped} SQL and {$p->httpDropped} HTTP events.\n");
+        if ($p->sqlDropped || $p->httpDropped || $p->nodesDropped) {
+            $suffix = $p->nodesDropped ? " and {$p->nodesDropped} call nodes" : '';
+            fwrite(\STDOUT, "   Partial capture. Dropped {$p->sqlDropped} SQL and {$p->httpDropped} HTTP events{$suffix}.\n");
         }
 
         $internalsNote = match ($p->internalsMode) {
@@ -897,6 +909,20 @@ TEXT);
                     Format::ns($hg->totalNs),
                     Format::truncate($hg->tableLocation(), 24),
                     Format::truncate($hg->normalizedUrl, 72),
+                ));
+            }
+            foreach (\array_slice($p->httpChains(), 0, 2) as $chain) {
+                $saveable = $chain->saveableNs();
+                if ($saveable < 2_000_000) {
+                    continue;
+                }
+                fwrite(\STDOUT, sprintf(
+                    "  [SEQ ] %4dx %8s  %-24s  parallel ~%s (save ~%s)\n",
+                    $chain->count,
+                    Format::ns($chain->totalNs),
+                    Format::truncate($chain->tableLocation(), 24),
+                    Format::ns($chain->longestNs),
+                    Format::ns($saveable),
                 ));
             }
         }
@@ -1308,9 +1334,14 @@ PHP;
         return self::prependPhpFlags($cmd, $flags);
     }
 
-    private static function iniSetting(string $key, string $value): string
+    public static function iniSetting(string $key, string $value): string
     {
-        return $key.'="'.str_replace('"', '', $value).'"';
+        return $key.'="'.self::sanitizeIniValue($value).'"';
+    }
+
+    private static function sanitizeIniValue(string $value): string
+    {
+        return str_replace(['"', "\r", "\n", "\0"], '', $value);
     }
 
     /**

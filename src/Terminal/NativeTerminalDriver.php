@@ -7,6 +7,7 @@ namespace ZendTop\Terminal;
 use Io\Terminal\Key;
 use Io\Terminal\ModeToken;
 use Io\Terminal\Terminal;
+use ZendTop\Format;
 
 final class NativeTerminalDriver implements TerminalDriver
 {
@@ -73,7 +74,7 @@ final class NativeTerminalDriver implements TerminalDriver
 
     public function setTitle(string $title): void
     {
-        $this->term->setTitle($title);
+        $this->term->setTitle(Format::sanitizeText($title));
     }
 
     public function readKey(float $timeoutSec = 0.05): ?string

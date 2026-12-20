@@ -16,6 +16,26 @@ use ZendTop\Tests\TestCase;
 
 final class ProfileTest extends TestCase
 {
+    public function testDiffComparesInternalTracingSettingsAsSets(): void
+    {
+        $before = ProfileLoader::fromJson('{"version":1,"meta":{"internals_mode":"custom","extra_internals":["ob_*","PDO::exec"],"total_calls":10}}');
+        $same = ProfileLoader::fromJson('{"version":1,"meta":{"internals_mode":"custom","extra_internals":["pdo::EXEC","OB_*","ob_*"],"total_calls":20}}');
+        $other = ProfileLoader::fromJson('{"version":1,"meta":{"internals_mode":"custom","extra_internals":["ob_*"],"total_calls":20}}');
+        $default = ProfileLoader::fromJson('{"version":1,"meta":{"internals_mode":"default"}}');
+        $all = ProfileLoader::fromJson('{"version":1,"meta":{"internals_mode":"all"}}');
+
+        $markdown = MarkdownDiffExporter::export(ProfileDiff::compare($before, $same));
+        $this->assertStringNotContainsString('Tracing settings differ', $markdown);
+        $this->assertStringContainsString('| Function Calls | 10 | 20 | **+100.0%** |', $markdown);
+
+        $markdown = MarkdownDiffExporter::export(ProfileDiff::compare($before, $other));
+        $this->assertStringContainsString('Tracing settings differ', $markdown);
+        $this->assertStringContainsString('| Function Calls | 10 | 20 | n/a |', $markdown);
+        $this->assertStringContainsString('Tracing settings differ', MarkdownDiffExporter::export(ProfileDiff::compare($other, $before)));
+        $this->assertStringContainsString('Tracing settings differ', MarkdownDiffExporter::export(ProfileDiff::compare($all, $default)));
+        $this->assertStringNotContainsString('Tracing settings differ', MarkdownDiffExporter::export(ProfileDiff::compare($all, $all)));
+    }
+
     public function testLegacyProfilesKeepUntimedQueriesWithoutInventingAStart(): void
     {
         $p = ProfileLoader::fromJson('{"version":1,"meta":{"wall_ns":800},"sql":[{"sql":"SELECT 1","ns":25}]}');

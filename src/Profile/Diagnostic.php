@@ -10,6 +10,7 @@ final readonly class Diagnostic
     public const KIND_SQL_DUP = 'sql_dup';
     public const KIND_SQL_SLOW = 'sql_slow';
     public const KIND_HTTP = 'http';
+    public const KIND_HTTP_SEQ = 'http_seq';
     public const KIND_GC = 'gc';
     public const KIND_COMPILE = 'compile';
     public const KIND_MEMORY = 'memory';
@@ -18,6 +19,7 @@ final readonly class Diagnostic
     /**
      * @param array<string, string> $metrics
      * @param list<string>          $callPath
+     * @param list<string>          $endpoints
      */
     public function __construct(
         public string $kind,
@@ -34,6 +36,7 @@ final readonly class Diagnostic
         public ?int $sqlGroupIndex = null,
         public ?int $funcId = null,
         public ?int $httpGroupIndex = null,
+        public array $endpoints = [],
     ) {}
 
     public function shortLocation(): string

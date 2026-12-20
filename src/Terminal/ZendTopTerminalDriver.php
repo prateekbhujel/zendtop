@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace ZendTop\Terminal;
 
+use ZendTop\Format;
+
 /**
  * Built-in native C terminal driver backed by ext/zendtop (zendtop_tty_*).
  * Provides zero-fork ioctl/Win32 viewport sizing, UTF-8 CP65001 console setup,
@@ -75,7 +77,8 @@ final class ZendTopTerminalDriver implements TerminalDriver
 
     public function setTitle(string $title): void
     {
-        fwrite(\STDOUT, "\e]0;{$title}\x07");
+        $clean = Format::sanitizeText($title);
+        fwrite(\STDOUT, "\e]0;{$clean}\x07");
         fflush(\STDOUT);
     }
 
