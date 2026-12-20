@@ -1,0 +1,190 @@
+<?php
+
+declare(strict_types=1);
+
+namespace ZendTop\Tests\Cli;
+
+use ZendTop\Profile\ProfileChecker;
+use ZendTop\Tests\TestCase;
+
+final class CheckCommandTest extends TestCase
+{
+    public function testUnitAndDeltaParsersHandleValidAndInvalidInputs(): void
+    {
+        $this->assertSame(0, ProfileChecker::parseNonNegativeInt('0'));
+        $this->assertSame(42, ProfileChecker::parseNonNegativeInt('42'));
+        $this->assertNull(ProfileChecker::parseNonNegativeInt('-1'));
+        $this->assertNull(ProfileChecker::parseNonNegativeInt('1.5'));
+        $this->assertNull(ProfileChecker::parseNonNegativeInt('10x'));
+
+        $this->assertSame(512, ProfileChecker::parseBytes('512'));
+        $this->assertSame(512 * 1024, ProfileChecker::parseBytes('512K'));
+        $this->assertSame(64 * 1024 * 1024, ProfileChecker::parseBytes('64M'));
+        $this->assertSame((int) round(1.5 * 1024 * 1024 * 1024), ProfileChecker::parseBytes('1.5GB'));
+        $this->assertNull(ProfileChecker::parseBytes('-5M'));
+        $this->assertNull(ProfileChecker::parseBytes('64TB'));
+
+        $this->assertSame(500, ProfileChecker::parseDurationNs('500ns'));
+        $this->assertSame(250_000, ProfileChecker::parseDurationNs('250us'));
+        $this->assertSame(200_000_000, ProfileChecker::parseDurationNs('200ms'));
+        $this->assertSame(1_500_000_000, ProfileChecker::parseDurationNs('1.5s'));
+        $this->assertNull(ProfileChecker::parseDurationNs('200'));
+        $this->assertNull(ProfileChecker::parseDurationNs('-10ms'));
+
+        $this->assertSame(['kind' => 'pct', 'value' => 15.0], ProfileChecker::parseDelta('15%', ProfileChecker::parseNonNegativeInt(...)));
+        $this->assertSame(['kind' => 'abs', 'value' => 5_242_880.0], ProfileChecker::parseDelta('5M', ProfileChecker::parseBytes(...)));
+        $this->assertNull(ProfileChecker::parseDelta('-5%', ProfileChecker::parseNonNegativeInt(...)));
+        $this->assertNull(ProfileChecker::parseDelta('bad', ProfileChecker::parseDurationNs(...)));
+    }
+
+    public function testSingleProfileCheckPassesAndFailsWithOffendingCallsites(): void
+    {
+        $slow = $this->tmpDir().'/slow.ztp';
+        $fast = $this->tmpDir().'/fast.ztp';
+
+        [$c1] = self::runShell([
+            PHP_BINARY, self::binPath(), 'run', '--summary', '-o', $slow, '--',
+            PHP_BINARY, self::rootDir().'/examples/demo_slow.php',
+        ]);
+        [$c2] = self::runShell([
+            PHP_BINARY, self::binPath(), 'run', '--summary', '-o', $fast, '--',
+            PHP_BINARY, self::rootDir().'/examples/demo_fast.php',
+        ]);
+        $this->assertSame(0, $c1);
+        $this->assertSame(0, $c2);
+
+        // Slow demo has SQL N+1 and > 20 SQL queries -> check fails with exit 1 and offending callsite
+        [$failCode, $failOut] = self::runShell([
+            PHP_BINARY, self::binPath(), 'check', $slow, '--no-n1', '--max-sql=20',
+        ]);
+        $this->assertSame(1, $failCode);
+        $this->assertStringContainsString('zendtop check [FAIL]', $failOut);
+        $this->assertStringContainsString('[FAIL] SQL N+1', $failOut);
+        $this->assertStringContainsString('[FAIL] SQL queries', $failOut);
+        $this->assertStringContainsString('Offending callsites:', $failOut);
+        $this->assertStringContainsString('demo_slow.php:', $failOut);
+
+        // Fast demo has 0 N+1 and few queries -> check passes with exit 0
+        [$passCode, $passOut] = self::runShell([
+            PHP_BINARY, self::binPath(), 'check', $fast, '--no-n1', '--max-sql=20', '--max-mem=64M', '--max-wall=10s',
+        ]);
+        $this->assertSame(0, $passCode, $passOut);
+        $this->assertStringContainsString('zendtop check [PASS]', $passOut);
+        $this->assertStringContainsString('[PASS] SQL N+1', $passOut);
+
+        // Baseline check: fast -> slow fails regressions; slow -> fast passes regressions
+        [$regCode, $regMd] = self::runShell([
+            PHP_BINARY, self::binPath(), 'check', $fast, $slow,
+            '--no-new-n1', '--max-sql-delta=0', '--max-mem-delta=50%', '--markdown',
+        ]);
+        $this->assertSame(1, $regCode);
+        $this->assertStringContainsString('### zendtop check: FAIL', $regMd);
+        $this->assertStringContainsString('| **FAIL** | SQL N+1 delta |', $regMd);
+        $this->assertStringContainsString('| **FAIL** | SQL queries delta |', $regMd);
+        $this->assertStringContainsString('#### Offending callsites', $regMd);
+
+        [$impCode, $impOut] = self::runShell([
+            PHP_BINARY, self::binPath(), 'check', $slow, $fast,
+            '--no-new-n1', '--max-sql-delta=0', '--max-wall-delta=50%',
+        ]);
+        $this->assertSame(0, $impCode, $impOut);
+        $this->assertStringContainsString('zendtop check [PASS]', $impOut);
+    }
+
+    public function testCheckRejectsInvalidFlagsMissingRulesAndSanitizesMarkdown(): void
+    {
+        $profPath = $this->tmpDir().'/edge.ztp';
+        file_put_contents($profPath, json_encode([
+            'version' => 1,
+            'meta' => [
+                'php_version' => '8.4.0',
+                'label' => "GET /orders`bad\n|pipe\e]52;c;xx\x07",
+                'wall_ns' => 10_000_000,
+                'peak_mem_bytes' => 2 * 1024 * 1024,
+                'total_sql' => 3,
+                'sql_dropped' => 1,
+                'total_http' => 4,
+                'total_http_ns' => 40_000_000,
+            ],
+            'funcs' => [],
+            'nodes' => [],
+            'sql' => [],
+            'http' => [
+                ['url' => 'https://api.test/v1/items/1', 'start_ns' => 0, 'ns' => 10_000_000, 'caller' => 'sync', 'file' => 'sync.php', 'line' => 9],
+                ['url' => 'https://api.test/v1/items/2', 'start_ns' => 10_000_000, 'ns' => 10_000_000, 'caller' => 'sync', 'file' => 'sync.php', 'line' => 9],
+                ['url' => 'https://api.test/v1/items/3', 'start_ns' => 20_000_000, 'ns' => 10_000_000, 'caller' => 'sync', 'file' => 'sync.php', 'line' => 9],
+                ['url' => 'https://api.test/v1/items/4', 'start_ns' => 30_000_000, 'ns' => 10_000_000, 'caller' => 'sync', 'file' => 'sync.php', 'line' => 9],
+            ],
+        ], \JSON_THROW_ON_ERROR));
+
+        // 0 checks -> exit 2
+        [$rc0, , $err0] = self::runShell([PHP_BINARY, self::binPath(), 'check', $profPath]);
+        $this->assertSame(2, $rc0);
+        $this->assertStringContainsString('at least one check', $err0);
+
+        // Unknown flag -> exit 2 (never silent pass on typo)
+        [$rcBad, , $errBad] = self::runShell([PHP_BINARY, self::binPath(), 'check', $profPath, '--no-n+1']);
+        $this->assertSame(2, $rcBad);
+        $this->assertStringContainsString('Unknown option: --no-n+1', $errBad);
+
+        // Delta check with only 1 profile -> exit 2
+        [$rcDelta, , $errDelta] = self::runShell([PHP_BINARY, self::binPath(), 'check', $profPath, '--max-sql-delta=0']);
+        $this->assertSame(2, $rcDelta);
+        $this->assertStringContainsString('require two profile files', $errDelta);
+
+        // HTTP loop + dropped-event warning + sanitized Markdown label
+        [$rcHttp, $md] = self::runShell([
+            PHP_BINARY, self::binPath(), 'check', $profPath, '--no-http-loops', '--max-http=2', '--markdown',
+        ]);
+        $this->assertSame(1, $rcHttp);
+        $this->assertStringContainsString('Partial capture on target profile: dropped 1 SQL', $md);
+        $this->assertStringContainsString('| **FAIL** | HTTP loops |', $md);
+        $this->assertStringContainsString('| **FAIL** | HTTP calls |', $md);
+        $this->assertStringContainsString('[HTTP LOOP] 4x', $md);
+        $this->assertStringNotContainsString("\e", $md);
+        $this->assertStringNotContainsString("\x07", $md);
+        $this->assertStringContainsString("`GET /orders'bad |pipe`", $md);
+
+        // Baseline HTTP loop delta and 0% growth against 0 baseline
+        $zeroHttpPath = $this->tmpDir().'/zero_http.ztp';
+        file_put_contents($zeroHttpPath, json_encode([
+            'version' => 1,
+            'meta' => ['wall_ns' => 5_000_000, 'peak_mem_bytes' => 1024 * 1024, 'total_sql' => 0, 'total_http' => 0],
+            'funcs' => [],
+            'nodes' => [],
+            'sql' => [],
+            'http' => [],
+        ], \JSON_THROW_ON_ERROR));
+
+        [$rcNewLoop, $outNewLoop] = self::runShell([
+            PHP_BINARY, self::binPath(), 'check', $zeroHttpPath, $profPath,
+            '--no-new-http-loops', '--max-http-delta=10%', '--max-mem-delta=500K', '--max-wall-delta=2ms',
+        ]);
+        $this->assertSame(1, $rcNewLoop);
+        $this->assertStringContainsString('[FAIL] HTTP loops delta', $outNewLoop);
+        $this->assertStringContainsString('[FAIL] HTTP calls delta', $outNewLoop);
+        $this->assertStringContainsString('[FAIL] Peak memory delta', $outNewLoop);
+        $this->assertStringContainsString('[FAIL] Wall time delta', $outNewLoop);
+
+        // --no-new-n1 highlights only the newly introduced N+1 callsite, not pre-existing ones
+        $oldQ = static fn (int $i): array => [
+            'sql' => "SELECT * FROM legacy WHERE id = {$i}", 'ns' => 1000, 'caller' => 'oldFn', 'file' => 'old.php', 'line' => 5,
+        ];
+        $newQ = static fn (int $i): array => [
+            'sql' => "SELECT * FROM fresh WHERE id = {$i}", 'ns' => 1000, 'caller' => 'newFn', 'file' => 'new.php', 'line' => 12,
+        ];
+        $baseN1 = $this->tmpDir().'/base_n1.ztp';
+        $prN1 = $this->tmpDir().'/pr_n1.ztp';
+        $legacyRows = array_map($oldQ, range(1, 5));
+        $freshRows = array_map($newQ, range(1, 5));
+        file_put_contents($baseN1, json_encode(['version' => 1, 'meta' => ['wall_ns' => 1000], 'sql' => $legacyRows], \JSON_THROW_ON_ERROR));
+        file_put_contents($prN1, json_encode(['version' => 1, 'meta' => ['wall_ns' => 1000], 'sql' => [...$legacyRows, ...$freshRows]], \JSON_THROW_ON_ERROR));
+
+        [$rcOnlyNew, $outOnlyNew] = self::runShell([
+            PHP_BINARY, self::binPath(), 'check', $baseN1, $prN1, '--no-new-n1',
+        ]);
+        $this->assertSame(1, $rcOnlyNew);
+        $this->assertStringContainsString('new.php:12', $outOnlyNew);
+        $this->assertStringNotContainsString('old.php:5', $outOnlyNew);
+    }
+}

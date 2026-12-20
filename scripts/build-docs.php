@@ -84,6 +84,8 @@ function renderInline(string $text, string $baseUrl): string
             'workflows.md' => $baseUrl.'/workflows/',
             'docs/production.md' => $baseUrl.'/production/',
             'production.md' => $baseUrl.'/production/',
+            'docs/ci.md' => $baseUrl.'/ci/',
+            'ci.md' => $baseUrl.'/ci/',
             'skills/zendtop/SKILL.md' => $baseUrl.'/agents/',
             'llms.txt' => $baseUrl.'/llms.txt',
         ];
@@ -307,6 +309,7 @@ function renderLayout(string $title, string $activeNav, string $bodyHtml, string
         ['id' => 'getting-started', 'label' => 'Getting started', 'href' => $baseUrl.'/getting-started/'],
         ['id' => 'workflows', 'label' => 'Workflows', 'href' => $baseUrl.'/workflows/'],
         ['id' => 'production', 'label' => 'Production', 'href' => $baseUrl.'/production/'],
+        ['id' => 'ci', 'label' => 'CI/CD', 'href' => $baseUrl.'/ci/'],
     ];
 
     $navHtml = '';
@@ -725,7 +728,7 @@ $homeHtml = <<<HTML
 </div>
 <p><a href="{$baseUrl}/demo/flamegraph.html">Open the interactive report</a></p>
 
-<p id="commands"><a href="{$baseUrl}/workflows/">Workflows</a> · <a href="{$baseUrl}/production/">PHP-FPM</a> · <a href="https://github.com/prateekbhujel/zendtop">GitHub</a></p>
+<p id="commands"><a href="{$baseUrl}/workflows/">Workflows</a> · <a href="{$baseUrl}/production/">PHP-FPM</a> · <a href="{$baseUrl}/ci/">CI/CD</a> · <a href="https://github.com/prateekbhujel/zendtop">GitHub</a></p>
 HTML;
 
 writeOut($outDir.'/index.html', renderLayout('Overview', 'home', $homeHtml, $baseUrl, $version));
@@ -734,6 +737,7 @@ $guides = [
     ['slug' => 'getting-started', 'title' => 'Getting started', 'file' => $root.'/docs/getting-started.md'],
     ['slug' => 'workflows', 'title' => 'Workflows', 'file' => $root.'/docs/workflows.md'],
     ['slug' => 'production', 'title' => 'Production', 'file' => $root.'/docs/production.md'],
+    ['slug' => 'ci', 'title' => 'CI/CD', 'file' => $root.'/docs/ci.md'],
 ];
 
 foreach ($guides as $g) {

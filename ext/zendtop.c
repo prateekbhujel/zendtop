@@ -1877,15 +1877,21 @@ static uint64_t zt_multi_http_end_ns(const zt_multi_http_t *e, zval *ch, uint64_
         return fallback_ns;
     }
     zval args[2], result;
+    ZVAL_UNDEF(&result);
     ZVAL_COPY_VALUE(&args[0], ch);
     ZVAL_COPY_VALUE(&args[1], option);
     ZTG(reading_curl_info) = true;
     zend_call_known_function(info, NULL, NULL, &result, 2, args, NULL);
     ZTG(reading_curl_info) = false;
-    if (Z_TYPE(result) == IS_LONG && Z_LVAL(result) >= 0 && (uint64_t)Z_LVAL(result) <= (fallback_ns - e->start_offset_ns) / 1000) {
-        return e->start_offset_ns + (uint64_t)Z_LVAL(result) * 1000;
+    uint64_t end_ns = fallback_ns;
+    if (Z_TYPE(result) == IS_LONG && Z_LVAL(result) >= 0
+        && fallback_ns >= e->start_offset_ns
+        && (uint64_t)Z_LVAL(result) <= (fallback_ns - e->start_offset_ns) / 1000
+    ) {
+        end_ns = e->start_offset_ns + (uint64_t)Z_LVAL(result) * 1000;
     }
-    return fallback_ns;
+    zval_ptr_dtor(&result);
+    return end_ns;
 }
 
 static void zt_multi_http_finish_at(uint32_t idx, uint64_t fallback_end_ns) {
@@ -1917,6 +1923,9 @@ static void zt_multi_http_finish_at(uint32_t idx, uint64_t fallback_end_ns) {
 static void zt_multi_http_finish_handle(zval *mh, zval *ch, uint64_t end_ns, bool completed) {
     ZVAL_DEREF(mh);
     ZVAL_DEREF(ch);
+    if (Z_TYPE_P(mh) != IS_OBJECT || Z_TYPE_P(ch) != IS_OBJECT) {
+        return;
+    }
     for (uint32_t i = 0; i < ZTG(multi_http_count); i++) {
         zt_multi_http_t *e = &ZTG(multi_http)[i];
         if (e->mh_handle == Z_OBJ_HANDLE_P(mh) && e->ch_handle == Z_OBJ_HANDLE_P(ch)) {
