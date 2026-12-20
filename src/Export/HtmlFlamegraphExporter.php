@@ -130,7 +130,7 @@ final class HtmlFlamegraphExporter
 
         $nPlusOne = $profile->nPlusOneCount();
         $httpLoops = $profile->httpNPlusOneCount();
-        $dropped = $profile->sqlDropped + $profile->httpDropped;
+        $dropped = $profile->sqlDropped + $profile->httpDropped + $profile->nodesDropped;
         $template = <<<'HTML'
 <!DOCTYPE html>
 <html lang="en">

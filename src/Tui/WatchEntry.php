@@ -31,6 +31,8 @@ final readonly class WatchEntry
         public int $compileCount = 0,
         public int $totalHttp = 0,
         public int $httpLoops = 0,
+        public string $app = '',
+        public int $nodesDropped = 0,
     ) {}
 
     public static function fromProfile(Profile $p): self
@@ -60,6 +62,8 @@ final readonly class WatchEntry
             compileCount: $p->compileCount,
             totalHttp: $p->totalHttp,
             httpLoops: $p->httpNPlusOneCount(),
+            app: $p->app,
+            nodesDropped: $p->nodesDropped,
         );
     }
 

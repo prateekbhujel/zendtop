@@ -29,8 +29,8 @@ final class MarkdownDiffExporter
             $lines[] = $diff->tracingNote;
             $lines[] = '';
         }
-        $beforeDropped = $b->sqlDropped + $b->httpDropped;
-        $afterDropped = $a->sqlDropped + $a->httpDropped;
+        $beforeDropped = $b->sqlDropped + $b->httpDropped + $b->nodesDropped;
+        $afterDropped = $a->sqlDropped + $a->httpDropped + $a->nodesDropped;
         if ($beforeDropped || $afterDropped) {
             $lines[] = "Partial capture. Dropped events before and after were {$beforeDropped} and {$afterDropped}.";
             $lines[] = '';

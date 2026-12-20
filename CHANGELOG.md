@@ -4,6 +4,7 @@ All notable changes to `zendtop` are documented in this file.
 
 ## [Unreleased]
 
+- Add production safety INI settings (`zendtop.sample_rate`, `zendtop.min_wall_ms`, `zendtop.max_nodes`, `zendtop.max_files`) and multi-app tagging (`zendtop.app`, `zendtop watch <dir1> <dir2>`, `a` app filter in `watch`).
 - Detect back-to-back sequential outgoing HTTP calls and estimate potential wall-time savings if run in parallel (Overview findings, CLI `--summary`, and HTML I/O Waterfall).
 - Diffs show both call counts without a percentage when the two runs traced different PHP internals.
 

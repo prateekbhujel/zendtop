@@ -149,6 +149,8 @@ final class ProfileLoader
             totalHttpNs: (int) ($meta['total_http_ns'] ?? array_sum(array_column($httpEvents, 'ns'))),
             httpDropped: (int) ($meta['http_dropped'] ?? 0),
             httpEvents: $httpEvents,
+            app: (string) ($meta['app'] ?? ''),
+            nodesDropped: (int) ($meta['nodes_dropped'] ?? 0),
         );
     }
 
@@ -185,6 +187,7 @@ final class ProfileLoader
         $gcFreedBytes = 0;
         $compileCount = 0;
         $compileNs = 0;
+        $nodesDropped = 0;
         $procCount = 0;
 
         foreach ($paths as $path) {
@@ -235,6 +238,7 @@ final class ProfileLoader
             $gcFreedBytes += (int) ($meta['gc_freed_bytes'] ?? 0);
             $compileCount += (int) ($meta['compile_count'] ?? 0);
             $compileNs += (int) ($meta['compile_ns'] ?? 0);
+            $nodesDropped += (int) ($meta['nodes_dropped'] ?? 0);
 
             /** @var array<int, int> $localToGlobalFunc */
             $localToGlobalFunc = [];
@@ -360,6 +364,12 @@ final class ProfileLoader
         }
         if (\is_array($primaryMeta['extra_internals'] ?? null) && [] !== $primaryMeta['extra_internals']) {
             $outMeta['extra_internals'] = array_values($primaryMeta['extra_internals']);
+        }
+        if (!empty($primaryMeta['app'])) {
+            $outMeta['app'] = (string) $primaryMeta['app'];
+        }
+        if ($nodesDropped > 0) {
+            $outMeta['nodes_dropped'] = $nodesDropped;
         }
         if (!empty($primaryMeta['http_method'])) {
             $outMeta['http_method'] = (string) $primaryMeta['http_method'];

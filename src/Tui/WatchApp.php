@@ -20,18 +20,25 @@ final class WatchApp
     /** @var list<WatchEntry> Newest request first */
     public array $profiles = [];
 
+    /** @var list<string> */
+    private readonly array $watchDirs;
+
     public int $cursor = 0;
     public int $scroll = 0;
     public ?WatchEntry $baseline = null;
+    public ?string $appFilter = null;
     public ?string $flashMessage = null;
 
+    /** @param string|list<string> $watchDir */
     public function __construct(
         private readonly TerminalDriver $driver,
-        private readonly string $watchDir,
+        string|array $watchDir,
         private readonly string $modeTitle,
         private readonly string $targetLabel,
         private readonly string $emptyHint,
-    ) {}
+    ) {
+        $this->watchDirs = \is_array($watchDir) ? array_values($watchDir) : [$watchDir];
+    }
 
     public function run(): void
     {
@@ -83,8 +90,9 @@ final class WatchApp
                 if ('quit' === $action) {
                     break;
                 }
-                if ('inspect' === $action && isset($this->profiles[$this->cursor])) {
-                    $profile = $this->loadFullProfile($this->profiles[$this->cursor]);
+                $visible = $this->visibleProfiles();
+                if ('inspect' === $action && isset($visible[$this->cursor])) {
+                    $profile = $this->loadFullProfile($visible[$this->cursor]);
                     if (null !== $profile) {
                         $app = new App($this->driver);
                         $app->run($profile, null, AppState::TAB_OVERVIEW, false);
@@ -92,9 +100,9 @@ final class WatchApp
                         $this->driver->setTitle('zendtop '.$this->modeTitle.' - '.$this->targetLabel);
                         $clearNext = true;
                     }
-                } elseif ('diff' === $action && null !== $this->baseline && isset($this->profiles[$this->cursor])) {
+                } elseif ('diff' === $action && null !== $this->baseline && isset($visible[$this->cursor])) {
                     $baseProfile = $this->loadFullProfile($this->baseline);
-                    $selProfile = null !== $baseProfile ? $this->loadFullProfile($this->profiles[$this->cursor]) : null;
+                    $selProfile = null !== $baseProfile ? $this->loadFullProfile($visible[$this->cursor]) : null;
                     if (null !== $baseProfile && null !== $selProfile) {
                         $diff = ProfileDiff::compare($baseProfile, $selProfile);
                         $app = new App($this->driver);
@@ -117,12 +125,16 @@ final class WatchApp
      */
     public function pollDirectory(): int
     {
-        if (!is_dir($this->watchDir)) {
-            return 0;
+        $files = [];
+        foreach ($this->watchDirs as $dir) {
+            if (!is_dir($dir)) {
+                continue;
+            }
+            foreach (glob(rtrim($dir, '/\\').'/*.ztp') ?: [] as $f) {
+                $files[] = $f;
+            }
         }
-
-        $files = glob(rtrim($this->watchDir, '/\\').'/*.ztp') ?: [];
-        sort($files);
+        usort($files, static fn (string $a, string $b): int => (basename($a) <=> basename($b)) ?: ($a <=> $b));
 
         if ([] !== $this->seenFiles) {
             $this->seenFiles = array_intersect_key($this->seenFiles, array_flip($files));
@@ -202,37 +214,52 @@ final class WatchApp
     {
         $this->flashMessage = null;
 
+        $visible = $this->visibleProfiles();
+        $visibleCount = \count($visible);
+
         if ('q' === $key || "\x03" === $key) {
             return 'quit';
         }
         if ('down' === $key || 'j' === $key) {
-            if ($this->cursor + 1 < \count($this->profiles)) {
+            if ($this->cursor + 1 < $visibleCount) {
                 $this->cursor++;
             }
         } elseif ('up' === $key || 'k' === $key) {
             $this->cursor = max(0, $this->cursor - 1);
         } elseif ('pagedown' === $key) {
-            $this->cursor = min(max(0, \count($this->profiles) - 1), $this->cursor + 8);
+            $this->cursor = min(max(0, $visibleCount - 1), $this->cursor + 8);
         } elseif ('pageup' === $key) {
             $this->cursor = max(0, $this->cursor - 8);
         } elseif ('home' === $key) {
             $this->cursor = 0;
             $this->scroll = 0;
         } elseif ('end' === $key) {
-            $this->cursor = max(0, \count($this->profiles) - 1);
+            $this->cursor = max(0, $visibleCount - 1);
         } elseif ('enter' === $key) {
-            if (isset($this->profiles[$this->cursor])) {
+            if (isset($visible[$this->cursor])) {
                 return 'inspect';
             }
+        } elseif ('a' === $key) {
+            $apps = $this->distinctApps();
+            if ([] === $apps) {
+                $this->appFilter = null;
+            } elseif (null === $this->appFilter) {
+                $this->appFilter = $apps[0];
+            } else {
+                $idx = array_search($this->appFilter, $apps, true);
+                $this->appFilter = (false === $idx || $idx + 1 >= \count($apps)) ? null : $apps[$idx + 1];
+            }
+            $this->cursor = 0;
+            $this->scroll = 0;
         } elseif ('b' === $key) {
-            if (isset($this->profiles[$this->cursor])) {
-                $this->baseline = $this->profiles[$this->cursor];
+            if (isset($visible[$this->cursor])) {
+                $this->baseline = $visible[$this->cursor];
                 $this->flashMessage = 'Baseline: '.$this->baseline->displayScript().' ('.Format::ns($this->baseline->wallNs).') · press d on another request to diff';
             }
         } elseif ('d' === $key) {
             if (null === $this->baseline) {
                 $this->flashMessage = 'Press b on a request to set a baseline first.';
-            } elseif (isset($this->profiles[$this->cursor])) {
+            } elseif (isset($visible[$this->cursor])) {
                 return 'diff';
             }
         } elseif ('c' === $key) {
@@ -240,10 +267,39 @@ final class WatchApp
             $this->cursor = 0;
             $this->scroll = 0;
             $this->baseline = null;
+            $this->appFilter = null;
             $this->flashMessage = 'Cleared.';
         }
 
         return 'stay';
+    }
+
+    /** @return list<string> */
+    private function distinctApps(): array
+    {
+        $seen = [];
+        foreach ($this->profiles as $p) {
+            if ('' !== $p->app) {
+                $seen[$p->app] = true;
+            }
+        }
+        $apps = array_keys($seen);
+        sort($apps, \SORT_STRING);
+
+        return $apps;
+    }
+
+    /** @return list<WatchEntry> */
+    private function visibleProfiles(): array
+    {
+        if (null === $this->appFilter) {
+            return $this->profiles;
+        }
+
+        return array_values(array_filter(
+            $this->profiles,
+            fn (WatchEntry $p): bool => $p->app === $this->appFilter,
+        ));
     }
 
     public function renderFrame(int $cols, int $rows, bool $clearScreen = false): string
@@ -302,12 +358,15 @@ final class WatchApp
     /** @return list<string> */
     private function renderBody(int $cols, int $height): array
     {
-        $count = \count($this->profiles);
+        $visible = $this->visibleProfiles();
+        $apps = $this->distinctApps();
+        $showAppCol = [] !== $apps;
+        $count = \count($visible);
         $slowest = 0;
         $maxMem = 0;
         $withLoops = 0;
         $sumWall = 0;
-        foreach ($this->profiles as $p) {
+        foreach ($visible as $p) {
             $sumWall += $p->wallNs;
             if ($p->wallNs > $slowest) {
                 $slowest = $p->wallNs;
@@ -331,6 +390,11 @@ final class WatchApp
                 ? Ansi::style(Theme::RED, Theme::BG, true).sprintf('%d with loops', $withLoops)
                 : Ansi::style(Theme::GREEN, Theme::BG).'0 loops',
         ];
+        if (null !== $this->appFilter) {
+            $statItems[] = Ansi::style(Theme::TEAL, Theme::BG, true).'app '.$this->appFilter;
+        } elseif (\count($apps) > 1) {
+            $statItems[] = Ansi::style(Theme::MUTED, Theme::BG).\count($apps).' apps';
+        }
         $sep = Ansi::style(Theme::BORDER, Theme::BG).' · ';
         $strip = '';
         $used = 0;
@@ -367,17 +431,19 @@ final class WatchApp
 
         $compact = $cols < 96;
         $timeW = 8;
+        $appW = $showAppCol ? ($compact ? 9 : 13) : 0;
         $statW = $compact ? 4 : 6;
         $methW = $compact ? 4 : 6;
         $wallW = $compact ? 8 : 10;
         $memW = $compact ? 7 : 9;
         $sqlW = $compact ? 5 : 6;
         $issW = 8;
-        $fixedW = 2 + $timeW + 1 + $statW + 1 + $methW + 1 + 1 + $wallW + 1 + $memW + 1 + $sqlW + 1 + $issW;
-        $uriW = max(12, $cols - $fixedW);
+        $fixedW = 2 + $timeW + ($appW > 0 ? 1 + $appW : 0) + 1 + $statW + 1 + $methW + 1 + 1 + $wallW + 1 + $memW + 1 + $sqlW + 1 + $issW;
+        $uriW = max(10, $cols - $fixedW);
 
         $lines[] = Ansi::style(Theme::SUBTLE, Theme::BG, true)
             .'  '.Ansi::pad('Time', $timeW)
+            .($appW > 0 ? ' '.Ansi::pad('App', $appW) : '')
             .' '.Ansi::pad($compact ? 'Code' : 'Status', $statW)
             .' '.Ansi::pad($compact ? 'Mth' : 'Method', $methW)
             .' '.Ansi::pad('Endpoint / Script', $uriW)
@@ -401,11 +467,11 @@ final class WatchApp
         } else {
             for ($i = 0; $i < $listH; $i++) {
                 $idx = $this->scroll + $i;
-                if (!isset($this->profiles[$idx])) {
+                if (!isset($visible[$idx])) {
                     $lines[] = '';
                     continue;
                 }
-                $p = $this->profiles[$idx];
+                $p = $visible[$idx];
                 $sel = ($idx === $this->cursor);
                 $isBase = ($this->baseline === $p);
                 $rowBg = $sel ? Theme::SELECT_BG : Theme::BG;
@@ -438,6 +504,7 @@ final class WatchApp
 
                 $lines[] = $gutter.' '
                     .Ansi::style($sel ? Theme::TEXT : Theme::SUBTLE, $rowBg).Ansi::pad($timeStr, $timeW)
+                    .($appW > 0 ? ' '.Ansi::style($sel ? Theme::TEXT_BRIGHT : Theme::TEAL, $rowBg).Ansi::pad(Format::truncate('' !== $p->app ? $p->app : '-', $appW), $appW) : '')
                     .' '.Ansi::style($statusColor, $rowBg, true).Ansi::pad(Format::truncate($status, $statW), $statW)
                     .' '.Ansi::style(Theme::BRAND, $rowBg, $sel).Ansi::pad(Format::truncate($method, $methW), $methW)
                     .' '.Ansi::style($sel ? Theme::TEXT_BRIGHT : Theme::TEXT, $rowBg, $sel).Ansi::pad(Format::truncate($endpoint, $uriW), $uriW)
@@ -451,7 +518,7 @@ final class WatchApp
         $lines[] = UiBox::rule($cols);
 
         // Compact selected request preview
-        $selProfile = $this->profiles[$this->cursor] ?? null;
+        $selProfile = $visible[$this->cursor] ?? null;
         $lines[] = UiBox::sectionHeader('Selected Request', $cols, null !== $selProfile ? Format::ns($selProfile->wallNs) : null);
 
         if (null !== $selProfile) {
@@ -499,13 +566,17 @@ final class WatchApp
             ['enter', 'inspect'],
             ['b', 'baseline'],
             ['d', 'diff'],
-            ['c', 'clear'],
-            ['q', 'quit'],
         ];
+        if ([] !== $this->distinctApps()) {
+            $items[] = ['a', null !== $this->appFilter ? 'app: '.$this->appFilter : 'app'];
+        }
+        $items[] = ['c', 'clear'];
+        $items[] = ['q', 'quit'];
+        $sep = $cols < 92 ? '  ' : '   ';
         $line = Ansi::bgRgb($bg).' ';
         foreach ($items as [$key, $label]) {
             $line .= Ansi::style(Theme::TEXT_BRIGHT, $bg, true).$key
-                .Ansi::style(Theme::MUTED, $bg).' '.$label.'   ';
+                .Ansi::style(Theme::MUTED, $bg).' '.$label.$sep;
         }
 
         return Ansi::fitAnsi($line, $cols, $bg);

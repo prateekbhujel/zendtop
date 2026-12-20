@@ -26,6 +26,11 @@ final class SecurityTest extends TestCase
         $this->assertSame(4, $ini['acc']['zendtop.output_dir'] ?? 0);
         $this->assertSame(4, $ini['acc']['zendtop.all_internals'] ?? 0);
         $this->assertSame(4, $ini['acc']['zendtop.internals'] ?? 0);
+        $this->assertSame(4, $ini['acc']['zendtop.app'] ?? 0);
+        $this->assertSame(4, $ini['acc']['zendtop.sample_rate'] ?? 0);
+        $this->assertSame(4, $ini['acc']['zendtop.min_wall_ms'] ?? 0);
+        $this->assertSame(4, $ini['acc']['zendtop.max_nodes'] ?? 0);
+        $this->assertSame(4, $ini['acc']['zendtop.max_files'] ?? 0);
     }
 
     public function testPhpIniSystemPrecedenceBlocksEnvOverrides(): void

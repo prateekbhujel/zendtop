@@ -504,27 +504,35 @@ final class Application
     /** @param list<string> $args */
     private function cmdWatch(array $args): int
     {
-        $dir = $args[0] ?? (sys_get_temp_dir().'/zendtop-watch');
-        if (!is_dir($dir) && !@mkdir($dir, 0750, true) && !is_dir($dir)) {
-            fwrite(\STDERR, "Unable to create watch directory: {$dir}\n");
+        $dirs = array_values(array_filter($args, static fn (string $a): bool => '' !== $a && !str_starts_with($a, '-')));
+        if ([] === $dirs) {
+            $dirs = [sys_get_temp_dir().'/zendtop-watch'];
+        }
+        foreach ($dirs as $dir) {
+            if (!is_dir($dir) && !@mkdir($dir, 0750, true) && !is_dir($dir)) {
+                fwrite(\STDERR, "Unable to create watch directory: {$dir}\n");
 
-            return 1;
+                return 1;
+            }
         }
 
+        $targetLabel = 1 === \count($dirs) ? $dirs[0] : \count($dirs).' dirs';
         if (!stream_isatty(\STDOUT) || !stream_isatty(\STDIN)) {
-            fwrite(\STDOUT, "Watching {$dir} (interactive TTY required for TUI).\n");
+            fwrite(\STDOUT, 'Watching '.implode(', ', $dirs)." (interactive TTY required for TUI).\n");
 
             return 0;
         }
 
-        $hint = "Watching {$dir}\n\n"
+        $firstDir = $dirs[0];
+        $hint = 'Watching '.implode(', ', $dirs)."\n\n"
             ."In php.ini:\n"
-            ."  zendtop.output_dir={$dir}\n"
-            ."  zendtop.trigger=<secret>   (required on prod)\n\n"
+            ."  zendtop.output_dir={$firstDir}\n"
+            ."  zendtop.trigger=<secret>   (required on prod)\n"
+            ."  zendtop.app=my-app         (optional, for multi-app)\n\n"
             ."Trigger one request:\n"
             ."  curl -H \"X-ZendTop: <secret>\" https://your-app.com/slow-page";
 
-        $watch = new WatchApp($this->createDriver(), $dir, 'watch', $dir, $hint);
+        $watch = new WatchApp($this->createDriver(), $dirs, 'watch', $targetLabel, $hint);
         $watch->run();
 
         return 0;
@@ -832,12 +840,16 @@ TEXT);
         if ($p->compileCount > 0) {
             $parts[] = sprintf('Compile: %d (%s)', $p->compileCount, Format::ns($p->compileNs));
         }
+        if ('' !== $p->app) {
+            $parts[] = 'App: '.$p->app;
+        }
         if ($p->processes > 1) {
             $parts[] = 'Procs: '.$p->processes;
         }
         fwrite(\STDOUT, '   '.implode(' | ', $parts)."\n");
-        if ($p->sqlDropped || $p->httpDropped) {
-            fwrite(\STDOUT, "   Partial capture. Dropped {$p->sqlDropped} SQL and {$p->httpDropped} HTTP events.\n");
+        if ($p->sqlDropped || $p->httpDropped || $p->nodesDropped) {
+            $suffix = $p->nodesDropped ? " and {$p->nodesDropped} call nodes" : '';
+            fwrite(\STDOUT, "   Partial capture. Dropped {$p->sqlDropped} SQL and {$p->httpDropped} HTTP events{$suffix}.\n");
         }
 
         $internalsNote = match ($p->internalsMode) {

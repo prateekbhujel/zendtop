@@ -642,4 +642,74 @@ PHP,
         $this->assertSame(0, $onProfs[1]->compileCount);
         $this->assertSame(0, $onProfs[1]->compileNs);
     }
+
+    public function testProductionSafetySampleRateMinWallMaxNodesMaxFilesAndAppTag(): void
+    {
+        // 1. sample_rate=0 skips profiling completely
+        $zeroOut = $this->tmpDir().'/sample_zero.ztp';
+        [$rc] = self::runShell([
+            PHP_BINARY, '-d', 'extension='.self::extPath(),
+            '-d', 'zendtop.output="'.$zeroOut.'"',
+            '-d', 'zendtop.sample_rate=0',
+            '-r', 'echo "ok";',
+        ]);
+        $this->assertSame(0, $rc);
+        $this->assertFileDoesNotExist($zeroOut);
+
+        // 2. min_wall_ms skips fast requests and keeps slow requests
+        $fastOut = $this->tmpDir().'/min_fast.ztp';
+        $slowOut = $this->tmpDir().'/min_slow.ztp';
+        [$rc1] = self::runShell([
+            PHP_BINARY, '-d', 'extension='.self::extPath(),
+            '-d', 'zendtop.output="'.$fastOut.'"',
+            '-d', 'zendtop.min_wall_ms=60',
+            '-r', 'echo "fast";',
+        ]);
+        [$rc2] = self::runShell([
+            PHP_BINARY, '-d', 'extension='.self::extPath(),
+            '-d', 'zendtop.output="'.$slowOut.'"',
+            '-d', 'zendtop.min_wall_ms=30',
+            '-d', 'zendtop.app=shop-api',
+            '-r', 'usleep(45000); echo "slow";',
+        ]);
+        $this->assertSame(0, $rc1);
+        $this->assertSame(0, $rc2);
+        $this->assertFileDoesNotExist($fastOut);
+        $this->assertFileExists($slowOut);
+        $slowProf = ProfileLoader::loadFile($slowOut);
+        $this->assertSame('shop-api', $slowProf->app);
+        $this->assertGreaterThanOrEqual(30_000_000, $slowProf->wallNs);
+
+        // 3. max_nodes caps call tree size, reports nodes_dropped, and keeps 0ns/0B tree math
+        $capOut = $this->tmpDir().'/max_nodes.ztp';
+        [$rc3] = self::runShell([
+            PHP_BINARY, '-d', 'extension='.self::extPath(),
+            '-d', 'zendtop.output="'.$capOut.'"',
+            '-d', 'zendtop.max_nodes=4',
+            '-r', 'function f1(){} function f2(){} function f3(){} function f4(){} function f5(){} function f6(){} f1();f2();f3();f4();f5();f6();',
+        ]);
+        $this->assertSame(0, $rc3);
+        $capProf = ProfileLoader::loadFile($capOut);
+        $this->assertSame(4, \count($capProf->nodes));
+        $this->assertGreaterThanOrEqual(3, $capProf->nodesDropped);
+        foreach ($capProf->nodes as $node) {
+            $this->assertSame($node->selfNs + array_sum(array_column($node->children, 'inclNs')), $node->inclNs);
+            $this->assertSame($node->selfNetAlloc + array_sum(array_column($node->children, 'inclNetAlloc')), $node->inclNetAlloc);
+        }
+
+        // 4. max_files prunes oldest .ztp files in output_dir
+        $ringDir = $this->tmpDir().'/ring-dir';
+        mkdir($ringDir, 0700, true);
+        for ($i = 0; $i < 5; $i++) {
+            [$rcRing] = self::runShell([
+                PHP_BINARY, '-d', 'extension='.self::extPath(),
+                '-d', 'zendtop.output_dir="'.$ringDir.'"',
+                '-d', 'zendtop.max_files=2',
+                '-r', 'echo '.$i.';',
+            ]);
+            $this->assertSame(0, $rcRing);
+        }
+        $remaining = glob($ringDir.'/*.ztp') ?: [];
+        $this->assertCount(2, $remaining);
+    }
 }

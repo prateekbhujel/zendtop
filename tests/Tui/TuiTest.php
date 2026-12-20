@@ -425,4 +425,52 @@ final class TuiTest extends TestCase
         $clamped = WindowsTerminalDriver::parseModeConSize("Lines: 9001\nColumns: 120\n");
         $this->assertSame(['cols' => 120, 'rows' => 30], $clamped);
     }
+
+    public function testWatchAppSupportsMultipleDirectoriesAndAppFilter(): void
+    {
+        $dirA = $this->tmpDir().'/app-a';
+        $dirB = $this->tmpDir().'/app-b';
+        mkdir($dirA, 0700, true);
+        mkdir($dirB, 0700, true);
+
+        file_put_contents($dirA.'/1000000001-1-000001.ztp', json_encode([
+            'version' => 1,
+            'meta' => ['app' => 'shop-api', 'http_method' => 'GET', 'http_uri' => '/orders', 'http_status' => 200, 'wall_ns' => 15_000_000, 'peak_mem_bytes' => 2_097_152],
+        ], \JSON_THROW_ON_ERROR));
+        file_put_contents($dirB.'/1000000002-2-000001.ztp', json_encode([
+            'version' => 1,
+            'meta' => ['app' => 'billing', 'http_method' => 'POST', 'http_uri' => '/charge', 'http_status' => 200, 'wall_ns' => 25_000_000, 'peak_mem_bytes' => 4_194_304],
+        ], \JSON_THROW_ON_ERROR));
+
+        $watch = new WatchApp(self::dummyDriver(), [$dirA, $dirB], 'watch', '2 dirs', 'hint');
+        $this->assertSame(2, $watch->pollDirectory());
+        $this->assertCount(2, $watch->profiles);
+
+        // Strict 80x22 fit with the App column visible
+        $f80 = $watch->renderFrame(80, 22);
+        preg_match_all('/\e\[(\d+);1H(.*?)\e\[K/s', $f80, $rowsMatch, \PREG_SET_ORDER);
+        $this->assertSame(22, \count($rowsMatch));
+        foreach ($rowsMatch as $rm) {
+            $this->assertLessThan(81, Ansi::visibleLen($rm[2]), "WatchApp row {$rm[1]} exceeded 80 cols");
+        }
+        $plainAll = Ansi::strip($f80);
+        $this->assertStringContainsString('shop-api', $plainAll);
+        $this->assertStringContainsString('billing', $plainAll);
+
+        // Press 'a' to cycle app filter: null -> billing -> shop-api -> null
+        $watch->handleKey('a');
+        $this->assertSame('billing', $watch->appFilter);
+        $plainBilling = Ansi::strip($watch->renderFrame(120, 28));
+        $this->assertStringContainsString('/charge', $plainBilling);
+        $this->assertStringNotContainsString('/orders', $plainBilling);
+
+        $watch->handleKey('a');
+        $this->assertSame('shop-api', $watch->appFilter);
+        $plainShop = Ansi::strip($watch->renderFrame(120, 28));
+        $this->assertStringContainsString('/orders', $plainShop);
+        $this->assertStringNotContainsString('/charge', $plainShop);
+
+        $watch->handleKey('a');
+        $this->assertNull($watch->appFilter);
+    }
 }

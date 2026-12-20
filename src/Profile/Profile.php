@@ -63,6 +63,8 @@ final class Profile
         public readonly int $totalHttpNs = 0,
         public readonly int $httpDropped = 0,
         public readonly array $httpEvents = [],
+        public readonly string $app = '',
+        public readonly int $nodesDropped = 0,
     ) {}
 
     public function totalMetric(string $mode): int
