@@ -40,6 +40,7 @@ final class SecurityTest extends TestCase
         $this->assertSame(4, $ini['acc']['zendtop.min_wall_ms'] ?? 0);
         $this->assertSame(4, $ini['acc']['zendtop.max_nodes'] ?? 0);
         $this->assertSame(4, $ini['acc']['zendtop.max_files'] ?? 0);
+        $this->assertSame(4, $ini['acc']['zendtop.worker'] ?? 0);
     }
 
     public function testPhpIniSystemPrecedenceBlocksEnvOverrides(): void
@@ -128,6 +129,10 @@ final class SecurityTest extends TestCase
             'version' => 1,
             'meta' => [
                 'app' => "shop{$osc}",
+                'label' => "job{$osc}\nfake",
+                'session_calls' => 1,
+                'session_ns' => 25_000_000,
+                'session_caller' => "Sess{$osc}::boot",
                 'http_method' => "GET{$csi}",
                 'http_uri' => "/orders`![x](https://evil.test){$osc}\n## Fake",
                 'http_status' => 200,
@@ -143,6 +148,9 @@ final class SecurityTest extends TestCase
         $this->assertStringNotContainsString("\x07", $prof->httpUri);
         $this->assertStringNotContainsString("\n", $prof->httpUri);
         $this->assertStringNotContainsString("\e", $prof->app);
+        $this->assertStringNotContainsString("\e", $prof->label);
+        $this->assertStringNotContainsString("\n", $prof->label);
+        $this->assertStringNotContainsString("\e", $prof->sessionCaller);
 
         $frame = DashboardRenderer::renderFrame(new AppState($prof), 100, 26);
         $this->assertStringNotContainsString(']52;', $frame);
@@ -158,8 +166,22 @@ final class SecurityTest extends TestCase
         $md = MarkdownDiffExporter::export(ProfileDiff::compare($prof, $prof));
         $this->assertStringNotContainsString(']52;', $md);
         $this->assertStringNotContainsString("\n## Fake", $md);
-        $this->assertStringContainsString("`GETRED /orders'![x](https://evil.test) ## Fake`", $md);
+        $this->assertStringContainsString("`job fake`", $md);
         $this->assertStringContainsString("| `fn' \\|evil` |", $md);
+
+        $uriOnly = ProfileLoader::fromJson(json_encode([
+            'version' => 1,
+            'meta' => [
+                'http_method' => "GET{$csi}",
+                'http_uri' => "/orders`![x](https://evil.test){$osc}\n## Fake",
+                'http_status' => 200,
+                'wall_ns' => 5_000_000,
+            ],
+            'funcs' => [],
+            'nodes' => [],
+        ], \JSON_THROW_ON_ERROR));
+        $mdUri = MarkdownDiffExporter::export(ProfileDiff::compare($uriOnly, $uriOnly));
+        $this->assertStringContainsString("`GETRED /orders'![x](https://evil.test) ## Fake`", $mdUri);
 
         $badPathProf = ProfileLoader::fromJson(json_encode([
             'version' => 1,

@@ -5,6 +5,9 @@ All notable changes to `zendtop` are documented in this file.
 ## [Unreleased]
 
 - Fixed HTTP estimates and source links when several lines call the same endpoint or one request runs inside another.
+- Capture parallel `curl_multi_*` calls and count overlapping HTTP time once per process.
+- Show the slowest `session_start()` call and its source line under `SESS`.
+- Profile one job at a time with `zendtop.worker=1`, `zendtop_start()` and `zendtop_stop()`. ([#7](https://github.com/prateekbhujel/zendtop/issues/7))
 
 ## [0.2.4] - 2026-12-20
 

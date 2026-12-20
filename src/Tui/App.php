@@ -290,7 +290,8 @@ final class App
                     return true;
                 }
                 if (null !== $d->funcId) {
-                    $this->openFunction($state, $d->funcId, Diagnostic::KIND_MEMORY === $d->kind ? 'memory' : 'time');
+                    $nodeId = Diagnostic::KIND_SESSION === $d->kind ? $p->sessionNodeId : -1;
+                    $this->openFunction($state, $d->funcId, Diagnostic::KIND_MEMORY === $d->kind ? 'memory' : 'time', $nodeId);
                 }
             } else {
                 $funcs = $p->sortedFuncs($state->sortBy);
@@ -316,9 +317,9 @@ final class App
         return true;
     }
 
-    private function openFunction(AppState $state, int $id, string $metric): void
+    private function openFunction(AppState $state, int $id, string $metric, int $nodeId = -1): void
     {
-        $node = $state->profile->hottestNodeForFunc($id, $metric);
+        $node = $state->profile->nodes[$nodeId] ?? $state->profile->hottestNodeForFunc($id, $metric);
         if (null === $node) {
             $state->flashMessage = 'No call frame recorded.';
 

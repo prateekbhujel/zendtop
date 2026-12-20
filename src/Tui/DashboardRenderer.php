@@ -196,8 +196,11 @@ final class DashboardRenderer
                 .Ansi::style(Theme::MUTED, Theme::BG).' ('.self::compactCount($p->totalSql).')';
         }
         if ($p->totalHttp > 0) {
-            $items[] = Ansi::style(Theme::MUTED, Theme::BG).'http '.Ansi::style(Theme::HTTP, Theme::BG, true).Format::ns($p->totalHttpNs)
+            $items[] = Ansi::style(Theme::MUTED, Theme::BG).'http '.Ansi::style(Theme::HTTP, Theme::BG, true).Format::ns($p->httpWallNs())
                 .Ansi::style(Theme::MUTED, Theme::BG).' ('.self::compactCount($p->totalHttp).')';
+        }
+        if ($p->sessionNs >= 10_000_000) {
+            $items[] = Ansi::style(Theme::MUTED, Theme::BG).'sess '.Ansi::style(Theme::AMBER, Theme::BG, true).Format::ns($p->sessionNs);
         }
         if ($p->gcRuns > 0) {
             $items[] = Ansi::style(Theme::MUTED, Theme::BG).'gc '.Ansi::style(Theme::PURPLE, Theme::BG, true).Format::ns($p->gcNs)
@@ -243,7 +246,7 @@ final class DashboardRenderer
     private static function renderAnatomyBar(Profile $p, int $width): string
     {
         $sqlNs = max(0, $p->totalSqlNs);
-        $httpNs = max(0, $p->totalHttpNs);
+        $httpNs = $p->httpWallNs();
         $gcNs = max(0, $p->gcNs);
         $cmpNs = max(0, $p->compileNs);
         $subTotal = $sqlNs + $httpNs + $gcNs + $cmpNs;
@@ -934,14 +937,14 @@ final class DashboardRenderer
                 $p->totalSql,
                 Format::ns($p->totalSqlNs),
                 $p->totalHttp,
-                Format::ns($p->totalHttpNs),
+                Format::ns($p->httpWallNs()),
             );
         } elseif ($p->totalHttp > 0) {
             $headerTitle = sprintf(
                 'Outgoing HTTP · %d endpoints · %d reqs · %s',
                 \count($p->httpGroups()),
                 $p->totalHttp,
-                Format::ns($p->totalHttpNs),
+                Format::ns($p->httpWallNs()),
             );
         } else {
             $headerTitle = sprintf(
@@ -1016,7 +1019,7 @@ final class DashboardRenderer
                     $isHot = HttpGroup::SEVERITY_N_PLUS_ONE === $hg->severity;
                     $locColor = $sel ? Theme::TEXT_BRIGHT : Theme::HTTP;
                     $cnt = $hg->count;
-                    $totNs = $hg->totalNs;
+                    $totNs = $hg->wallNs();
                     $avgNs = $hg->avgNs();
                     $locStr = $hg->tableLocation();
                     $stmtStr = $hg->normalizedUrl;
@@ -1112,7 +1115,7 @@ final class DashboardRenderer
             ];
             $detailRows = array_merge($detailRows, self::renderMetricGrid([
                 ['Requests', Format::count($hg->count).'x'],
-                ['Total HTTP', Format::ns($hg->totalNs).' ('.Format::pct($hg->totalNs, $duration).')'],
+                ['HTTP time', Format::ns($hg->wallNs()).' ('.Format::pct($hg->wallNs(), $duration).')'],
                 ['Avg Req', Format::ns($hg->avgNs())],
                 ['Max Req', Format::ns($hg->maxNs)],
             ], $leftW, $compactBottom));
@@ -1219,7 +1222,7 @@ final class DashboardRenderer
         }
         if ($b->totalHttp > 0 || $a->totalHttp > 0) {
             $metrics[] = ['HTTP Calls', $b->totalHttp, $a->totalHttp, Format::count($b->totalHttp), Format::count($a->totalHttp)];
-            $metrics[] = ['HTTP Time', $b->totalHttpNs, $a->totalHttpNs, Format::ns($b->totalHttpNs), Format::ns($a->totalHttpNs)];
+            $metrics[] = ['HTTP Time', $b->httpWallNs(), $a->httpWallNs(), Format::ns($b->httpWallNs()), Format::ns($a->httpWallNs())];
         }
 
         foreach ($metrics as [$label, $bv, $av, $bStr, $aStr]) {
@@ -1573,8 +1576,8 @@ final class DashboardRenderer
             Diagnostic::KIND_N_PLUS_ONE, Diagnostic::KIND_SQL_DUP => Theme::RED,
             Diagnostic::KIND_SQL_SLOW => Theme::TEAL,
             Diagnostic::KIND_HTTP, Diagnostic::KIND_HTTP_SEQ => Theme::HTTP,
+            Diagnostic::KIND_SESSION, Diagnostic::KIND_COMPILE => Theme::AMBER,
             Diagnostic::KIND_GC, Diagnostic::KIND_MEMORY => Theme::PURPLE,
-            Diagnostic::KIND_COMPILE => Theme::AMBER,
             default => Theme::BRAND,
         };
     }

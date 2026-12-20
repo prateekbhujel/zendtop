@@ -72,8 +72,39 @@ zendtop watch /var/lib/zendtop/shop /var/lib/zendtop/billing
 
 When finished, remove the temporary configuration, reload PHP-FPM, and delete remaining profiles.
 
-## Containers and workers
+## Containers and long-lived workers
 
 For Docker, put `99-zendtop.ini` in `/usr/local/etc/php/conf.d/` and mount the output directory where the watcher can read it. Alpine uses musl builds.
 
-PHP-FPM, Apache mod_php, CGI and FrankenPHP classic mode have a PHP request boundary. In Octane, RoadRunner, Swoole and FrankenPHP worker mode, one process can handle many requests. zendtop cannot separate them yet.
+For a queue worker or a server that handles one request at a time, enable worker mode before boot. This keeps startup code out of each profile and still captures functions the worker has already called.
+
+```ini
+extension=/usr/local/lib/zendtop.so
+zendtop.worker=1
+zendtop.output_dir=/var/lib/zendtop
+zendtop.max_files=200
+zendtop.min_wall_ms=50
+```
+
+In Laravel middleware, always pass the request on, even when sampling skips it.
+
+```php
+$started = function_exists('zendtop_start')
+    && zendtop_start($request->getMethod().' '.$request->getPathInfo());
+
+try {
+    return $next($request);
+} finally {
+    if ($started) {
+        zendtop_stop();
+    }
+}
+```
+
+For a queue job, use the job name as the label. Keep private values out of labels. `zendtop_start()` respects `sample_rate`. Worker mode ignores the HTTP trigger. `zendtop_stop()` returns the file path or `null` if no file was written.
+
+Only one profile can run per PHP thread. Overlapping coroutines share it. Worker peak memory is sampled at call boundaries, so short spikes can be missed.
+
+## Shared hosting
+
+With SSH and permission to load a PHP extension, try `zendtop run report.php`. Profiling web requests requires your host to enable the extension for the web server.

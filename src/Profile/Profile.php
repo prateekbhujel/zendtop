@@ -16,6 +16,8 @@ final class Profile
     /** @var list<HttpGroup>|null */
     private ?array $httpGroups = null;
 
+    private ?int $httpWallNs = null;
+
     /** @var list<HttpChain>|null */
     private ?array $httpChains = null;
 
@@ -65,6 +67,14 @@ final class Profile
         public readonly array $httpEvents = [],
         public readonly string $app = '',
         public readonly int $nodesDropped = 0,
+        public readonly int $sessionCalls = 0,
+        public readonly int $sessionNs = 0,
+        public readonly string $sessionCaller = '',
+        public readonly string $sessionFile = '',
+        public readonly int $sessionLine = 0,
+        public readonly string $label = '',
+        public readonly int $sessionMaxNs = 0,
+        public readonly int $sessionNodeId = -1,
     ) {}
 
     public function totalMetric(string $mode): int
@@ -81,6 +91,12 @@ final class Profile
     public function durationNs(): int
     {
         return $this->processes > 1 ? $this->totalMetric('time') : $this->wallNs;
+    }
+
+    /** Merge overlapping HTTP intervals within each process, just like durationNs(). */
+    public function httpWallNs(): int
+    {
+        return $this->httpWallNs ??= max(0, $this->totalHttpNs - HttpEvent::overlapNs($this->httpEvents));
     }
 
     /**
@@ -270,9 +286,11 @@ final class Profile
             $coveredCallers[$hg->caller] = true;
             $node = $this->hottestNodeByName($hg->caller);
             $isLoop = HttpGroup::SEVERITY_N_PLUS_ONE === $hg->severity;
+            $parallel = $hg->overlapNs > 0 || $hg->totalNs > $duration;
+            $elapsed = Format::ns($hg->wallNs());
             $metrics = [
                 'Requests' => Format::count($hg->count).'x',
-                'Total HTTP' => Format::ns($hg->totalNs).' ('.Format::pct($hg->totalNs, $duration).')',
+                'Total HTTP' => $elapsed.' ('.($parallel ? 'parallel' : Format::pct($hg->wallNs(), $duration)).')',
                 'Avg / Max' => Format::ns($hg->avgNs()).' / '.Format::ns($hg->maxNs),
                 'Caller' => $hg->displayCaller(),
             ];
@@ -289,11 +307,13 @@ final class Profile
                 kind: Diagnostic::KIND_HTTP,
                 badge: 'HTTP',
                 title: $hg->normalizedUrl,
-                impact: sprintf('%dx · %s', $hg->count, Format::ns($hg->totalNs)),
+                impact: sprintf('%dx · %s', $hg->count, $elapsed),
                 summary: $isLoop
-                    ? sprintf('%d HTTP calls (%s of %s)', $hg->count, Format::pct($hg->totalNs, $duration), $timeLabel)
+                    ? ($parallel
+                        ? sprintf('%d HTTP calls (%s cumulative)', $hg->count, Format::ns($hg->totalNs))
+                        : sprintf('%d HTTP calls (%s of %s)', $hg->count, Format::pct($hg->totalNs, $duration), $timeLabel))
                     : sprintf('Slow HTTP %s', Format::ns($hg->maxNs)),
-                advice: sprintf('%dx %s from %s (%s total, %s avg).', $hg->count, $hg->normalizedUrl, $hg->displayCaller(), Format::ns($hg->totalNs), Format::ns($hg->avgNs())),
+                advice: sprintf('%dx %s from %s (%s elapsed, %s avg).', $hg->count, $hg->normalizedUrl, $hg->displayCaller(), $elapsed, Format::ns($hg->avgNs())),
                 file: $hg->file,
                 line: $hg->line,
                 metrics: $metrics,
@@ -343,6 +363,43 @@ final class Profile
                 endpoints: $chain->endpoints,
             );
             break;
+        }
+
+        // session_start() includes handler I/O and decoding as well as any lock wait.
+        $hasSessionDiag = false;
+        if ($this->sessionCalls > 0
+            && $this->sessionNs >= 10_000_000
+            && (($this->sessionNs / $duration) >= 0.05 || $this->sessionNs >= 50_000_000)
+        ) {
+            $hasSessionDiag = true;
+            $sessNode = $this->nodes[$this->sessionNodeId] ?? $this->hottestNodeByName('session_start');
+            $parentNode = (null !== $sessNode && $sessNode->parentId >= 0) ? ($this->nodes[$sessNode->parentId] ?? null) : null;
+            $callerName = '' !== $this->sessionCaller
+                ? Format::cleanFuncName($this->sessionCaller)
+                : (null !== $parentNode ? Format::cleanFuncName($parentNode->func->name) : 'session_start');
+            $sessFile = '' !== $this->sessionFile ? $this->sessionFile : ($parentNode?->func->file ?? '');
+            $sessLine = $this->sessionLine > 0 ? $this->sessionLine : ($parentNode?->func->line ?? 0);
+            if ('' !== $this->sessionCaller) {
+                $coveredCallers[$this->sessionCaller] = true;
+            }
+            $out[] = new Diagnostic(
+                kind: Diagnostic::KIND_SESSION,
+                badge: 'SESS',
+                title: 'session_start()',
+                impact: Format::ns($this->sessionNs),
+                summary: 'Slowest call in '.$callerName,
+                advice: 'Check the session handler. If requests share a lock, call session_write_close() earlier.',
+                file: $sessFile,
+                line: $sessLine,
+                metrics: [
+                    'Total' => Format::ns($this->sessionNs).' ('.Format::pct($this->sessionNs, $duration).')',
+                    'Slowest' => $this->sessionMaxNs > 0 ? Format::ns($this->sessionMaxNs) : 'n/a',
+                    'Calls' => Format::count($this->sessionCalls),
+                    'Caller' => $callerName,
+                ],
+                callPath: $this->callPathForNode($sessNode),
+                funcId: $sessNode?->funcId,
+            );
         }
 
         // 3. Cyclic GC pause finding
@@ -450,6 +507,7 @@ final class Profile
                 || str_starts_with($f->name, 'SQLite3')
                 || str_starts_with($f->name, 'pg_query')
                 || str_starts_with($f->name, 'curl_')
+                || ($hasSessionDiag && 'session_start' === $f->name)
                 || isset($coveredCallers[$f->name])
             ) {
                 continue;
@@ -495,6 +553,9 @@ final class Profile
 
     public function displayScript(): string
     {
+        if ('' !== $this->label) {
+            return $this->label;
+        }
         if ('' !== $this->httpMethod && '' !== $this->httpUri) {
             return $this->httpMethod.' '.$this->httpUri;
         }

@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace ZendTop\Tui;
 
 use ZendTop\Format;
+use ZendTop\Profile\Diagnostic;
 use ZendTop\Profile\Profile;
 
 /**
@@ -34,6 +35,9 @@ final readonly class WatchEntry
         public int $httpLoops = 0,
         public string $app = '',
         public int $nodesDropped = 0,
+        public int $sessionNs = 0,
+        public string $label = '',
+        public bool $hasSessionFinding = false,
     ) {}
 
     public static function fromProfile(Profile $p): self
@@ -65,11 +69,17 @@ final readonly class WatchEntry
             httpLoops: $p->httpNPlusOneCount(),
             app: $p->app,
             nodesDropped: $p->nodesDropped,
+            sessionNs: $p->sessionNs,
+            hasSessionFinding: \in_array(Diagnostic::KIND_SESSION, array_column($diags, 'kind'), true),
+            label: $p->label,
         );
     }
 
     public function displayScript(): string
     {
+        if ('' !== $this->label) {
+            return $this->label;
+        }
         if ('' !== $this->httpMethod && '' !== $this->httpUri) {
             return $this->httpMethod.' '.$this->httpUri;
         }

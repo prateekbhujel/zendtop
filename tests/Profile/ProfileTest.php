@@ -13,6 +13,9 @@ use ZendTop\Profile\ProfileLoader;
 use ZendTop\Profile\SourceSnippet;
 use ZendTop\Profile\SqlEvent;
 use ZendTop\Tests\TestCase;
+use ZendTop\Tui\Ansi;
+use ZendTop\Tui\AppState;
+use ZendTop\Tui\DashboardRenderer;
 
 final class ProfileTest extends TestCase
 {
@@ -130,6 +133,79 @@ final class ProfileTest extends TestCase
         [$rc, $text] = self::runShell([PHP_BINARY, self::binPath(), 'view', $out, '--summary']);
         $this->assertSame(0, $rc);
         $this->assertStringContainsString('Dropped 2 SQL and 4 HTTP events', $text);
+    }
+
+    public function testParallelHttpUsesElapsedTimeEvenWhenTheSumFitsInsideTheRequest(): void
+    {
+        $file = $this->tmpDir().'/pool.ztp';
+        file_put_contents($file, json_encode([
+            'version' => 1,
+            'meta' => ['wall_ns' => 100_000_000],
+            'http' => [
+                ['url' => 'https://api.test/items/1', 'start_ns' => 14_000_000, 'ns' => 20_000_000],
+                ['url' => 'https://api.test/items/2', 'start_ns' => 0, 'ns' => 20_000_000],
+                ['url' => 'https://api.test/items/3', 'start_ns' => 5_000_000, 'ns' => 8_000_000],
+            ],
+        ], \JSON_THROW_ON_ERROR));
+        $profile = ProfileLoader::loadFile($file);
+        $group = $profile->httpGroups()[0];
+        $this->assertSame(34_000_000, $profile->httpWallNs());
+        $this->assertSame(34_000_000, $group->wallNs());
+        $this->assertSame(16_000_000, $group->avgNs());
+        $this->assertStringContainsString('48.00ms cumulative', $profile->diagnostics()[0]->summary);
+        $this->assertSame('3x · 34.00ms', $profile->diagnostics()[0]->impact);
+
+        [$rc, $text] = self::runShell([PHP_BINARY, self::binPath(), 'view', $file, '--summary']);
+        $this->assertSame(0, $rc);
+        $this->assertStringContainsString('HTTP: 3 (34.00ms)', $text);
+        $this->assertMatchesRegularExpression('/\[LOOP\] +3x +34\.00ms/', $text);
+        $state = new AppState($profile, initialTab: AppState::TAB_SQL);
+        $frame = Ansi::strip(DashboardRenderer::renderFrame($state, 130, 32));
+        $this->assertStringContainsString('http 34.00ms (3)', $frame);
+        $this->assertMatchesRegularExpression('/LOOP +3x +34\.00ms +16\.00ms +34\.0%/', $frame);
+        $html = HtmlFlamegraphExporter::export($profile);
+        $this->assertStringContainsString('http <b>3</b> (34.00ms)', $html);
+        $this->assertStringContainsString('"wallNs":34000000,"avgNs":16000000', $html);
+        $diff = ProfileDiff::compare($profile, $profile);
+        $this->assertStringContainsString('| HTTP Calls | 3 (34.00ms) | 3 (34.00ms)', MarkdownDiffExporter::export($diff));
+    }
+
+    public function testHttpGroupsSortByElapsedTimeAndCanOverlapEachOther(): void
+    {
+        $profile = ProfileLoader::fromJson(json_encode([
+            'version' => 1,
+            'http' => [
+                ['url' => 'https://api.test/a', 'start_ns' => 0, 'ns' => 20],
+                ['url' => 'https://api.test/a', 'start_ns' => 0, 'ns' => 20],
+                ['url' => 'https://api.test/b', 'start_ns' => 10, 'ns' => 30],
+            ],
+        ], \JSON_THROW_ON_ERROR));
+        [$first, $second] = $profile->httpGroups();
+        $this->assertSame([30, 20], [$first->wallNs(), $second->wallNs()]);
+        $this->assertSame(40, $profile->httpWallNs());
+    }
+
+    public function testMergingOnlyCollapsesHttpOverlapWithinEachKnownProcess(): void
+    {
+        $file = $this->tmpDir().'/single.ztp';
+        $pair = $this->tmpDir().'/pair.ztp';
+        $legacy = $this->tmpDir().'/legacy.ztp';
+        $out = $this->tmpDir().'/all.ztp';
+        $data = [
+            'version' => 1,
+            'http' => [['start_ns' => 0, 'ns' => 20], ['start_ns' => 10, 'ns' => 20], ['ns' => 5]],
+        ];
+        file_put_contents($file, json_encode($data, \JSON_THROW_ON_ERROR));
+        $data['meta'] = ['processes' => 2];
+        file_put_contents($legacy, json_encode($data, \JSON_THROW_ON_ERROR));
+        $this->assertSame(45, ProfileLoader::loadFile($legacy)->httpWallNs());
+        $this->assertSame(2, ProfileLoader::mergeFilesToFile([$file, $file], $pair));
+        $this->assertSame(70, ProfileLoader::loadFile($pair)->httpWallNs());
+        $this->assertSame(5, ProfileLoader::mergeFilesToFile([$file, $pair, $legacy], $out));
+        $merged = ProfileLoader::loadFile($out);
+        $this->assertSame(180, $merged->totalHttpNs);
+        $this->assertSame(150, $merged->httpWallNs());
+        $this->assertSame(150, $merged->httpGroups()[0]->wallNs());
     }
 
     public function testDuplicateSqlAndRepeatedHttpHaveSeparateCounts(): void
