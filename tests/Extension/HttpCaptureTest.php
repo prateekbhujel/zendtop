@@ -190,6 +190,73 @@ PHP,
         $this->assertSame([], $multiProc->httpChains());
     }
 
+    public function testNestedRequestDoesNotBorrowItsParentsEndTime(): void
+    {
+        $events = [
+            new HttpEvent('https://api.test/outer', 100_000_000, 0, 'load', 'a.php', 1, 0),
+            new HttpEvent('https://api.test/inner', 7_000_000, 0, 'callback', 'a.php', 2, 5_000_000),
+            new HttpEvent('https://api.test/next', 5_000_000, 0, 'load', 'a.php', 3, 101_000_000),
+            new HttpEvent('https://api.test/last', 6_000_000, 0, 'load', 'a.php', 4, 106_000_000),
+        ];
+        $chains = UrlNormalizer::sequentialChains($events);
+        $this->assertCount(1, $chains);
+        $this->assertSame(['https://api.test/next', 'https://api.test/last'], $chains[0]->endpoints);
+        $this->assertSame(5_000_000, $chains[0]->saveableNs());
+    }
+
+    public function testHttpChainOpensItsOwnCallsiteAndLeavesOtherLoopsAlone(): void
+    {
+        $site = ['caller' => 'load', 'file' => 'a.php', 'line' => 8];
+        $call = ['url' => 'https://api.test/users/1', 'ns' => 5_000_000];
+        foreach ([['line' => 4], ['file' => 'b.php'], ['caller' => 'other'], ['url' => 'https://api.test/orders']] as $change) {
+            $other = $change + $site + $call;
+            $profile = ProfileLoader::fromJson(json_encode(['version' => 1, 'http' => [
+                ['start_ns' => 0] + $other,
+                ['start_ns' => 30_000_000] + $other,
+                ['start_ns' => 60_000_000] + $other,
+                ['start_ns' => 90_000_000] + $site + $call,
+                ['start_ns' => 95_000_000, 'url' => 'https://api.test/users/2'] + $site + $call,
+            ]], \JSON_THROW_ON_ERROR));
+            $findings = $profile->diagnostics();
+            $this->assertFalse(isset($findings[0]->metrics['Parallel est']));
+            $this->assertSame(Diagnostic::KIND_HTTP_SEQ, $findings[1]->kind);
+            $state = new AppState($profile);
+            $state->overviewCursor = 1;
+            (new App(self::dummyDriver()))->handleKey($state, 'enter', 80, 22);
+            $this->assertSame(AppState::TAB_SQL, $state->tab);
+            $this->assertSame(1, $state->sqlCursor);
+        }
+    }
+
+    public function testOnlyAWholeLoopGetsItsOwnParallelEstimate(): void
+    {
+        $event = ['url' => 'https://api.test/users/1', 'ns' => 5_000_000, 'line' => 8];
+        $loop = [
+            ['start_ns' => 0] + $event,
+            ['start_ns' => 5_000_000] + $event,
+            ['start_ns' => 10_000_000] + $event,
+        ];
+        $findings = static fn (array $http): array => ProfileLoader::fromJson(
+            json_encode(['version' => 1, 'http' => $http], \JSON_THROW_ON_ERROR),
+        )->diagnostics();
+        $whole = $findings($loop);
+        $this->assertCount(1, $whole);
+        $this->assertSame('5.00ms (save ~10.00ms)', $whole[0]->metrics['Parallel est']);
+
+        $partial = $findings([...$loop, ['start_ns' => 35_000_000] + $event]);
+        $this->assertFalse(isset($partial[0]->metrics['Parallel est']));
+        $this->assertSame(Diagnostic::KIND_HTTP_SEQ, $partial[1]->kind);
+
+        // Both the loop and the chain have three calls, but only two are shared.
+        foreach ([['line' => 9], ['file' => 'b.php'], ['caller' => 'other'], ['url' => 'https://api.test/orders']] as $change) {
+            $split = $findings([
+                $loop[0], $loop[1], ['start_ns' => 10_000_000] + $change + $event, ['start_ns' => 35_000_000] + $event,
+            ]);
+            $this->assertFalse(isset($split[0]->metrics['Parallel est']));
+            $this->assertSame(Diagnostic::KIND_HTTP_SEQ, $split[1]->kind);
+        }
+    }
+
     public function testRealSequentialCurlCallsSurfaceInDiagnosticsSummaryTuiAndHtml(): void
     {
         if (!\function_exists('curl_init')) {

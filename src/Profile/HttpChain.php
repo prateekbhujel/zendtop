@@ -21,7 +21,22 @@ final readonly class HttpChain
         public string $caller,
         public string $file,
         public int $line,
+        public bool $singleCallsite = true,
     ) {}
+
+    public function startsAt(HttpGroup $group): bool
+    {
+        return $this->endpoints[0] === $group->normalizedUrl
+            && $this->caller === $group->caller
+            && $this->file === $group->file
+            && $this->line === $group->line;
+    }
+
+    public function covers(HttpGroup $group): bool
+    {
+        return $this->singleCallsite && 1 === \count($this->endpoints)
+            && $this->count === $group->count && $this->startsAt($group);
+    }
 
     public function saveableNs(): int
     {
