@@ -70,6 +70,14 @@ PHP);
         $this->assertSame(0, $rc);
 
         $profile = ProfileLoader::loadFile($out);
+        $raw = json_decode((string) file_get_contents($out), true, flags: JSON_THROW_ON_ERROR);
+        $this->assertGreaterThan(0, $raw['meta']['request_start_ns']);
+        $end = 0;
+        foreach ($profile->sqlEvents as $event) {
+            $this->assertGreaterThanOrEqual($end, $event->startNs);
+            $end = $event->startNs + $event->ns;
+        }
+        $this->assertGreaterThanOrEqual($end, $profile->wallNs);
         $usersGroup = null;
         $postsGroup = null;
         foreach ($profile->sqlGroups() as $g) {

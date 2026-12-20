@@ -37,15 +37,23 @@ if ('/orders-fast' === $path) {
 header('Content-Type: text/html; charset=utf-8');
 echo <<<'HTML'
 <!doctype html>
-<html>
-<head><meta charset="utf-8"><title>zendtop serve demo</title></head>
-<body style="font-family:system-ui;background:#0d1117;color:#e6edf3;padding:40px">
-  <h1>zendtop live HTTP profiler demo</h1>
-  <p>Click any endpoint below and watch it stream live in your terminal:</p>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>zendtop · Orders demo</title>
+  <style>
+    body { font: 16px/1.6 system-ui; background: #131315; color: #e4e2dc; margin: 6vh auto; max-width: 38rem; padding: 1rem; }
+    a { color: #e08e4a; }
+  </style>
+</head>
+<body>
+  <h1>300 orders, two ways</h1>
+  <p>Open both reports. In the terminal, press <kbd>b</kbd> on the first request and <kbd>d</kbd> on the second.</p>
   <ul>
-    <li><a style="color:#ff7b72" href="/orders">GET /orders (Slow: 607 SQL queries, 2 N+1 loops, 8 MB RAM)</a></li>
-    <li><a style="color:#56d364" href="/orders-fast">GET /orders-fast (Optimized: 9 SQL queries, 0 N+1, 1.4 MB RAM)</a></li>
-    <li><a style="color:#79c0ff" href="/api/health">GET /api/health (Fast JSON healthcheck)</a></li>
+    <li><a href="/orders">Load each order separately</a></li>
+    <li><a href="/orders-fast">Load customers and items in batches</a></li>
+    <li><a href="/api/health">Check server health</a></li>
   </ul>
 </body>
 </html>

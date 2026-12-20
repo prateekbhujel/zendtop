@@ -34,7 +34,7 @@ final class Syntax
     {
         $trimmed = ltrim($code);
         if (str_starts_with($trimmed, '//') || str_starts_with($trimmed, '#') || str_starts_with($trimmed, '/*') || str_starts_with($trimmed, '*')) {
-            return Ansi::style(Theme::MUTED, $bg).$code;
+            return Ansi::style(Theme::SUBTLE, $bg).$code;
         }
 
         $pattern = '/(\'(?:\\\\.|[^\'])*\'|"(?:\\\\.|[^"])*"|\$[A-Za-z_]\w*|\b\d+(?:\.\d+)?\b|\b[A-Za-z_]\w*\b|\/\/.*$)/';
@@ -46,11 +46,11 @@ final class Syntax
         $out = '';
         foreach ($parts as $tok) {
             if (str_starts_with($tok, '//')) {
-                $out .= Ansi::style(Theme::MUTED, $bg).$tok;
+                $out .= Ansi::style(Theme::SUBTLE, $bg).$tok;
             } elseif (str_starts_with($tok, "'") || str_starts_with($tok, '"')) {
-                $out .= Ansi::style([165, 214, 167], $bg).$tok;
+                $out .= Ansi::style([148, 194, 146], $bg).$tok;
             } elseif (str_starts_with($tok, '$')) {
-                $out .= Ansi::style([121, 192, 255], $bg).$tok;
+                $out .= Ansi::style([138, 180, 212], $bg).$tok;
             } elseif ($tok[0] >= '0' && $tok[0] <= '9') {
                 $out .= Ansi::style(Theme::AMBER, $bg).$tok;
             } elseif (isset(self::PHP_KEYWORDS[$tok])) {
@@ -78,11 +78,11 @@ final class Syntax
         $out = '';
         foreach ($parts as $tok) {
             if ('?' === $tok) {
-                $out .= Ansi::style(Theme::AMBER, $bg, true).$tok;
+                $out .= Ansi::style(Theme::BRAND, $bg, true).$tok;
             } elseif (str_starts_with($tok, "'")) {
-                $out .= Ansi::style([165, 214, 167], $bg).$tok;
+                $out .= Ansi::style([148, 194, 146], $bg).$tok;
             } elseif (isset(self::SQL_KEYWORDS[strtoupper($tok)])) {
-                $out .= Ansi::style(Theme::ACCENT, $bg, true).$tok;
+                $out .= Ansi::style(Theme::TEAL, $bg, true).$tok;
             } else {
                 $out .= Ansi::style(Theme::TEXT, $bg).$tok;
             }

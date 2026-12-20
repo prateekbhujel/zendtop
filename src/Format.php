@@ -54,11 +54,11 @@ final class Format
     public static function deltaPct(int|float $before, int|float $after): string
     {
         if ($before == 0) {
-            return $after == 0 ? '0.0%' : '+inf%';
+            return $after == 0 ? '0.0%' : 'new';
         }
         $pct = (($after - $before) / abs((float) $before)) * 100.0;
 
-        return sprintf('%+.1f%%', $pct);
+        return abs($pct) < 0.05 ? '0.0%' : sprintf('%+.1f%%', $pct);
     }
 
     public static function count(int $n): string
@@ -108,6 +108,96 @@ final class Format
         }
 
         return self::strSub($s, 0, $max - 1).'…';
+    }
+
+    /**
+     * Normalizes noisy PHP 8.4+ closure names where the class name is repeated twice:
+     * `App\OrderService::{closure:App\OrderService::build():156}` -> `App\OrderService::build(){:156}`.
+     */
+    public static function cleanFuncName(string $name): string
+    {
+        if (str_starts_with($name, '{main:')) {
+            return '{main}';
+        }
+        if (str_contains($name, '::{closure:')) {
+            $pos = strpos($name, '::{closure:');
+            if (false !== $pos) {
+                $scope = substr($name, 0, $pos);
+                $inner = substr($name, $pos + 11);
+                if (str_ends_with($inner, '}')) {
+                    $inner = substr($inner, 0, -1);
+                }
+                if (str_starts_with($inner, $scope.'::')) {
+                    $rest = substr($inner, \strlen($scope) + 2);
+                    if (preg_match('/^(.+?\(\)):(\d+)$/', $rest, $m)) {
+                        return $scope.'::'.$m[1].'{:'.$m[2].'}';
+                    }
+
+                    return $scope.'::{'.$rest.'}';
+                }
+            }
+        }
+
+        return $name;
+    }
+
+    /**
+     * Shortens long PHP class/method names for fixed-width tables while preserving the method name:
+     * 1. Strips namespace prefix (`Illuminate\Database\Eloquent\Builder::getModels` -> `Builder::getModels`).
+     * 2. If still too long and contains `::`, trims the class side before trimming the method name.
+     */
+    public static function shortName(string $name, int $max): string
+    {
+        if ($max <= 0) {
+            return '';
+        }
+        $clean = self::cleanFuncName($name);
+        if (self::strLen($clean) <= $max) {
+            return $clean;
+        }
+
+        // Strip namespace before `::` (or leading namespace on a function)
+        $sep = strpos($clean, '::');
+        if (false !== $sep) {
+            $cls = substr($clean, 0, $sep);
+            $meth = substr($clean, $sep + 2);
+            $lastNs = strrpos($cls, '\\');
+            if (false !== $lastNs) {
+                $cls = substr($cls, $lastNs + 1);
+            }
+            $short = $cls.'::'.$meth;
+            if (self::strLen($short) <= $max) {
+                return $short;
+            }
+
+            // Keep full method name when there is enough room for >= 4 chars of class prefix
+            $methLen = self::strLen($meth);
+            $clsBudget = $max - $methLen - 3; // `…::`
+            if ($clsBudget >= 4) {
+                return self::strSub($cls, 0, $clsBudget).'…::'.$meth;
+            }
+
+            return self::truncate($meth, $max);
+        }
+
+        $lastNs = strrpos($clean, '\\');
+        if (false !== $lastNs) {
+            $tail = substr($clean, $lastNs + 1);
+            if ('' !== $tail) {
+                return self::truncate($tail, $max);
+            }
+        }
+
+        return self::truncate($clean, $max);
+    }
+
+    public static function signedBytes(int $bytes): string
+    {
+        if (0 === $bytes) {
+            return '0 B';
+        }
+
+        return ($bytes > 0 ? '+' : '').self::bytes($bytes);
     }
 
     /**

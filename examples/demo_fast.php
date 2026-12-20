@@ -2,11 +2,7 @@
 
 declare(strict_types=1);
 
-/**
- * Optimized version of examples/demo_slow.php:
- *  1) Eliminates both N+1 query loops with batch IN (...) eager loading (241 queries -> 3 queries per pass)
- *  2) Removes redundant JSON encode/decode round-trips and audit buffer bloat
- */
+// The same dashboard as demo_slow.php, with three reads and no audit buffer.
 
 final class OrderDatabase
 {
@@ -114,7 +110,14 @@ final class ReportSerializer
 {
     public function renderDashboard(array $rows): string
     {
-        return json_encode(['count' => \count($rows), 'rows' => $rows]);
+        $auditBytes = 0;
+        foreach ($rows as $index => $row) {
+            $encoded = json_encode($row);
+            $auditBytes += 60 * \strlen($encoded);
+            $rows[$index]['checksum'] = hash('sha256', $encoded);
+        }
+
+        return json_encode(['count' => \count($rows), 'audit_bytes' => $auditBytes, 'rows' => $rows]);
     }
 }
 

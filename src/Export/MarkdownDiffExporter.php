@@ -25,14 +25,32 @@ final class MarkdownDiffExporter
             $diff->wallSpeedup(),
         );
         $lines[] = '';
+        $beforeDropped = $b->sqlDropped + $b->httpDropped;
+        $afterDropped = $a->sqlDropped + $a->httpDropped;
+        if ($beforeDropped || $afterDropped) {
+            $lines[] = "Partial capture. Dropped events before and after were {$beforeDropped} and {$afterDropped}.";
+            $lines[] = '';
+        }
         $lines[] = '| Metric | Before | After | Delta |';
         $lines[] = '| :--- | ---: | ---: | ---: |';
         $lines[] = sprintf('| Wall Time | %s | %s | **%s** |', Format::ns($b->wallNs), Format::ns($a->wallNs), Format::deltaPct($b->wallNs, $a->wallNs));
+        if ($b->cpuNs > 0 || $a->cpuNs > 0) {
+            $lines[] = sprintf('| CPU Time | %s | %s | **%s** |', Format::ns($b->cpuNs), Format::ns($a->cpuNs), Format::deltaPct($b->cpuNs, $a->cpuNs));
+        }
         $lines[] = sprintf('| Peak Memory | %s | %s | **%s** |', Format::bytes($b->peakMemBytes), Format::bytes($a->peakMemBytes), Format::deltaPct($b->peakMemBytes, $a->peakMemBytes));
         $lines[] = sprintf('| Function Calls | %s | %s | **%s** |', Format::count($b->totalCalls), Format::count($a->totalCalls), Format::deltaPct($b->totalCalls, $a->totalCalls));
         $lines[] = sprintf('| SQL Queries | %s | %s | **%s** |', Format::count($b->totalSql), Format::count($a->totalSql), Format::deltaPct($b->totalSql, $a->totalSql));
         $lines[] = sprintf('| SQL Time | %s | %s | **%s** |', Format::ns($b->totalSqlNs), Format::ns($a->totalSqlNs), Format::deltaPct($b->totalSqlNs, $a->totalSqlNs));
         $lines[] = sprintf('| N+1 Patterns | %d | %d | **%+d** |', $b->nPlusOneCount(), $a->nPlusOneCount(), $a->nPlusOneCount() - $b->nPlusOneCount());
+        if ($b->totalHttp > 0 || $a->totalHttp > 0) {
+            $lines[] = sprintf('| HTTP Calls | %d (%s) | %d (%s) | **%s** |', $b->totalHttp, Format::ns($b->totalHttpNs), $a->totalHttp, Format::ns($a->totalHttpNs), Format::deltaPct($b->totalHttpNs, $a->totalHttpNs));
+        }
+        if ($b->gcRuns > 0 || $a->gcRuns > 0) {
+            $lines[] = sprintf('| GC Pauses | %d (%s) | %d (%s) | **%s** |', $b->gcRuns, Format::ns($b->gcNs), $a->gcRuns, Format::ns($a->gcNs), Format::deltaPct($b->gcNs, $a->gcNs));
+        }
+        if ($b->compileCount > 0 || $a->compileCount > 0) {
+            $lines[] = sprintf('| Compiled Files | %d (%s) | %d (%s) | **%s** |', $b->compileCount, Format::ns($b->compileNs), $a->compileCount, Format::ns($a->compileNs), Format::deltaPct($b->compileNs, $a->compileNs));
+        }
         $lines[] = '';
         $lines[] = '#### Top Function Self-Time Deltas';
         $lines[] = '';
@@ -45,7 +63,7 @@ final class MarkdownDiffExporter
             }
             $lines[] = sprintf(
                 '| `%s` | %s -> %s | %s -> %s | %s |',
-                str_replace('|', '\\|', $fn->name),
+                str_replace('|', '\\|', Format::cleanFuncName($fn->name)),
                 Format::count($fn->beforeCalls),
                 Format::count($fn->afterCalls),
                 Format::ns($fn->beforeSelfNs),

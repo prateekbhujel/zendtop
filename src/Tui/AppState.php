@@ -15,7 +15,7 @@ final class AppState
     public const TAB_SQL = 3;
     public const TAB_DIFF = 4;
 
-    public const SORT_KEYS = ['self_ns', 'incl_ns', 'self_alloc', 'incl_alloc', 'calls'];
+    public const SORT_KEYS = ['self_ns', 'incl_ns', 'self_alloc', 'incl_alloc', 'self_net', 'calls'];
 
     public int $tab;
     public string $metricMode = 'time'; // 'time' | 'memory'
@@ -65,9 +65,15 @@ final class AppState
             'incl_ns' => 'Incl Time',
             'self_alloc' => 'Self Mem',
             'incl_alloc' => 'Incl Mem',
+            'self_net' => 'Net Mem',
             'calls' => 'Calls',
             default => 'Self Time',
         };
+    }
+
+    public function sortMetric(): string
+    {
+        return \in_array($this->sortBy, ['self_alloc', 'incl_alloc', 'self_net'], true) ? 'memory' : 'time';
     }
 
     public function cycleSort(): void

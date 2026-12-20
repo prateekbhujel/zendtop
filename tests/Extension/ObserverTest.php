@@ -249,6 +249,56 @@ PHP);
         $this->assertSame(2000, $calls);
     }
 
+    public function testInterleavedFibersKeepSeparateTimeMemoryAndRecursionTotals(): void
+    {
+        $out = $this->tmpDir().'/fibers.ztp';
+        $script = $this->tmpDir().'/fibers.php';
+        file_put_contents($script, <<<'PHP'
+<?php
+function worker(int $depth): void {
+    if ($depth) {
+        worker($depth - 1);
+        return;
+    }
+    $GLOBALS['retained'][] = str_repeat('x', 65536);
+    Fiber::suspend();
+    usleep(1000);
+}
+for ($i = 0; $i < 12; $i++) {
+    $fibers[] = $fiber = new Fiber(worker(...));
+    $fiber->start(2);
+}
+foreach ($fibers as $fiber) {
+    $fiber->resume();
+}
+PHP);
+        [$code, , $err] = self::runShell([
+            PHP_BINARY, '-d', 'extension='.self::extPath(), $script,
+        ], ['ZENDTOP_OUT' => $out]);
+        $this->assertSame(0, $code, $err);
+
+        $profile = ProfileLoader::loadFile($out);
+        $rootNs = 0;
+        $worker = null;
+        foreach ($profile->nodes as $node) {
+            $this->assertSame($node->selfNs + array_sum(array_column($node->children, 'inclNs')), $node->inclNs);
+            $this->assertSame($node->selfNetAlloc + array_sum(array_column($node->children, 'inclNetAlloc')), $node->inclNetAlloc);
+            if ($node->parentId < 0) {
+                $rootNs += $node->inclNs;
+                if ('worker' === $node->func->name) {
+                    $worker = $node;
+                }
+            }
+        }
+        $this->assertGreaterThanOrEqual($rootNs, $profile->wallNs);
+        $this->assertNotNull($worker);
+        $this->assertSame(36, $worker->func->calls);
+        $this->assertSame($worker->inclNs, $worker->func->inclNs);
+        $this->assertSame($worker->inclAlloc, $worker->func->inclAlloc);
+        $this->assertSame($worker->inclNetAlloc, $worker->func->inclNetAlloc);
+        $this->assertGreaterThanOrEqual(12 * 65536, $worker->func->inclNetAlloc);
+    }
+
     public function testSelectiveInternalsAndAttributionMetadata(): void
     {
         $script = $this->tmpDir().'/selective_internals.php';
@@ -370,5 +420,216 @@ PHP);
         } else {
             $this->assertMatchesRegularExpression('/^\d+-\d+-\d{6}\.ztp$/', $base);
         }
+    }
+
+    public function testGcHookCapturesCyclesDestructorsPostGcAllocsNetAllocAndExactTreeMath(): void
+    {
+        $script = $this->tmpDir().'/gc_probe.php';
+        $out = $this->tmpDir().'/gc_probe.ztp';
+        file_put_contents($script, <<<'PHP'
+<?php
+class CyclicNode {
+    public ?CyclicNode $peer = null;
+    public string $payload;
+    public static int $destructs = 0;
+    public function __construct(int $size = 4096) { $this->payload = str_repeat("x", $size); }
+    public function __destruct() { self::$destructs++; }
+}
+$retained = [];
+function leaker(): void {
+    global $retained;
+    for ($i = 0; $i < 200; $i++) { $retained[] = str_repeat("L", 8192); }
+}
+function churner(): void {
+    for ($i = 0; $i < 200; $i++) { $tmp = str_repeat("C", 8192); unset($tmp); }
+}
+function triggerGcAndAllocAfter(): array {
+    for ($i = 0; $i < 500; $i++) {
+        $a = new CyclicNode(4096);
+        $b = new CyclicNode(4096);
+        $a->peer = $b;
+        $b->peer = $a;
+    }
+    gc_collect_cycles();
+    $after = [];
+    for ($i = 0; $i < 100; $i++) { $after[] = str_repeat("A", 4096); }
+    return $after;
+}
+leaker();
+churner();
+$kept = triggerGcAndAllocAfter();
+echo json_encode(gc_status());
+usleep(25000);
+PHP);
+
+        [$code, $stdout] = self::runShell([
+            PHP_BINARY, '-d', 'extension="'.self::extPath().'"', '-d', 'zendtop.output="'.$out.'"', $script,
+        ]);
+        $this->assertSame(0, $code);
+
+        $gc = json_decode($stdout, true, flags: JSON_THROW_ON_ERROR);
+        $prof = ProfileLoader::loadFile($out);
+        $this->assertGreaterThanOrEqual(1, $prof->gcRuns);
+        $this->assertSame($gc['runs'], $prof->gcRuns);
+        $this->assertSame($gc['collected'], $prof->gcCollected);
+        $this->assertGreaterThanOrEqual(998, $prof->gcCollected);
+        $this->assertGreaterThan(1_000_000, $prof->gcFreedBytes);
+        $this->assertGreaterThan(0, $prof->gcNs);
+        $this->assertGreaterThanOrEqual(20_000_000, $prof->wallNs);
+        if ($prof->cpuNs > 0) {
+            $this->assertLessThan($prof->wallNs, $prof->cpuNs);
+        }
+
+        // Exact 0 ns & 0 byte tree reconciliation across every node
+        foreach ($prof->nodes as $n) {
+            $childNs = 0;
+            $childNet = 0;
+            foreach ($n->children as $c) {
+                $childNs += $c->inclNs;
+                $childNet += $c->inclNetAlloc;
+            }
+            $this->assertSame($n->selfNs + $childNs, $n->inclNs);
+            $this->assertSame($n->selfNetAlloc + $childNet, $n->inclNetAlloc);
+        }
+
+        $byName = [];
+        foreach ($prof->funcs as $f) {
+            $byName[$f->name] = $f;
+        }
+        $this->assertNotNull($byName['{gc}'] ?? null);
+        $this->assertLessThan(0, $byName['{gc}']->selfNetAlloc);
+        $this->assertGreaterThan(1_000_000, $byName['leaker']->selfNetAlloc);
+        $this->assertSame(0, $byName['churner']->selfNetAlloc);
+        $this->assertGreaterThan(300_000, $byName['triggerGcAndAllocAfter']->selfAlloc);
+
+        // Destructors triggered during GC must appear as children of {gc}
+        $gcChildDestruct = false;
+        foreach ($prof->nodes as $n) {
+            if ('CyclicNode::__destruct' === $n->func->name && $n->parentId >= 0) {
+                $parent = $prof->nodes[$n->parentId] ?? null;
+                if (null !== $parent && '{gc}' === $parent->func->name && $n->calls > 500) {
+                    $gcChildDestruct = true;
+                }
+            }
+        }
+        $this->assertTrue($gcChildDestruct);
+    }
+
+    public function testDestructorCollectionAttemptsDoNotCreateExtraGcFrames(): void
+    {
+        $out = $this->tmpDir().'/recursive-gc.ztp';
+        [$code, $stdout] = self::runShell([
+            PHP_BINARY, '-d', 'extension='.self::extPath(), '-r', <<<'PHP'
+class Ring {
+    public self $peer;
+    public function __construct() { $this->peer = $this; }
+    public function __destruct() { gc_collect_cycles(); }
+}
+for ($i = 0; $i < 50; $i++) new Ring();
+gc_collect_cycles();
+echo gc_status()['runs'];
+PHP,
+        ], ['ZENDTOP_OUT' => $out]);
+        $this->assertSame(0, $code);
+        $profile = ProfileLoader::loadFile($out);
+        $this->assertSame((int) $stdout, $profile->gcRuns);
+        $calls = array_column($profile->funcs, 'calls', 'name');
+        $this->assertSame(1, $calls['{gc}']);
+        $this->assertSame(50, $calls['Ring::__destruct']);
+    }
+
+    public function testMissingOutputDirectoryLogsFailureWithoutChangingTheResponse(): void
+    {
+        $log = $this->tmpDir().'/errors.log';
+        [$code, $stdout] = self::runShell([
+            PHP_BINARY, '-d', 'extension='.self::extPath(), '-d', 'error_log='.$log,
+            '-d', 'zendtop.output_dir='.$this->tmpDir().'/missing', '-r', 'echo "ok";',
+        ]);
+        $this->assertSame(0, $code);
+        $this->assertSame('ok', $stdout);
+        $this->assertStringContainsString('cannot open profile output', (string) file_get_contents($log));
+    }
+
+    public function testEmptyGcCallsDoNotCountAsCollectionRuns(): void
+    {
+        $out = $this->tmpDir().'/empty-gc.ztp';
+        [$code, $stdout] = self::runShell([
+            PHP_BINARY, '-d', 'extension='.self::extPath(), '-r',
+            'for ($i = 0; $i < 10; $i++) gc_collect_cycles(); echo gc_status()["runs"];',
+        ], ['ZENDTOP_OUT' => $out]);
+        $this->assertSame(0, $code);
+        $profile = ProfileLoader::loadFile($out);
+        $this->assertSame((int) $stdout, $profile->gcRuns);
+        $this->assertSame(0, $profile->gcCollected);
+        $this->assertSame(0, $profile->gcFreedBytes);
+    }
+
+    public function testCompileHookDistinguishesOpcacheHitsFromDiskCompiles(): void
+    {
+        if (!\extension_loaded('Zend OPcache')) {
+            $this->markTestSkipped('Zend OPcache not loaded');
+        }
+
+        $appDir = $this->tmpDir().'/opcache-app';
+        $outOn = $this->tmpDir().'/opcache-on';
+        $outOff = $this->tmpDir().'/opcache-off';
+        mkdir($appDir, 0777, true);
+        mkdir($outOn, 0700, true);
+        mkdir($outOff, 0700, true);
+
+        for ($i = 1; $i <= 5; $i++) {
+            $f = $appDir."/mod{$i}.php";
+            file_put_contents($f, "<?php \$GLOBALS['m{$i}'] = {$i};\n");
+            touch($f, time() - 10);
+        }
+        $idx = $appDir.'/index.php';
+        file_put_contents($idx, "<?php for (\$i = 1; \$i <= 5; \$i++) { require __DIR__ . \"/mod{\$i}.php\"; } echo 'OK';\n");
+        touch($idx, time() - 10);
+
+        $runPair = function (int $opEnable, string $outDir) use ($appDir): array {
+            $port = self::allocateFreePort();
+            $nullDev = self::nullDevice();
+            $proc = proc_open(
+                [
+                    PHP_BINARY,
+                    '-d', "opcache.enable={$opEnable}",
+                    '-d', "opcache.enable_cli={$opEnable}",
+                    '-d', 'extension="'.self::extPath().'"',
+                    '-d', 'zendtop.output=',
+                    '-d', 'zendtop.output_dir="'.$outDir.'"',
+                    '-d', 'zendtop.trigger=',
+                    '-S', "127.0.0.1:{$port}",
+                    '-t', $appDir,
+                ],
+                [0 => ['file', $nullDev, 'r'], 1 => ['file', $nullDev, 'w'], 2 => ['file', $nullDev, 'w']],
+                $pipes,
+                $appDir,
+            );
+            try {
+                $this->assertTrue(self::waitForPort($port));
+                @file_get_contents("http://127.0.0.1:{$port}/index.php");
+                usleep(80_000);
+                @file_get_contents("http://127.0.0.1:{$port}/index.php");
+                usleep(100_000);
+            } finally {
+                self::terminateProcess($proc);
+            }
+
+            $files = glob($outDir.'/*.ztp') ?: [];
+            sort($files);
+
+            return array_map(static fn (string $f) => ProfileLoader::loadFile($f), $files);
+        };
+
+        $offProfs = $runPair(0, $outOff);
+        $this->assertCount(2, $offProfs);
+        $this->assertSame(6, $offProfs[0]->compileCount);
+        $this->assertSame(6, $offProfs[1]->compileCount);
+
+        $onProfs = $runPair(1, $outOn);
+        $this->assertCount(2, $onProfs);
+        $this->assertSame(6, $onProfs[0]->compileCount);
+        $this->assertSame(0, $onProfs[1]->compileCount);
+        $this->assertSame(0, $onProfs[1]->compileNs);
     }
 }

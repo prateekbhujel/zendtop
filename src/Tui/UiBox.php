@@ -9,137 +9,92 @@ use ZendTop\Format;
 final class UiBox
 {
     /**
-     * Renders a rounded bordered panel of exact $width x $height cells.
+     * Full-width hairline horizontal divider (`─`).
      *
-     * @param list<string>                  $bodyLines
-     * @param array{0: int, 1: int, 2: int} $borderRgb
      * @param array{0: int, 1: int, 2: int} $bg
-     * @param array{0: int, 1: int, 2: int} $titleRgb
-     * @return list<string>
      */
-    public static function render(
+    public static function rule(int $width, array $bg = Theme::BG): string
+    {
+        return Ansi::style(Theme::BORDER, $bg).str_repeat('─', max(1, $width)).Ansi::RESET;
+    }
+
+    /**
+     * Frameless section header: `TITLE ───────────────────────── right`
+     *
+     * @param array{0: int, 1: int, 2: int} $titleRgb
+     * @param array{0: int, 1: int, 2: int} $bg
+     */
+    public static function sectionHeader(
         string $title,
-        array $bodyLines,
         int $width,
-        int $height,
-        array $borderRgb = Theme::BORDER,
-        ?string $rightTitle = null,
+        ?string $right = null,
+        array $titleRgb = Theme::MUTED,
+        ?string $rightAnsi = null,
         array $bg = Theme::BG,
-        array $titleRgb = Theme::TEXT_BRIGHT,
-        ?string $rightTitleAnsi = null,
-    ): array {
-        $width = max(12, $width);
-        $height = max(3, $height);
-        $innerW = $width - 2;
-        $innerH = $height - 2;
+    ): string {
+        $width = max(8, $width);
+        $rule = Ansi::style(Theme::BORDER, $bg);
 
-        $border = Ansi::style($borderRgb, Theme::BG);
-        $borderOnSurf = Ansi::style($borderRgb, $bg);
+        $rightPlainLen = null !== $rightAnsi
+            ? Ansi::visibleLen($rightAnsi)
+            : (null !== $right && '' !== $right ? Format::strLen($right) : 0);
 
-        // Top border: ╭─ Title ────────── RightTitle ─╮
-        $top = $border.'╭─';
-        $used = 2;
-
-        $rightPlainLen = null !== $rightTitleAnsi
-            ? Ansi::visibleLen($rightTitleAnsi)
-            : (null !== $rightTitle ? Format::strLen($rightTitle) + 2 : 0);
-
-        $maxTitleW = max(4, $width - 5 - ($rightPlainLen > 0 ? $rightPlainLen + 2 : 0));
-        $clippedTitle = Format::truncate($title, $maxTitleW);
-
-        if ('' !== $clippedTitle) {
-            $top .= Ansi::style($titleRgb, Theme::BG, true).' '.$clippedTitle.' ';
-            $used += Format::strLen($clippedTitle) + 2;
-        }
+        $maxTitleW = max(4, $width - ($rightPlainLen > 0 ? $rightPlainLen + 4 : 2));
+        $clipped = Format::truncate($title, $maxTitleW);
+        $out = Ansi::style($titleRgb, $bg, true).$clipped;
+        $used = Format::strLen($clipped);
 
         $rightBlock = '';
         $rightBlockLen = 0;
-        if (null !== $rightTitleAnsi && $rightPlainLen + $used + 5 <= $width) {
-            $rightBlock = ' '.$rightTitleAnsi.$border.' ─╮';
-            $rightBlockLen = $rightPlainLen + 4;
-        } elseif (null !== $rightTitle && '' !== $rightTitle && Format::strLen($rightTitle) + $used + 5 <= $width) {
-            $rightBlock = Ansi::style(Theme::MUTED, Theme::BG).' '.$rightTitle.' '.$border.'─╮';
-            $rightBlockLen = Format::strLen($rightTitle) + 4;
-        } else {
-            $rightBlock = $border.'╮';
-            $rightBlockLen = 1;
+        if (null !== $rightAnsi && $rightPlainLen > 0 && $used + $rightPlainLen + 3 <= $width) {
+            $rightBlock = Ansi::bgRgb($bg).' '.$rightAnsi;
+            $rightBlockLen = $rightPlainLen + 1;
+        } elseif (null !== $right && '' !== $right && $used + $rightPlainLen + 3 <= $width) {
+            $rightBlock = Ansi::style(Theme::MUTED, $bg).' '.$right;
+            $rightBlockLen = $rightPlainLen + 1;
         }
 
-        $fillDashes = max(0, $width - $used - $rightBlockLen);
-        $top .= $border.str_repeat('─', $fillDashes).$rightBlock.Ansi::RESET;
-
-        $rows = [$top];
-
-        for ($i = 0; $i < $innerH; $i++) {
-            $content = $bodyLines[$i] ?? '';
-            if ('' === $content) {
-                $fitted = Ansi::bgRgb($bg).str_repeat(' ', $innerW);
-            } else {
-                $fitted = Ansi::fitAnsi($content, $innerW, $bg);
-            }
-            $rows[] = $borderOnSurf.'│'.$fitted.$borderOnSurf.'│'.Ansi::RESET;
+        $tail = $width - $used - $rightBlockLen;
+        if ($tail >= 2) {
+            $out .= Ansi::bgRgb($bg).' '.$rule.str_repeat('─', $tail - 1);
+        } elseif (1 === $tail) {
+            $out .= Ansi::bgRgb($bg).' ';
         }
 
-        $rows[] = $border.'╰'.str_repeat('─', $innerW).'╯'.Ansi::RESET;
-
-        return $rows;
+        return Ansi::fitAnsi($out.$rightBlock, $width, $bg);
     }
 
     /**
-     * Renders an internal section divider inside a box of inner width $innerW.
+     * Side-by-side split joined by a single vertical hairline (` │ `).
      *
-     * @param array{0: int, 1: int, 2: int} $bg
-     */
-    public static function sectionDivider(string $label, int $innerW, array $bg = Theme::BG): string
-    {
-        $rule = Ansi::style(Theme::BORDER, $bg);
-        $lbl = Format::truncate($label, max(4, $innerW - 6));
-        $used = 2 + Format::strLen($lbl) + 2;
-        $tail = max(0, $innerW - $used);
-
-        return $rule.'──'.Ansi::style(Theme::MUTED, $bg, true).' '.$lbl.' '.$rule.str_repeat('─', $tail);
-    }
-
-    /**
-     * Horizontally joins multiple equally-tall panel arrays with $gap canvas spaces between them.
-     *
-     * @param list<list<string>> $panels
+     * @param list<string> $leftLines
+     * @param list<string> $rightLines
      * @return list<string>
      */
-    public static function hstack(array $panels, int $gap = 1): array
+    public static function vsplit(array $leftLines, int $leftW, array $rightLines, int $rightW, int $height): array
     {
-        if ([] === $panels) {
-            return [];
-        }
-
-        $height = max(array_map('count', $panels));
-        $sep = $gap > 0 ? Ansi::bgRgb(Theme::BG).str_repeat(' ', $gap).Ansi::RESET : '';
+        $sep = Ansi::style(Theme::BORDER, Theme::BG).' │ '.Ansi::RESET;
         $out = [];
-
-        for ($r = 0; $r < $height; $r++) {
-            $parts = [];
-            foreach ($panels as $p) {
-                $parts[] = $p[$r] ?? '';
-            }
-            $out[] = implode($sep, $parts);
+        for ($i = 0; $i < $height; $i++) {
+            $l = Ansi::fitAnsi($leftLines[$i] ?? '', $leftW, Theme::BG);
+            $r = Ansi::fitAnsi($rightLines[$i] ?? '', $rightW, Theme::BG);
+            $out[] = $l.$sep.$r;
         }
 
         return $out;
     }
 
     /**
-     * Splits $totalWidth into $n column widths separated by $gap cells.
+     * Pads or truncates $lines to exact $height rows of exact $width columns.
      *
-     * @return list<int>
+     * @param list<string> $lines
+     * @return list<string>
      */
-    public static function splitWidths(int $totalWidth, int $n, int $gap = 1): array
+    public static function padRows(array $lines, int $width, int $height): array
     {
-        $usable = max($n, $totalWidth - $gap * ($n - 1));
-        $base = intdiv($usable, $n);
-        $rem = $usable - ($base * $n);
         $out = [];
-        for ($i = 0; $i < $n; $i++) {
-            $out[] = $base + ($i < $rem ? 1 : 0);
+        for ($i = 0; $i < $height; $i++) {
+            $out[] = Ansi::fitAnsi($lines[$i] ?? '', $width, Theme::BG);
         }
 
         return $out;

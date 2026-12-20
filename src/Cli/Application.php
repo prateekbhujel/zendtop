@@ -7,6 +7,7 @@ namespace ZendTop\Cli;
 use ZendTop\Export\HtmlFlamegraphExporter;
 use ZendTop\Export\MarkdownDiffExporter;
 use ZendTop\Format;
+use ZendTop\Profile\HttpGroup;
 use ZendTop\Profile\Profile;
 use ZendTop\Profile\ProfileDiff;
 use ZendTop\Profile\ProfileLoader;
@@ -22,7 +23,7 @@ use ZendTop\Tui\WatchApp;
 
 final class Application
 {
-    public const VERSION = '0.2.2';
+    public const VERSION = '0.2.3';
 
     public function __construct(
         private readonly string $rootDir,
@@ -140,7 +141,7 @@ final class Application
 
         $internalsSpec = implode(',', $extraInternals);
 
-        if ([] === $cmdTokens) {
+        if ([] === $cmdTokens || '' === $outPath || '' === $htmlPath) {
             fwrite(\STDERR, "Usage: zendtop run [--out=file.ztp] [--summary] [--html=flame.html] -- php <script.php> [args...]\n");
 
             return 2;
@@ -158,7 +159,12 @@ final class Application
 
         $runDir = sys_get_temp_dir().\DIRECTORY_SEPARATOR.'zendtop-run-'.getmypid().'-'.bin2hex(random_bytes(4));
         $iniDir = $runDir.\DIRECTORY_SEPARATOR.'ini';
-        mkdir($iniDir, 0700, true);
+        if (!@mkdir($iniDir, 0700, true)) {
+            fwrite(\STDERR, "Cannot create temporary directory {$iniDir}.\n");
+            self::removeDirRecursive($runDir);
+
+            return 1;
+        }
 
         $tempFile = false;
         if (null === $outPath) {
@@ -181,7 +187,13 @@ final class Application
         if ('' !== $internalsSpec) {
             $iniLines[] = 'zendtop.internals="'.str_replace('"', '', $internalsSpec).'"';
         }
-        file_put_contents($iniDir.\DIRECTORY_SEPARATOR.'99-zendtop.ini', implode("\n", $iniLines)."\n");
+        $ini = implode("\n", $iniLines)."\n";
+        if (\strlen($ini) !== @file_put_contents($iniDir.\DIRECTORY_SEPARATOR.'99-zendtop.ini', $ini)) {
+            fwrite(\STDERR, "Cannot write temporary PHP configuration in {$iniDir}.\n");
+            self::removeDirRecursive($runDir);
+
+            return 1;
+        }
 
         $execCmd = $this->buildRunCommand($cmdTokens, $usesNoIni ? $extPath : null, $usesNoIni ? $runDir : null, $usesNoIni && $allInternals, $usesNoIni ? $internalsSpec : '');
 
@@ -245,9 +257,8 @@ final class Application
 
             $profile = ProfileLoader::loadFile($loadPath);
 
-            if (null !== $htmlPath) {
-                file_put_contents($htmlPath, HtmlFlamegraphExporter::export($profile));
-                fwrite(\STDOUT, "Wrote HTML flamegraph to {$htmlPath}\n");
+            if (null !== $htmlPath && !self::writeHtml($profile, $htmlPath)) {
+                $exitCode = $exitCode ?: 1;
             }
 
             if ($summaryOnly || !stream_isatty(\STDOUT) || !stream_isatty(\STDIN)) {
@@ -324,12 +335,22 @@ final class Application
         }
 
         $watchDir = sys_get_temp_dir().'/zendtop-serve-'.getmypid().'-'.bin2hex(random_bytes(3));
-        mkdir($watchDir, 0700, true);
+        if (!@mkdir($watchDir, 0700, true)) {
+            fwrite(\STDERR, "Cannot create temporary directory {$watchDir}.\n");
+
+            return 1;
+        }
 
         $tempRouter = null;
         if (null === $router && is_file($docroot.'/index.php')) {
             $tempRouter = $watchDir.'/.router.php';
-            file_put_contents($tempRouter, self::buildServeRouterCode($docroot, $docroot.'/index.php'));
+            $code = self::buildServeRouterCode($docroot, $docroot.'/index.php');
+            if (\strlen($code) !== @file_put_contents($tempRouter, $code)) {
+                fwrite(\STDERR, "Cannot write temporary router {$tempRouter}.\n");
+                self::removeDirRecursive($watchDir);
+
+                return 1;
+            }
             $router = $tempRouter;
         }
 
@@ -381,6 +402,7 @@ final class Application
         );
         if (!\is_resource($proc)) {
             fwrite(\STDERR, "Failed to start PHP dev server on {$host}:{$port}.\n");
+            self::removeDirRecursive($watchDir);
 
             return 1;
         }
@@ -429,6 +451,12 @@ final class Application
                 }
                 while (!$stopped && proc_get_status($proc)['running']) {
                     usleep(100_000);
+                }
+
+                if (!$stopped) {
+                    fwrite(\STDERR, "PHP server exited unexpectedly.\n");
+
+                    return 1;
                 }
 
                 return 0;
@@ -581,7 +609,7 @@ final class Application
         for ($i = 0, $n = \count($args); $i < $n; $i++) {
             $a = $args[$i];
             if ('-o' === $a || '--out' === $a) {
-                $out = $args[++$i] ?? null;
+                $out = $args[++$i] ?? '';
             } elseif (str_starts_with($a, '--out=')) {
                 $out = substr($a, 6);
             } elseif (null === $in) {
@@ -589,18 +617,32 @@ final class Application
             }
         }
 
-        if (null === $in) {
+        if (null === $in || '' === $out) {
             fwrite(\STDERR, "Usage: zendtop html <profile.ztp> [-o flamegraph.html]\n");
 
             return 2;
         }
 
         $out ??= preg_replace('/\.ztp$/', '', $in).'.html';
-        $profile = ProfileLoader::loadFile($in);
-        file_put_contents($out, HtmlFlamegraphExporter::export($profile));
-        fwrite(\STDOUT, "Exported interactive HTML flamegraph to {$out}\n");
+        return self::writeHtml(ProfileLoader::loadFile($in), $out) ? 0 : 1;
+    }
 
-        return 0;
+    private static function writeHtml(Profile $profile, string $out): bool
+    {
+        if (is_file($out) && realpath($out) === realpath($profile->sourcePath)) {
+            fwrite(\STDERR, "Choose a different HTML path. {$out} is the profile.\n");
+
+            return false;
+        }
+        $html = HtmlFlamegraphExporter::export($profile);
+        if (\strlen($html) !== @file_put_contents($out, $html)) {
+            fwrite(\STDERR, "Could not write HTML to {$out}.\n");
+
+            return false;
+        }
+        fwrite(\STDOUT, "Wrote HTML to {$out}\n");
+
+        return true;
     }
 
     /** @param list<string> $args */
@@ -764,29 +806,47 @@ TEXT);
             $p->displayScript(),
             $p->phpVersion,
         ));
-        $procSuffix = $p->processes > 1 ? sprintf(' | Procs: %d', $p->processes) : '';
-        fwrite(\STDOUT, sprintf(
-            "   Wall: %s | Peak RAM: %s | Calls: %s | SQL: %d (%s) | N+1: %d%s\n",
-            Format::ns($p->wallNs),
-            Format::bytes($p->peakMemBytes),
-            Format::count($p->totalCalls),
-            $p->totalSql,
-            Format::ns($p->totalSqlNs),
-            $p->nPlusOneCount(),
-            $procSuffix,
-        ));
+        $parts = [
+            'Wall: '.Format::ns($p->wallNs),
+        ];
+        if ($p->cpuNs > 0) {
+            $parts[] = 'CPU: '.Format::ns($p->cpuNs);
+        }
+        $parts[] = 'Peak RAM: '.Format::bytes($p->peakMemBytes);
+        $parts[] = 'Calls: '.Format::count($p->totalCalls);
+        $parts[] = sprintf('SQL: %d (%s)', $p->totalSql, Format::ns($p->totalSqlNs));
+        if ($p->nPlusOneCount() > 0) {
+            $parts[] = 'N+1: '.$p->nPlusOneCount();
+        }
+        if ($p->totalHttp > 0) {
+            $parts[] = sprintf('HTTP: %d (%s)', $p->totalHttp, Format::ns($p->totalHttpNs));
+        }
+        if ($p->gcRuns > 0) {
+            $parts[] = sprintf('GC: %d (%s, %s collected)', $p->gcRuns, Format::ns($p->gcNs), Format::count($p->gcCollected));
+        }
+        if ($p->compileCount > 0) {
+            $parts[] = sprintf('Compile: %d (%s)', $p->compileCount, Format::ns($p->compileNs));
+        }
+        if ($p->processes > 1) {
+            $parts[] = 'Procs: '.$p->processes;
+        }
+        fwrite(\STDOUT, '   '.implode(' | ', $parts)."\n");
+        if ($p->sqlDropped || $p->httpDropped) {
+            fwrite(\STDOUT, "   Partial capture. Dropped {$p->sqlDropped} SQL and {$p->httpDropped} HTTP events.\n");
+        }
+
         $internalsNote = match ($p->internalsMode) {
             'all' => 'all',
             'custom' => 'default + '.implode(', ', $p->extraInternals).' (untracked roll into caller)',
-            default => 'default (untracked roll into caller; use --internals=...)',
+            default => 'default (untracked roll into caller self time)',
         };
         fwrite(\STDOUT, "   Internals: {$internalsNote}\n\n");
 
-        fwrite(\STDOUT, "Top Hotspots (by Self Time):\n");
+        fwrite(\STDOUT, "Functions by self time\n");
         foreach (\array_slice($p->sortedFuncs('self_ns'), 0, 10) as $f) {
             fwrite(\STDOUT, sprintf(
                 "  %-36s %8s self (%5s)  %8s incl  %7s calls  %9s mem\n",
-                Format::truncate($f->name, 36),
+                Format::shortName($f->name, 36),
                 Format::ns($f->selfNs),
                 Format::pct($f->selfNs, $p->totalMetric('time')),
                 Format::ns($f->inclNs),
@@ -797,10 +857,10 @@ TEXT);
 
         $sqlGroups = $p->sqlGroups();
         if ([] !== $sqlGroups) {
-            fwrite(\STDOUT, "\nSQL & N+1 Detective:\n");
+            fwrite(\STDOUT, "\nSQL:\n");
             foreach (\array_slice($sqlGroups, 0, 8) as $g) {
                 $tag = match ($g->severity) {
-                    SqlGroup::SEVERITY_N_PLUS_ONE => '[N+1 ]',
+                    SqlGroup::SEVERITY_N_PLUS_ONE => $g->identicalRaw ? '[DUP!]' : '[N+1 ]',
                     SqlGroup::SEVERITY_SLOW => '[SLOW]',
                     SqlGroup::SEVERITY_DUP => '[DUP ]',
                     default => '[ OK ]',
@@ -810,8 +870,28 @@ TEXT);
                     $tag,
                     $g->count,
                     Format::ns($g->totalNs),
-                    Format::truncate($g->shortCallsite(), 28),
+                    Format::truncate($g->tableLocation(), 28),
                     Format::truncate($g->normalizedSql, 72),
+                ));
+            }
+        }
+
+        $httpGroups = $p->httpGroups();
+        if ([] !== $httpGroups) {
+            fwrite(\STDOUT, "\nHTTP:\n");
+            foreach (\array_slice($httpGroups, 0, 6) as $hg) {
+                $tag = match ($hg->severity) {
+                    HttpGroup::SEVERITY_N_PLUS_ONE => '[LOOP]',
+                    HttpGroup::SEVERITY_SLOW => '[SLOW]',
+                    default => '[ OK ]',
+                };
+                fwrite(\STDOUT, sprintf(
+                    "  %s %4dx %8s  %-24s  %s\n",
+                    $tag,
+                    $hg->count,
+                    Format::ns($hg->totalNs),
+                    Format::truncate($hg->tableLocation(), 24),
+                    Format::truncate($hg->normalizedUrl, 72),
                 ));
             }
         }

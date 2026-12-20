@@ -9,6 +9,7 @@
 #include "zend_observer.h"
 #include "zend_exceptions.h"
 #include "zend_fibers.h"
+#include "zend_gc.h"
 #include "zend_vm_opcodes.h"
 #include "php_zendtop.h"
 #include "zendtop_tty.h"
@@ -47,14 +48,9 @@
 
 #ifdef __APPLE__
 static mach_timebase_info_data_t zt_timebase;
-static bool zt_timebase_ready = false;
 
 static inline uint64_t zt_now_ns(void) {
     uint64_t t = mach_absolute_time();
-    if (UNEXPECTED(!zt_timebase_ready)) {
-        mach_timebase_info(&zt_timebase);
-        zt_timebase_ready = true;
-    }
     if (zt_timebase.numer == zt_timebase.denom) {
         return t;
     }
@@ -62,14 +58,9 @@ static inline uint64_t zt_now_ns(void) {
 }
 #elif defined(PHP_WIN32)
 static LARGE_INTEGER zt_qpc_freq;
-static bool zt_qpc_ready = false;
 
 static inline uint64_t zt_now_ns(void) {
     LARGE_INTEGER now;
-    if (UNEXPECTED(!zt_qpc_ready)) {
-        QueryPerformanceFrequency(&zt_qpc_freq);
-        zt_qpc_ready = true;
-    }
     QueryPerformanceCounter(&now);
     return (uint64_t)((double)now.QuadPart * (1000000000.0 / (double)zt_qpc_freq.QuadPart));
 }
@@ -80,6 +71,26 @@ static inline uint64_t zt_now_ns(void) {
     return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
 }
 #endif
+
+static inline uint64_t zt_thread_cpu_ns(void) {
+#ifdef PHP_WIN32
+    FILETIME ct, et, kt, ut;
+    if (!GetThreadTimes(GetCurrentThread(), &ct, &et, &kt, &ut)) {
+        return 0;
+    }
+    uint64_t k = ((uint64_t)kt.dwHighDateTime << 32) | (uint64_t)kt.dwLowDateTime;
+    uint64_t u = ((uint64_t)ut.dwHighDateTime << 32) | (uint64_t)ut.dwLowDateTime;
+    return (k + u) * 100ULL;
+#elif defined(CLOCK_THREAD_CPUTIME_ID)
+    struct timespec ts;
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) != 0) {
+        return 0;
+    }
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+#else
+    return 0;
+#endif
+}
 
 /* ---- Domain data types ---- */
 
@@ -101,6 +112,17 @@ typedef enum {
     ZT_SQL_MYSQLI_STMT_CTOR = 14,
     ZT_SQL_PG_FUNC = 15
 } zt_sql_kind;
+
+typedef enum {
+    ZT_HTTP_NONE = 0,
+    ZT_HTTP_CURL_INIT = 1,
+    ZT_HTTP_CURL_SETOPT = 2,
+    ZT_HTTP_CURL_SETOPT_ARRAY = 3,
+    ZT_HTTP_CURL_RESET = 4,
+    ZT_HTTP_CURL_COPY = 5,
+    ZT_HTTP_CURL_EXEC = 6,
+    ZT_HTTP_FGC = 7
+} zt_http_kind;
 
 typedef struct {
     char *raw;
@@ -129,23 +151,28 @@ typedef struct {
     uint64_t id_hash;
     bool is_internal;
     zt_sql_kind sql_kind;
+    zt_http_kind http_kind;
     uint64_t calls;
     uint64_t self_ns;
     uint64_t incl_ns;
     uint64_t self_alloc;
     uint64_t incl_alloc;
-    uint32_t recursion_depth;
+    int64_t self_net_alloc;
+    int64_t incl_net_alloc;
 } zt_func_t;
 
 typedef struct {
     uint32_t id;
     int32_t parent_id;
     uint32_t func_id;
+    bool recursive;
     uint64_t calls;
     uint64_t self_ns;
     uint64_t incl_ns;
     uint64_t self_alloc;
     uint64_t incl_alloc;
+    int64_t self_net_alloc;
+    int64_t incl_net_alloc;
 } zt_node_t;
 
 typedef struct {
@@ -160,16 +187,19 @@ typedef struct {
     uint32_t node_id;
     uint64_t start_ns;
     uint64_t child_ns;
-    uint64_t pause_start_ns;
-    size_t start_mem;
+    uint64_t paused_at_entry;
     uint64_t child_alloc;
     uint64_t self_alloc_acc;
+    int64_t child_net_alloc;
+    int64_t self_net_acc;
     size_t last_mem;
     bool is_gen_resume;
 } zt_frame_t;
 
 typedef struct {
     zend_fiber_context *fiber;
+    uint64_t paused_ns;
+    uint64_t pause_start_ns;
     zt_frame_t *frames;
     uint32_t depth;
     uint32_t capacity;
@@ -178,6 +208,7 @@ typedef struct {
 typedef struct {
     char *sql;
     size_t sql_len;
+    uint64_t start_ns;
     uint64_t ns;
     uint64_t alloc;
     char *caller;
@@ -186,6 +217,19 @@ typedef struct {
     size_t file_len;
     uint32_t line;
 } zt_sql_event_t;
+
+typedef struct {
+    char *url;
+    size_t url_len;
+    uint64_t start_ns;
+    uint64_t ns;
+    uint64_t alloc;
+    char *caller;
+    size_t caller_len;
+    char *file;
+    size_t file_len;
+    uint32_t line;
+} zt_http_event_t;
 
 typedef struct {
     uintptr_t func_ptr;
@@ -206,12 +250,23 @@ typedef struct {
 typedef struct {
     uint32_t handle;
     uint8_t state; /* 0 = empty, 1 = occupied, 2 = tombstone */
-    char *sql;
-    size_t sql_len;
-} zt_stmt_slot_t;
+    char *val;
+    size_t val_len;
+} zt_handle_slot_t;
 
-#define ZT_MAX_SQL_EVENTS 50000
-#define ZT_MAX_SQL_LEN    16384
+typedef struct {
+    zt_handle_slot_t *slots;
+    uint32_t cap;
+    uint32_t used;
+} zt_handle_map_t;
+
+#define ZT_MAX_SQL_EVENTS  50000
+#define ZT_MAX_SQL_LEN     16384
+#define ZT_MAX_HTTP_EVENTS 10000
+#define ZT_MAX_URL_LEN     256
+
+static int (*orig_gc_collect_cycles)(void) = NULL;
+static zend_op_array *(*orig_zend_compile_file)(zend_file_handle *file_handle, int type) = NULL;
 
 ZEND_BEGIN_MODULE_GLOBALS(zendtop)
     char *ini_output;
@@ -231,9 +286,22 @@ ZEND_BEGIN_MODULE_GLOBALS(zendtop)
     uint64_t request_seq;
 
     uint64_t request_start_ns;
+    uint64_t request_start_cpu_ns;
     uint64_t total_calls;
     uint64_t total_sql_ns;
     uint64_t sql_dropped;
+    uint64_t total_http_ns;
+    uint64_t http_dropped;
+    bool collecting;
+    uint64_t gc_runs;
+    uint64_t gc_collected;
+    uint64_t gc_ns;
+    uint64_t gc_freed_bytes;
+    uint64_t compile_count;
+    uint64_t compile_ns;
+    uint32_t gc_func_id;
+    uint32_t compile_func_id;
+    zend_long curlopt_url;
 
     zt_func_t *funcs;
     uint32_t func_count;
@@ -247,9 +315,8 @@ ZEND_BEGIN_MODULE_GLOBALS(zendtop)
     uint32_t id_map_cap;
     uint32_t id_map_used;
 
-    zt_stmt_slot_t *stmt_map;
-    uint32_t stmt_map_cap;
-    uint32_t stmt_map_used;
+    zt_handle_map_t stmt_map;
+    zt_handle_map_t curl_map;
 
     zt_node_t *nodes;
     uint32_t node_count;
@@ -266,6 +333,10 @@ ZEND_BEGIN_MODULE_GLOBALS(zendtop)
     zt_sql_event_t *sql_events;
     uint32_t sql_count;
     uint32_t sql_cap;
+
+    zt_http_event_t *http_events;
+    uint32_t http_count;
+    uint32_t http_cap;
 ZEND_END_MODULE_GLOBALS(zendtop)
 
 ZEND_DECLARE_MODULE_GLOBALS(zendtop)
@@ -574,76 +645,76 @@ static void zt_id_map_put(uint64_t hash, uint32_t func_id) {
     ZTG(id_map_used)++;
 }
 
-/* ---- Prepared mysqli_stmt SQL map (handle -> sql) ---- */
+/* ---- Generic handle -> string map (prepared SQL statements & cURL URLs) ---- */
 
-static void zt_stmt_map_rehash(uint32_t new_cap) {
-    zt_stmt_slot_t *new_map = (zt_stmt_slot_t *)calloc(new_cap, sizeof(zt_stmt_slot_t));
-    if (!new_map) return;
+static void zt_handle_map_rehash(zt_handle_map_t *map, uint32_t new_cap) {
+    zt_handle_slot_t *new_slots = (zt_handle_slot_t *)calloc(new_cap, sizeof(zt_handle_slot_t));
+    if (!new_slots) return;
 
     uint32_t mask = new_cap - 1;
     uint32_t live = 0;
-    for (uint32_t i = 0; i < ZTG(stmt_map_cap); i++) {
-        if (ZTG(stmt_map)[i].state == 1) {
-            uint32_t idx = (uint32_t)(zt_mix64((uint64_t)ZTG(stmt_map)[i].handle) & mask);
-            while (new_map[idx].state == 1) {
+    for (uint32_t i = 0; i < map->cap; i++) {
+        if (map->slots[i].state == 1) {
+            uint32_t idx = (uint32_t)(zt_mix64((uint64_t)map->slots[i].handle) & mask);
+            while (new_slots[idx].state == 1) {
                 idx = (idx + 1) & mask;
             }
-            new_map[idx] = ZTG(stmt_map)[i];
+            new_slots[idx] = map->slots[i];
             live++;
         }
     }
-    free(ZTG(stmt_map));
-    ZTG(stmt_map) = new_map;
-    ZTG(stmt_map_cap) = new_cap;
-    ZTG(stmt_map_used) = live;
+    free(map->slots);
+    map->slots = new_slots;
+    map->cap = new_cap;
+    map->used = live;
 }
 
-static void zt_stmt_map_put(uint32_t handle, const char *sql, size_t sql_len) {
-    if (sql_len > ZT_MAX_SQL_LEN) {
-        sql_len = ZT_MAX_SQL_LEN;
+static void zt_handle_map_put(zt_handle_map_t *map, uint32_t handle, const char *val, size_t val_len, size_t max_len) {
+    if (val_len > max_len) {
+        val_len = max_len;
     }
-    if ((ZTG(stmt_map_used) + 1) * 2 >= ZTG(stmt_map_cap)) {
-        uint32_t next_cap = ZTG(stmt_map_cap) ? ZTG(stmt_map_cap) * 2 : 64;
-        zt_stmt_map_rehash(next_cap);
+    if ((map->used + 1) * 2 >= map->cap) {
+        uint32_t next_cap = map->cap ? map->cap * 2 : 64;
+        zt_handle_map_rehash(map, next_cap);
     }
-    if (!ZTG(stmt_map_cap)) return;
+    if (!map->cap) return;
 
-    char *copy = zt_memdup_z(sql, sql_len);
+    char *copy = zt_memdup_z(val, val_len);
     if (!copy) return;
 
-    uint32_t mask = ZTG(stmt_map_cap) - 1;
+    uint32_t mask = map->cap - 1;
     uint32_t idx = (uint32_t)(zt_mix64((uint64_t)handle) & mask);
     int32_t first_tomb = -1;
-    while (ZTG(stmt_map)[idx].state != 0) {
-        if (ZTG(stmt_map)[idx].state == 1 && ZTG(stmt_map)[idx].handle == handle) {
-            free(ZTG(stmt_map)[idx].sql);
-            ZTG(stmt_map)[idx].sql = copy;
-            ZTG(stmt_map)[idx].sql_len = sql_len;
+    while (map->slots[idx].state != 0) {
+        if (map->slots[idx].state == 1 && map->slots[idx].handle == handle) {
+            free(map->slots[idx].val);
+            map->slots[idx].val = copy;
+            map->slots[idx].val_len = val_len;
             return;
         }
-        if (ZTG(stmt_map)[idx].state == 2 && first_tomb < 0) {
+        if (map->slots[idx].state == 2 && first_tomb < 0) {
             first_tomb = (int32_t)idx;
         }
         idx = (idx + 1) & mask;
     }
     uint32_t dst = (first_tomb >= 0) ? (uint32_t)first_tomb : idx;
-    if (ZTG(stmt_map)[dst].state == 0) {
-        ZTG(stmt_map_used)++;
+    if (map->slots[dst].state == 0) {
+        map->used++;
     }
-    ZTG(stmt_map)[dst].state = 1;
-    ZTG(stmt_map)[dst].handle = handle;
-    ZTG(stmt_map)[dst].sql = copy;
-    ZTG(stmt_map)[dst].sql_len = sql_len;
+    map->slots[dst].state = 1;
+    map->slots[dst].handle = handle;
+    map->slots[dst].val = copy;
+    map->slots[dst].val_len = val_len;
 }
 
-static bool zt_stmt_map_get(uint32_t handle, const char **out_sql, size_t *out_len) {
-    if (!ZTG(stmt_map_cap)) return false;
-    uint32_t mask = ZTG(stmt_map_cap) - 1;
+static bool zt_handle_map_get(const zt_handle_map_t *map, uint32_t handle, const char **out_val, size_t *out_len) {
+    if (!map->cap) return false;
+    uint32_t mask = map->cap - 1;
     uint32_t idx = (uint32_t)(zt_mix64((uint64_t)handle) & mask);
-    while (ZTG(stmt_map)[idx].state != 0) {
-        if (ZTG(stmt_map)[idx].state == 1 && ZTG(stmt_map)[idx].handle == handle) {
-            *out_sql = ZTG(stmt_map)[idx].sql;
-            *out_len = ZTG(stmt_map)[idx].sql_len;
+    while (map->slots[idx].state != 0) {
+        if (map->slots[idx].state == 1 && map->slots[idx].handle == handle) {
+            *out_val = map->slots[idx].val;
+            *out_len = map->slots[idx].val_len;
             return true;
         }
         idx = (idx + 1) & mask;
@@ -651,20 +722,32 @@ static bool zt_stmt_map_get(uint32_t handle, const char **out_sql, size_t *out_l
     return false;
 }
 
-static void zt_stmt_map_del(uint32_t handle) {
-    if (!ZTG(stmt_map_cap)) return;
-    uint32_t mask = ZTG(stmt_map_cap) - 1;
+static void zt_handle_map_del(zt_handle_map_t *map, uint32_t handle) {
+    if (!map->cap) return;
+    uint32_t mask = map->cap - 1;
     uint32_t idx = (uint32_t)(zt_mix64((uint64_t)handle) & mask);
-    while (ZTG(stmt_map)[idx].state != 0) {
-        if (ZTG(stmt_map)[idx].state == 1 && ZTG(stmt_map)[idx].handle == handle) {
-            free(ZTG(stmt_map)[idx].sql);
-            ZTG(stmt_map)[idx].sql = NULL;
-            ZTG(stmt_map)[idx].sql_len = 0;
-            ZTG(stmt_map)[idx].state = 2;
+    while (map->slots[idx].state != 0) {
+        if (map->slots[idx].state == 1 && map->slots[idx].handle == handle) {
+            free(map->slots[idx].val);
+            map->slots[idx].val = NULL;
+            map->slots[idx].val_len = 0;
+            map->slots[idx].state = 2;
             return;
         }
         idx = (idx + 1) & mask;
     }
+}
+
+static void zt_handle_map_free(zt_handle_map_t *map) {
+    for (uint32_t i = 0; i < map->cap; i++) {
+        if (map->slots[i].state == 1) {
+            free(map->slots[i].val);
+        }
+    }
+    free(map->slots);
+    map->slots = NULL;
+    map->cap = 0;
+    map->used = 0;
 }
 
 static void zt_edge_map_grow(void) {
@@ -715,6 +798,13 @@ static uint32_t zt_trie_get_or_create(int32_t parent_id, uint32_t func_id) {
     node->id = nid;
     node->parent_id = parent_id;
     node->func_id = func_id;
+    /* Recursion belongs to this call path. Another fiber can be in the same function. */
+    for (int32_t i = parent_id; i >= 0; i = ZTG(nodes)[i].parent_id) {
+        if (ZTG(nodes)[i].func_id == func_id) {
+            node->recursive = true;
+            break;
+        }
+    }
 
     if (ZTG(node_count) * 2 >= ZTG(edge_map_cap)) {
         zt_edge_map_grow();
@@ -766,6 +856,8 @@ static zt_stack_t *zt_find_or_create_stack(zend_fiber_context *fiber) {
         st = &ZTG(stacks)[ZTG(stack_count)++];
     }
     st->fiber = fiber;
+    st->paused_ns = 0;
+    st->pause_start_ns = 0;
     st->capacity = 64;
     st->depth = 0;
     st->frames = frames;
@@ -994,11 +1086,29 @@ static zt_sql_kind zt_classify_sql_func(zend_function *func) {
     return ZT_SQL_NONE;
 }
 
+static zt_http_kind zt_classify_http_func(zend_function *func) {
+    if (func->type != ZEND_INTERNAL_FUNCTION || func->common.scope || !func->common.function_name) {
+        return ZT_HTTP_NONE;
+    }
+    const char *fn = ZSTR_VAL(func->common.function_name);
+    if (strcmp(fn, "curl_exec") == 0) return ZT_HTTP_CURL_EXEC;
+    if (strcmp(fn, "curl_init") == 0) return ZT_HTTP_CURL_INIT;
+    if (strcmp(fn, "curl_setopt") == 0) return ZT_HTTP_CURL_SETOPT;
+    if (strcmp(fn, "curl_setopt_array") == 0) return ZT_HTTP_CURL_SETOPT_ARRAY;
+    if (strcmp(fn, "curl_reset") == 0) return ZT_HTTP_CURL_RESET;
+    if (strcmp(fn, "curl_copy_handle") == 0) return ZT_HTTP_CURL_COPY;
+    if (strcmp(fn, "file_get_contents") == 0) return ZT_HTTP_FGC;
+    return ZT_HTTP_NONE;
+}
+
 static bool zt_is_tracked_internal(zend_function *func) {
     if (ZTG(observe_all_internals)) {
         return true;
     }
     if (zt_classify_sql_func(func) != ZT_SQL_NONE) {
+        return true;
+    }
+    if (zt_classify_http_func(func) != ZT_HTTP_NONE) {
         return true;
     }
     if (zt_matches_extra_internal(func)) {
@@ -1010,9 +1120,7 @@ static bool zt_is_tracked_internal(zend_function *func) {
             || strcmp(fn, "json_decode") == 0
             || strcmp(fn, "serialize") == 0
             || strcmp(fn, "unserialize") == 0
-            || strcmp(fn, "file_get_contents") == 0
             || strcmp(fn, "file_put_contents") == 0
-            || strcmp(fn, "curl_exec") == 0
             || strcmp(fn, "usleep") == 0
             || strcmp(fn, "sleep") == 0
         ) {
@@ -1182,6 +1290,7 @@ static uint32_t zt_register_func(zend_function *func) {
     f->name = zt_format_func_name(func, &f->name_len);
     f->is_internal = (func->type == ZEND_INTERNAL_FUNCTION);
     f->sql_kind = zt_classify_sql_func(func);
+    f->http_kind = zt_classify_http_func(func);
     f->id_hash = hash;
 
     if (ZEND_USER_CODE(func->type)) {
@@ -1220,6 +1329,215 @@ static uint32_t zt_register_func(zend_function *func) {
     return fid;
 }
 
+static uint32_t zt_register_synthetic_func(const char *name, size_t name_len) {
+    if (ZTG(func_count) >= ZTG(func_cap)) {
+        uint32_t new_cap = ZTG(func_cap) ? ZTG(func_cap) * 2 : 512;
+        zt_func_t *next = (zt_func_t *)realloc(ZTG(funcs), new_cap * sizeof(zt_func_t));
+        if (!next) return UINT32_MAX;
+        ZTG(funcs) = next;
+        ZTG(func_cap) = new_cap;
+    }
+    uint32_t fid = ZTG(func_count)++;
+    zt_func_t *f = &ZTG(funcs)[fid];
+    memset(f, 0, sizeof(zt_func_t));
+    f->id = fid;
+    f->name = zt_memdup_z(name, name_len);
+    f->name_len = f->name ? name_len : 0;
+    f->file = strdup("[zend]");
+    f->file_len = f->file ? 6 : 0;
+    f->is_internal = true;
+    return fid;
+}
+
+static inline void zt_account_memory(zt_frame_t *frame, size_t mem) {
+    int64_t delta = (int64_t)mem - (int64_t)frame->last_mem;
+    if (delta > 0) {
+        frame->self_alloc_acc += (uint64_t)delta;
+    }
+    frame->self_net_acc += delta;
+    frame->last_mem = mem;
+}
+
+static bool zt_push_frame(uint32_t func_id, void *marker, bool is_gen_resume) {
+    if (func_id == UINT32_MAX) {
+        return false;
+    }
+    zt_stack_t *st = ZTG(current_stack);
+    if (UNEXPECTED(!st)) {
+        st = zt_find_or_create_stack(EG(current_fiber_context));
+        ZTG(current_stack) = st;
+        if (!st) return false;
+    }
+
+    size_t mem = zend_memory_usage(0);
+    int32_t parent_node_id = -1;
+    if (st->depth > 0) {
+        zt_frame_t *parent = &st->frames[st->depth - 1];
+        zt_account_memory(parent, mem);
+        parent_node_id = (int32_t)parent->node_id;
+    }
+
+    uint32_t node_id = zt_trie_get_or_create(parent_node_id, func_id);
+    if (UNEXPECTED(node_id == UINT32_MAX)) {
+        return false;
+    }
+    zt_frame_t *frame = zt_stack_push(st);
+    if (UNEXPECTED(!frame)) {
+        return false;
+    }
+
+    frame->ex = (zend_execute_data *)marker;
+    frame->func_id = func_id;
+    frame->node_id = node_id;
+    frame->start_ns = zt_now_ns();
+    frame->child_ns = 0;
+    frame->paused_at_entry = st->paused_ns;
+    frame->child_alloc = 0;
+    frame->self_alloc_acc = 0;
+    frame->child_net_alloc = 0;
+    frame->self_net_acc = 0;
+    frame->last_mem = mem;
+    frame->is_gen_resume = is_gen_resume;
+
+    if (!is_gen_resume) {
+        ZTG(total_calls)++;
+    }
+    return true;
+}
+
+/* Use the same accounting for observer calls, engine frames and shutdown. */
+static uint64_t zt_pop_frame(zt_stack_t *st, uint64_t end_ns, size_t end_mem) {
+    zt_frame_t *frame = &st->frames[--st->depth];
+    uint64_t paused = st->paused_ns - frame->paused_at_entry;
+    uint64_t start = frame->start_ns + paused;
+    uint64_t elapsed = end_ns >= start ? end_ns - start : 0;
+    uint64_t self_ns = elapsed >= frame->child_ns ? elapsed - frame->child_ns : 0;
+    zt_account_memory(frame, end_mem);
+    uint64_t incl_alloc = frame->self_alloc_acc + frame->child_alloc;
+    int64_t incl_net = frame->self_net_acc + frame->child_net_alloc;
+
+    zt_node_t *node = &ZTG(nodes)[frame->node_id];
+    if (!frame->is_gen_resume || node->calls == 0) {
+        node->calls++;
+    }
+    node->self_ns += self_ns;
+    node->incl_ns += elapsed;
+    node->self_alloc += frame->self_alloc_acc;
+    node->incl_alloc += incl_alloc;
+    node->self_net_alloc += frame->self_net_acc;
+    node->incl_net_alloc += incl_net;
+
+    zt_func_t *f = &ZTG(funcs)[frame->func_id];
+    if (!frame->is_gen_resume) {
+        f->calls++;
+    }
+    f->self_ns += self_ns;
+    f->self_alloc += frame->self_alloc_acc;
+    f->self_net_alloc += frame->self_net_acc;
+    if (!node->recursive) {
+        f->incl_ns += elapsed;
+        f->incl_alloc += incl_alloc;
+        f->incl_net_alloc += incl_net;
+    }
+
+    if (st->depth > 0) {
+        zt_frame_t *parent = &st->frames[st->depth - 1];
+        parent->child_ns += elapsed;
+        parent->child_alloc += incl_alloc;
+        parent->child_net_alloc += incl_net;
+        parent->last_mem = end_mem;
+    }
+    return elapsed;
+}
+
+/* Close any unfinished children first, e.g. when an exception interrupts a call. */
+static zt_frame_t *zt_finish_frame(void *marker, uint64_t *elapsed) {
+    zt_stack_t *st = ZTG(current_stack);
+    if (UNEXPECTED(!st || st->depth == 0)) {
+        return NULL;
+    }
+    uint32_t depth = st->depth;
+    while (depth > 0 && st->frames[depth - 1].ex != (zend_execute_data *)marker) {
+        depth--;
+    }
+    if (UNEXPECTED(depth == 0)) {
+        return NULL;
+    }
+    uint64_t end_ns = zt_now_ns();
+    size_t end_mem = zend_memory_usage(0);
+    while (st->depth > depth) {
+        zt_pop_frame(st, end_ns, end_mem);
+    }
+    *elapsed = zt_pop_frame(st, end_ns, end_mem);
+    return &st->frames[st->depth];
+}
+
+static int zt_gc_collect_cycles(void) {
+    /* Zend ignores collection attempts from destructors during a collection. */
+    if (UNEXPECTED(!ZTG(active) || ZTG(collecting))) {
+        return orig_gc_collect_cycles();
+    }
+
+    zend_gc_status before;
+    zend_gc_get_status(&before);
+    if (before.num_roots == 0) {
+        return orig_gc_collect_cycles();
+    }
+    if (ZTG(gc_func_id) == UINT32_MAX) {
+        ZTG(gc_func_id) = zt_register_synthetic_func("{gc}", 4);
+    }
+
+    int gc_marker = 0;
+    bool pushed = zt_push_frame(ZTG(gc_func_id), &gc_marker, false);
+    ZTG(collecting) = true;
+    int collected = orig_gc_collect_cycles();
+    ZTG(collecting) = false;
+
+    if (ZTG(active)) {
+        uint64_t elapsed;
+        zt_frame_t *frame = pushed ? zt_finish_frame(&gc_marker, &elapsed) : NULL;
+        if (frame) {
+            ZTG(gc_ns) += elapsed - frame->child_ns;
+            int64_t net = frame->self_net_acc + frame->child_net_alloc;
+            if (net < 0) {
+                ZTG(gc_freed_bytes) += (uint64_t)-net;
+            }
+        }
+        /* Destructors can trigger a second pass inside a single hook call. */
+        zend_gc_status after;
+        zend_gc_get_status(&after);
+        ZTG(gc_runs) += after.runs - before.runs;
+        if (collected > 0) {
+            ZTG(gc_collected) += (uint64_t)collected;
+        }
+    }
+    return collected;
+}
+
+static zend_op_array *zt_compile_file(zend_file_handle *file_handle, int type) {
+    if (UNEXPECTED(!ZTG(active))) {
+        return orig_zend_compile_file(file_handle, type);
+    }
+
+    if (ZTG(compile_func_id) == UINT32_MAX) {
+        ZTG(compile_func_id) = zt_register_synthetic_func("{compile}", 9);
+    }
+
+    int cmp_marker = 0;
+    bool pushed = zt_push_frame(ZTG(compile_func_id), &cmp_marker, false);
+    zend_op_array *op_array = orig_zend_compile_file(file_handle, type);
+
+    if (ZTG(active)) {
+        uint64_t elapsed;
+        zt_frame_t *frame = pushed ? zt_finish_frame(&cmp_marker, &elapsed) : NULL;
+        if (frame) {
+            ZTG(compile_ns) += elapsed - frame->child_ns;
+        }
+        ZTG(compile_count)++;
+    }
+    return op_array;
+}
+
 /* ---- SQL capture & application caller attribution ---- */
 
 static bool zt_is_library_path(const char *path) {
@@ -1234,10 +1552,295 @@ static bool zt_is_library_path(const char *path) {
         || strstr(path, "\\doctrine\\orm\\Proxies\\") != NULL;
 }
 
+static void zt_find_app_caller(
+    zend_execute_data *ex,
+    char **out_name,
+    size_t *out_name_len,
+    const char **out_file,
+    size_t *out_file_len,
+    uint32_t *out_line
+) {
+    zend_execute_data *first_user = NULL;
+    zend_execute_data *app_user = NULL;
+    zend_execute_data *prev = ex->prev_execute_data;
+    while (prev) {
+        if (prev->func && ZEND_USER_CODE(prev->func->type)) {
+            if (!first_user) {
+                first_user = prev;
+            }
+            const char *pfile = prev->func->op_array.filename ? ZSTR_VAL(prev->func->op_array.filename) : "";
+            if (!zt_is_library_path(pfile)) {
+                app_user = prev;
+                break;
+            }
+        }
+        prev = prev->prev_execute_data;
+    }
+
+    zend_execute_data *chosen = app_user ? app_user : first_user;
+    *out_name = NULL;
+    *out_name_len = 0;
+    *out_file = "";
+    *out_file_len = 0;
+    *out_line = 0;
+
+    if (chosen) {
+        *out_name = zt_format_func_name(chosen->func, out_name_len);
+        if (chosen->func->op_array.filename) {
+            *out_file = ZSTR_VAL(chosen->func->op_array.filename);
+            *out_file_len = ZSTR_LEN(chosen->func->op_array.filename);
+        }
+        if (chosen->opline) {
+            *out_line = chosen->opline->lineno;
+        }
+    }
+}
+
+static size_t zt_sanitize_http_url(const char *raw, size_t raw_len, char *out, size_t out_cap) {
+    if (!raw || raw_len < 8 || out_cap < 16) {
+        return 0;
+    }
+    size_t scheme_len = 0;
+    const char *scheme = NULL;
+    if (raw_len > 7 && strncasecmp(raw, "http://", 7) == 0) {
+        scheme = "http://";
+        scheme_len = 7;
+    } else if (raw_len > 8 && strncasecmp(raw, "https://", 8) == 0) {
+        scheme = "https://";
+        scheme_len = 8;
+    } else {
+        return 0;
+    }
+
+    const char *p = raw + scheme_len;
+    const char *end = raw + raw_len;
+    const char *auth_end = p;
+    while (auth_end < end && *auth_end != '/' && *auth_end != '?' && *auth_end != '#' && (unsigned char)*auth_end > 0x20) {
+        auth_end++;
+    }
+    const char *host_start = p;
+    for (const char *q = p; q < auth_end; q++) {
+        if (*q == '@') {
+            host_start = q + 1;
+        }
+    }
+    if (host_start >= auth_end) {
+        return 0;
+    }
+
+    const char *path_end = auth_end;
+    while (path_end < end && *path_end != '?' && *path_end != '#' && (unsigned char)*path_end > 0x20) {
+        path_end++;
+    }
+
+    size_t pos = 0;
+    memcpy(out, scheme, scheme_len);
+    pos += scheme_len;
+
+    size_t host_len = (size_t)(auth_end - host_start);
+    if (pos + host_len >= out_cap) {
+        host_len = out_cap - 1 - pos;
+    }
+    memcpy(out + pos, host_start, host_len);
+    pos += host_len;
+
+    size_t path_len = (size_t)(path_end - auth_end);
+    if (path_len > 0 && pos + 1 < out_cap) {
+        if (pos + path_len >= out_cap) {
+            path_len = out_cap - 1 - pos;
+        }
+        memcpy(out + pos, auth_end, path_len);
+        pos += path_len;
+    }
+    out[pos] = '\0';
+    return pos;
+}
+
+static zend_long zt_get_curlopt_url(void) {
+    if (ZTG(curlopt_url) != 0) {
+        return ZTG(curlopt_url);
+    }
+    zval *c = zend_get_constant_str("CURLOPT_URL", sizeof("CURLOPT_URL") - 1);
+    if (c && Z_TYPE_P(c) == IS_LONG) {
+        ZTG(curlopt_url) = Z_LVAL_P(c);
+    } else {
+        ZTG(curlopt_url) = -1;
+    }
+    return ZTG(curlopt_url);
+}
+
+static void zt_record_http_event(
+    zend_execute_data *ex,
+    const char *url,
+    size_t url_len,
+    uint64_t start_offset_ns,
+    uint64_t dur_ns,
+    uint64_t alloc_bytes
+) {
+    if (!url || url_len == 0) {
+        return;
+    }
+    if (ZTG(http_count) >= ZT_MAX_HTTP_EVENTS) {
+        ZTG(http_dropped)++;
+        return;
+    }
+
+    char *caller_name = NULL;
+    size_t caller_name_len = 0;
+    const char *caller_file = "";
+    size_t caller_file_len = 0;
+    uint32_t caller_line = 0;
+    zt_find_app_caller(ex, &caller_name, &caller_name_len, &caller_file, &caller_file_len, &caller_line);
+
+    if (ZTG(http_count) >= ZTG(http_cap)) {
+        uint32_t new_cap = ZTG(http_cap) ? ZTG(http_cap) * 2 : 32;
+        zt_http_event_t *next = (zt_http_event_t *)realloc(ZTG(http_events), new_cap * sizeof(zt_http_event_t));
+        if (!next) {
+            free(caller_name);
+            return;
+        }
+        ZTG(http_events) = next;
+        ZTG(http_cap) = new_cap;
+    }
+
+    char *url_copy = zt_memdup_z(url, url_len);
+    if (!url_copy) {
+        free(caller_name);
+        return;
+    }
+
+    zt_http_event_t *ev = &ZTG(http_events)[ZTG(http_count)++];
+    ev->url = url_copy;
+    ev->url_len = url_len;
+    ev->start_ns = start_offset_ns;
+    ev->ns = dur_ns;
+    ev->alloc = alloc_bytes;
+    if (caller_name) {
+        ev->caller = caller_name;
+        ev->caller_len = caller_name_len;
+    } else {
+        ev->caller = strdup("{main}");
+        ev->caller_len = 6;
+    }
+    ev->file = zt_memdup_z(caller_file, caller_file_len);
+    ev->file_len = caller_file_len;
+    ev->line = caller_line;
+    ZTG(total_http_ns) += dur_ns;
+}
+
+/* PHP reuses object IDs after unset(). Every new handle must replace its previous URL. */
+static void zt_set_curl_url(zval *ch, zval *value) {
+    char clean[ZT_MAX_URL_LEN + 1];
+    size_t len = value && Z_TYPE_P(value) == IS_STRING
+        ? zt_sanitize_http_url(Z_STRVAL_P(value), Z_STRLEN_P(value), clean, sizeof(clean)) : 0;
+    if (len) {
+        zt_handle_map_put(&ZTG(curl_map), Z_OBJ_HANDLE_P(ch), clean, len, ZT_MAX_URL_LEN);
+    } else {
+        zt_handle_map_del(&ZTG(curl_map), Z_OBJ_HANDLE_P(ch));
+    }
+}
+
+static void zt_handle_http(
+    zend_execute_data *ex,
+    zval *retval,
+    zt_http_kind kind,
+    uint64_t start_offset_ns,
+    uint64_t dur_ns,
+    uint64_t alloc_bytes
+) {
+    if (kind == ZT_HTTP_CURL_INIT) {
+        if (retval && Z_TYPE_P(retval) == IS_OBJECT) {
+            zt_set_curl_url(retval, ZEND_CALL_NUM_ARGS(ex) ? ZEND_CALL_ARG(ex, 1) : NULL);
+        }
+        return;
+    }
+    if (kind == ZT_HTTP_CURL_SETOPT) {
+        if (ZEND_CALL_NUM_ARGS(ex) >= 3 && retval && Z_TYPE_P(retval) == IS_TRUE) {
+            zval *ch = ZEND_CALL_ARG(ex, 1);
+            zval *opt = ZEND_CALL_ARG(ex, 2);
+            if (Z_TYPE_P(ch) == IS_OBJECT && Z_TYPE_P(opt) == IS_LONG && Z_LVAL_P(opt) == zt_get_curlopt_url()) {
+                zt_set_curl_url(ch, ZEND_CALL_ARG(ex, 3));
+            }
+        }
+        return;
+    }
+    if (kind == ZT_HTTP_CURL_SETOPT_ARRAY) {
+        if (ZEND_CALL_NUM_ARGS(ex) >= 2) {
+            zval *ch = ZEND_CALL_ARG(ex, 1);
+            zval *opts = ZEND_CALL_ARG(ex, 2);
+            if (Z_TYPE_P(ch) == IS_OBJECT && Z_TYPE_P(opts) == IS_ARRAY) {
+                zval *val = zend_hash_index_find(Z_ARRVAL_P(opts), (zend_ulong)zt_get_curlopt_url());
+                if (val) {
+                    /* A failed batch may have stopped before or after CURLOPT_URL.
+                     * Keep an unknown URL until reset or the next successful update. */
+                    if (!retval || Z_TYPE_P(retval) != IS_TRUE) {
+                        zt_handle_map_put(&ZTG(curl_map), Z_OBJ_HANDLE_P(ch), "", 0, ZT_MAX_URL_LEN);
+                        return;
+                    }
+                    ZVAL_DEREF(val);
+                    zt_set_curl_url(ch, val);
+                }
+            }
+        }
+        return;
+    }
+    /* curl_close() is a no-op on PHP 8. Only curl_reset() clears the URL. */
+    if (kind == ZT_HTTP_CURL_RESET) {
+        if (ZEND_CALL_NUM_ARGS(ex) >= 1) {
+            zval *ch = ZEND_CALL_ARG(ex, 1);
+            if (Z_TYPE_P(ch) == IS_OBJECT) {
+                zt_handle_map_del(&ZTG(curl_map), Z_OBJ_HANDLE_P(ch));
+            }
+        }
+        return;
+    }
+    if (kind == ZT_HTTP_CURL_COPY) {
+        if (retval && Z_TYPE_P(retval) == IS_OBJECT && ZEND_CALL_NUM_ARGS(ex) >= 1) {
+            zval *ch = ZEND_CALL_ARG(ex, 1);
+            const char *url = NULL;
+            size_t url_len = 0;
+            if (Z_TYPE_P(ch) == IS_OBJECT && zt_handle_map_get(&ZTG(curl_map), Z_OBJ_HANDLE_P(ch), &url, &url_len)) {
+                zt_handle_map_put(&ZTG(curl_map), Z_OBJ_HANDLE_P(retval), url, url_len, ZT_MAX_URL_LEN);
+            } else {
+                zt_handle_map_del(&ZTG(curl_map), Z_OBJ_HANDLE_P(retval));
+            }
+        }
+        return;
+    }
+    if (kind == ZT_HTTP_CURL_EXEC) {
+        if (ZEND_CALL_NUM_ARGS(ex) >= 1) {
+            zval *ch = ZEND_CALL_ARG(ex, 1);
+            const char *url = NULL;
+            size_t url_len = 0;
+            if (Z_TYPE_P(ch) == IS_OBJECT && zt_handle_map_get(&ZTG(curl_map), Z_OBJ_HANDLE_P(ch), &url, &url_len)) {
+                if (url_len == 0) {
+                    ZTG(http_dropped)++;
+                    return;
+                }
+                zt_record_http_event(ex, url, url_len, start_offset_ns, dur_ns, alloc_bytes);
+            }
+        }
+        return;
+    }
+    if (kind == ZT_HTTP_FGC) {
+        if (ZEND_CALL_NUM_ARGS(ex) >= 1) {
+            zval *arg = ZEND_CALL_ARG(ex, 1);
+            if (Z_TYPE_P(arg) == IS_STRING) {
+                char clean[ZT_MAX_URL_LEN + 1];
+                size_t clen = zt_sanitize_http_url(Z_STRVAL_P(arg), Z_STRLEN_P(arg), clean, sizeof(clean));
+                if (clen > 0) {
+                    zt_record_http_event(ex, clean, clen, start_offset_ns, dur_ns, alloc_bytes);
+                }
+            }
+        }
+    }
+}
+
 static void zt_handle_sql(
     zend_execute_data *ex,
     zval *retval,
     zt_sql_kind kind,
+    uint64_t start_offset_ns,
     uint64_t dur_ns,
     uint64_t alloc_bytes
 ) {
@@ -1246,7 +1849,7 @@ static void zt_handle_sql(
         if (retval && Z_TYPE_P(retval) == IS_OBJECT && ZEND_CALL_NUM_ARGS(ex) >= 1) {
             zval *arg = ZEND_CALL_ARG(ex, 1);
             if (Z_TYPE_P(arg) == IS_STRING && Z_STRLEN_P(arg) > 0) {
-                zt_stmt_map_put(Z_OBJ_HANDLE_P(retval), Z_STRVAL_P(arg), Z_STRLEN_P(arg));
+                zt_handle_map_put(&ZTG(stmt_map), Z_OBJ_HANDLE_P(retval), Z_STRVAL_P(arg), Z_STRLEN_P(arg), ZT_MAX_SQL_LEN);
             }
         }
         return;
@@ -1255,7 +1858,7 @@ static void zt_handle_sql(
         if (retval && Z_TYPE_P(retval) == IS_OBJECT && ZEND_CALL_NUM_ARGS(ex) >= 2) {
             zval *arg = ZEND_CALL_ARG(ex, 2);
             if (Z_TYPE_P(arg) == IS_STRING && Z_STRLEN_P(arg) > 0) {
-                zt_stmt_map_put(Z_OBJ_HANDLE_P(retval), Z_STRVAL_P(arg), Z_STRLEN_P(arg));
+                zt_handle_map_put(&ZTG(stmt_map), Z_OBJ_HANDLE_P(retval), Z_STRVAL_P(arg), Z_STRLEN_P(arg), ZT_MAX_SQL_LEN);
             }
         }
         return;
@@ -1264,7 +1867,7 @@ static void zt_handle_sql(
         if (Z_TYPE(ex->This) == IS_OBJECT && ZEND_CALL_NUM_ARGS(ex) >= 1) {
             zval *arg = ZEND_CALL_ARG(ex, 1);
             if (Z_TYPE_P(arg) == IS_STRING && Z_STRLEN_P(arg) > 0) {
-                zt_stmt_map_put(Z_OBJ_HANDLE(ex->This), Z_STRVAL_P(arg), Z_STRLEN_P(arg));
+                zt_handle_map_put(&ZTG(stmt_map), Z_OBJ_HANDLE(ex->This), Z_STRVAL_P(arg), Z_STRLEN_P(arg), ZT_MAX_SQL_LEN);
             }
         }
         return;
@@ -1273,7 +1876,7 @@ static void zt_handle_sql(
         if (Z_TYPE(ex->This) == IS_OBJECT && ZEND_CALL_NUM_ARGS(ex) >= 2) {
             zval *arg = ZEND_CALL_ARG(ex, 2);
             if (Z_TYPE_P(arg) == IS_STRING && Z_STRLEN_P(arg) > 0) {
-                zt_stmt_map_put(Z_OBJ_HANDLE(ex->This), Z_STRVAL_P(arg), Z_STRLEN_P(arg));
+                zt_handle_map_put(&ZTG(stmt_map), Z_OBJ_HANDLE(ex->This), Z_STRVAL_P(arg), Z_STRLEN_P(arg), ZT_MAX_SQL_LEN);
             }
         }
         return;
@@ -1283,14 +1886,14 @@ static void zt_handle_sql(
             zval *stmt = ZEND_CALL_ARG(ex, 1);
             zval *arg = ZEND_CALL_ARG(ex, 2);
             if (Z_TYPE_P(stmt) == IS_OBJECT && Z_TYPE_P(arg) == IS_STRING && Z_STRLEN_P(arg) > 0) {
-                zt_stmt_map_put(Z_OBJ_HANDLE_P(stmt), Z_STRVAL_P(arg), Z_STRLEN_P(arg));
+                zt_handle_map_put(&ZTG(stmt_map), Z_OBJ_HANDLE_P(stmt), Z_STRVAL_P(arg), Z_STRLEN_P(arg), ZT_MAX_SQL_LEN);
             }
         }
         return;
     }
     if (kind == ZT_SQL_MYSQLI_STMT_CLOSE_METHOD) {
         if (Z_TYPE(ex->This) == IS_OBJECT) {
-            zt_stmt_map_del(Z_OBJ_HANDLE(ex->This));
+            zt_handle_map_del(&ZTG(stmt_map), Z_OBJ_HANDLE(ex->This));
         }
         return;
     }
@@ -1298,7 +1901,7 @@ static void zt_handle_sql(
         if (ZEND_CALL_NUM_ARGS(ex) >= 1) {
             zval *stmt = ZEND_CALL_ARG(ex, 1);
             if (Z_TYPE_P(stmt) == IS_OBJECT) {
-                zt_stmt_map_del(Z_OBJ_HANDLE_P(stmt));
+                zt_handle_map_del(&ZTG(stmt_map), Z_OBJ_HANDLE_P(stmt));
             }
         }
         return;
@@ -1352,13 +1955,13 @@ static void zt_handle_sql(
         }
     } else if (kind == ZT_SQL_MYSQLI_STMT_EXEC_METHOD) {
         if (Z_TYPE(ex->This) == IS_OBJECT) {
-            zt_stmt_map_get(Z_OBJ_HANDLE(ex->This), &sql_str, &sql_len);
+            zt_handle_map_get(&ZTG(stmt_map), Z_OBJ_HANDLE(ex->This), &sql_str, &sql_len);
         }
     } else if (kind == ZT_SQL_MYSQLI_STMT_EXEC_FUNC) {
         if (ZEND_CALL_NUM_ARGS(ex) >= 1) {
             zval *stmt = ZEND_CALL_ARG(ex, 1);
             if (Z_TYPE_P(stmt) == IS_OBJECT) {
-                zt_stmt_map_get(Z_OBJ_HANDLE_P(stmt), &sql_str, &sql_len);
+                zt_handle_map_get(&ZTG(stmt_map), Z_OBJ_HANDLE_P(stmt), &sql_str, &sql_len);
             }
         }
     }
@@ -1370,41 +1973,12 @@ static void zt_handle_sql(
         return;
     }
 
-    /* Walk to nearest application PHP callsite (skipping vendor/ and wp-includes/ DB wrappers) */
-    zend_execute_data *first_user = NULL;
-    zend_execute_data *app_user = NULL;
-    zend_execute_data *prev = ex->prev_execute_data;
-    while (prev) {
-        if (prev->func && ZEND_USER_CODE(prev->func->type)) {
-            if (!first_user) {
-                first_user = prev;
-            }
-            const char *pfile = prev->func->op_array.filename ? ZSTR_VAL(prev->func->op_array.filename) : "";
-            if (!zt_is_library_path(pfile)) {
-                app_user = prev;
-                break;
-            }
-        }
-        prev = prev->prev_execute_data;
-    }
-
-    zend_execute_data *chosen = app_user ? app_user : first_user;
     const char *caller_file = "";
     size_t caller_file_len = 0;
     uint32_t caller_line = 0;
     char *caller_name = NULL;
     size_t caller_name_len = 0;
-
-    if (chosen) {
-        caller_name = zt_format_func_name(chosen->func, &caller_name_len);
-        if (chosen->func->op_array.filename) {
-            caller_file = ZSTR_VAL(chosen->func->op_array.filename);
-            caller_file_len = ZSTR_LEN(chosen->func->op_array.filename);
-        }
-        if (chosen->opline) {
-            caller_line = chosen->opline->lineno;
-        }
-    }
+    zt_find_app_caller(ex, &caller_name, &caller_name_len, &caller_file, &caller_file_len, &caller_line);
 
     if (ZTG(sql_count) >= ZTG(sql_cap)) {
         uint32_t new_cap = ZTG(sql_cap) ? ZTG(sql_cap) * 2 : 128;
@@ -1443,6 +2017,7 @@ static void zt_handle_sql(
     zt_sql_event_t *ev = &ZTG(sql_events)[ZTG(sql_count)++];
     ev->sql = sql_copy;
     ev->sql_len = copy_len;
+    ev->start_ns = start_offset_ns;
     ev->ns = dur_ns;
     ev->alloc = alloc_bytes;
     if (caller_name) {
@@ -1477,13 +2052,6 @@ static void zendtop_fcall_begin(zend_execute_data *execute_data) {
         }
     }
 
-    zt_stack_t *st = ZTG(current_stack);
-    if (UNEXPECTED(!st)) {
-        st = zt_find_or_create_stack(EG(current_fiber_context));
-        ZTG(current_stack) = st;
-        if (!st) return;
-    }
-
     bool is_gen_resume = false;
     if (UNEXPECTED((execute_data->func->common.fn_flags & ZEND_ACC_GENERATOR) && ZEND_USER_CODE(execute_data->func->type))) {
         const zend_op *opcodes = execute_data->func->op_array.opcodes;
@@ -1493,113 +2061,26 @@ static void zendtop_fcall_begin(zend_execute_data *execute_data) {
         }
     }
 
-    size_t mem = zend_memory_usage(0);
-
-    /* Attribute parent's own allocation delta since last frame event */
-    int32_t parent_node_id = -1;
-    if (st->depth > 0) {
-        zt_frame_t *parent = &st->frames[st->depth - 1];
-        if (mem > parent->last_mem) {
-            parent->self_alloc_acc += (uint64_t)(mem - parent->last_mem);
-        }
-        parent->last_mem = mem;
-        parent_node_id = (int32_t)parent->node_id;
-    }
-
-    uint32_t node_id = zt_trie_get_or_create(parent_node_id, func_id);
-    if (UNEXPECTED(node_id == UINT32_MAX)) {
-        return;
-    }
-    zt_frame_t *frame = zt_stack_push(st);
-    if (UNEXPECTED(!frame)) {
-        return;
-    }
-
-    frame->ex = execute_data;
-    frame->func_id = func_id;
-    frame->node_id = node_id;
-    frame->start_ns = zt_now_ns();
-    frame->child_ns = 0;
-    frame->pause_start_ns = 0;
-    frame->start_mem = mem;
-    frame->child_alloc = 0;
-    frame->self_alloc_acc = 0;
-    frame->last_mem = mem;
-    frame->is_gen_resume = is_gen_resume;
-
-    ZTG(funcs)[func_id].recursion_depth++;
-    if (!is_gen_resume) {
-        ZTG(total_calls)++;
-    }
+    zt_push_frame(func_id, execute_data, is_gen_resume);
 }
 
 static void zendtop_fcall_end(zend_execute_data *execute_data, zval *retval) {
     if (UNEXPECTED(!ZTG(active))) {
         return;
     }
-
-    zt_stack_t *st = ZTG(current_stack);
-    if (UNEXPECTED(!st || st->depth == 0)) {
+    uint64_t elapsed;
+    zt_frame_t *frame = zt_finish_frame(execute_data, &elapsed);
+    if (UNEXPECTED(!frame)) {
         return;
     }
 
-    /* Locate matching frame (usually top of stack) */
-    int32_t match_idx = (int32_t)st->depth - 1;
-    while (match_idx >= 0 && st->frames[match_idx].ex != execute_data) {
-        match_idx--;
-    }
-    if (UNEXPECTED(match_idx < 0)) {
-        return;
-    }
-
-    uint64_t end_ns = zt_now_ns();
-    size_t end_mem = zend_memory_usage(0);
-
-    /* Unwind any orphaned frames above match_idx cleanly */
-    while ((int32_t)st->depth - 1 >= match_idx) {
-        zt_frame_t *frame = &st->frames[--st->depth];
-        uint64_t elapsed = (end_ns >= frame->start_ns) ? (end_ns - frame->start_ns) : 0;
-        uint64_t self_ns = (elapsed >= frame->child_ns) ? (elapsed - frame->child_ns) : 0;
-
-        if (end_mem > frame->last_mem) {
-            frame->self_alloc_acc += (uint64_t)(end_mem - frame->last_mem);
-        }
-        uint64_t self_alloc = frame->self_alloc_acc;
-        uint64_t incl_alloc = self_alloc + frame->child_alloc;
-
-        zt_func_t *f = &ZTG(funcs)[frame->func_id];
-        if (f->recursion_depth > 0) {
-            f->recursion_depth--;
-        }
-        if (!frame->is_gen_resume) {
-            f->calls++;
-        }
-        f->self_ns += self_ns;
-        f->self_alloc += self_alloc;
-        if (f->recursion_depth == 0) {
-            f->incl_ns += elapsed;
-            f->incl_alloc += incl_alloc;
-        }
-
-        zt_node_t *node = &ZTG(nodes)[frame->node_id];
-        if (!frame->is_gen_resume || node->calls == 0) {
-            node->calls++;
-        }
-        node->self_ns += self_ns;
-        node->incl_ns += elapsed;
-        node->self_alloc += self_alloc;
-        node->incl_alloc += incl_alloc;
-
-        if (st->depth > 0) {
-            zt_frame_t *parent = &st->frames[st->depth - 1];
-            parent->child_ns += elapsed;
-            parent->child_alloc += incl_alloc;
-            parent->last_mem = end_mem;
-        }
-
-        if (UNEXPECTED(f->sql_kind != ZT_SQL_NONE && frame->ex == execute_data)) {
-            zt_handle_sql(execute_data, retval, f->sql_kind, elapsed, incl_alloc);
-        }
+    zt_func_t *f = &ZTG(funcs)[frame->func_id];
+    uint64_t start_offset_ns = frame->start_ns - ZTG(request_start_ns);
+    uint64_t incl_alloc = frame->self_alloc_acc + frame->child_alloc;
+    if (UNEXPECTED(f->sql_kind != ZT_SQL_NONE)) {
+        zt_handle_sql(execute_data, retval, f->sql_kind, start_offset_ns, elapsed, incl_alloc);
+    } else if (UNEXPECTED(f->http_kind != ZT_HTTP_NONE)) {
+        zt_handle_http(execute_data, retval, f->http_kind, start_offset_ns, elapsed, incl_alloc);
     }
 }
 
@@ -1629,23 +2110,25 @@ static void zendtop_fiber_switch(zend_fiber_context *from, zend_fiber_context *t
     }
 
     uint64_t now = zt_now_ns();
+    size_t mem = zend_memory_usage(0);
     if (ZTG(stack_count) > 0 && ZTG(stacks)[0].fiber == NULL && from != NULL) {
         ZTG(stacks)[0].fiber = from;
     }
 
     zt_stack_t *from_st = zt_find_or_create_stack(from);
     if (from_st && from_st->depth > 0) {
-        from_st->frames[from_st->depth - 1].pause_start_ns = now;
+        zt_account_memory(&from_st->frames[from_st->depth - 1], mem);
+        from_st->pause_start_ns = now;
     }
 
     zt_stack_t *to_st = zt_find_or_create_stack(to);
     if (to_st && to_st->depth > 0) {
-        zt_frame_t *top = &to_st->frames[to_st->depth - 1];
-        if (top->pause_start_ns > 0 && now >= top->pause_start_ns) {
-            top->child_ns += (now - top->pause_start_ns);
-            top->pause_start_ns = 0;
+        /* All open frames were paused. Keep their original waterfall timestamps. */
+        if (to_st->pause_start_ns > 0 && now >= to_st->pause_start_ns) {
+            to_st->paused_ns += now - to_st->pause_start_ns;
         }
-        top->last_mem = zend_memory_usage(0);
+        to_st->pause_start_ns = 0;
+        to_st->frames[to_st->depth - 1].last_mem = mem;
     }
     ZTG(current_stack) = to_st;
 }
@@ -1802,60 +2285,25 @@ static void zt_flush_profile(void) {
     }
 
     uint64_t end_ns = zt_now_ns();
+    uint64_t end_cpu_ns = zt_thread_cpu_ns();
     uint64_t wall_ns = (end_ns >= ZTG(request_start_ns)) ? (end_ns - ZTG(request_start_ns)) : 0;
+    uint64_t cpu_ns = (end_cpu_ns >= ZTG(request_start_cpu_ns)) ? (end_cpu_ns - ZTG(request_start_cpu_ns)) : 0;
 
     /* Unwind any remaining open frames (e.g. exit() / top-level {main}) */
     for (uint32_t s = 0; s < ZTG(stack_count); s++) {
         zt_stack_t *st = &ZTG(stacks)[s];
-        if (!st->frames) continue;
-        size_t end_mem = zend_memory_usage(0);
+        if (!st->depth) continue;
+        uint64_t stop = st->pause_start_ns ? st->pause_start_ns : end_ns;
+        size_t mem = st->pause_start_ns ? st->frames[st->depth - 1].last_mem : zend_memory_usage(0);
         while (st->depth > 0) {
-            zt_frame_t *frame = &st->frames[--st->depth];
-            if (frame->pause_start_ns > 0 && end_ns >= frame->pause_start_ns) {
-                frame->child_ns += (end_ns - frame->pause_start_ns);
-                frame->pause_start_ns = 0;
-            }
-            uint64_t elapsed = (end_ns >= frame->start_ns) ? (end_ns - frame->start_ns) : 0;
-            uint64_t self_ns = (elapsed >= frame->child_ns) ? (elapsed - frame->child_ns) : 0;
-            if (end_mem > frame->last_mem) {
-                frame->self_alloc_acc += (uint64_t)(end_mem - frame->last_mem);
-            }
-            uint64_t self_alloc = frame->self_alloc_acc;
-            uint64_t incl_alloc = self_alloc + frame->child_alloc;
-
-            zt_func_t *f = &ZTG(funcs)[frame->func_id];
-            if (f->recursion_depth > 0) f->recursion_depth--;
-            if (!frame->is_gen_resume) {
-                f->calls++;
-            }
-            f->self_ns += self_ns;
-            f->self_alloc += self_alloc;
-            if (f->recursion_depth == 0) {
-                f->incl_ns += elapsed;
-                f->incl_alloc += incl_alloc;
-            }
-
-            zt_node_t *node = &ZTG(nodes)[frame->node_id];
-            if (!frame->is_gen_resume || node->calls == 0) {
-                node->calls++;
-            }
-            node->self_ns += self_ns;
-            node->incl_ns += elapsed;
-            node->self_alloc += self_alloc;
-            node->incl_alloc += incl_alloc;
-
-            if (st->depth > 0) {
-                zt_frame_t *parent = &st->frames[st->depth - 1];
-                parent->child_ns += elapsed;
-                parent->child_alloc += incl_alloc;
-                parent->last_mem = end_mem;
-            }
+            zt_pop_frame(st, stop, mem);
         }
     }
 
     bool is_tmp = (ZTG(output_final_path) && ZTG(output_final_path)[0] != '\0');
     FILE *fp = zt_open_output_file(ZTG(output_path), is_tmp);
     if (!fp) {
+        php_log_err("zendtop: cannot open profile output. Check the directory and permissions.");
         return;
     }
 
@@ -1913,12 +2361,23 @@ static void zt_flush_profile(void) {
         fprintf(fp, ",\"http_status\":%d", http_status);
     }
     fprintf(fp, ",\"started_at\":%lld", (long long)time(NULL));
+    fprintf(fp, ",\"request_start_ns\":%llu", (unsigned long long)ZTG(request_start_ns));
     fprintf(fp, ",\"wall_ns\":%llu", (unsigned long long)wall_ns);
+    fprintf(fp, ",\"cpu_ns\":%llu", (unsigned long long)cpu_ns);
     fprintf(fp, ",\"peak_mem_bytes\":%zu", peak_mem);
     fprintf(fp, ",\"total_calls\":%llu", (unsigned long long)ZTG(total_calls));
     fprintf(fp, ",\"total_sql\":%u", ZTG(sql_count));
     fprintf(fp, ",\"sql_dropped\":%llu", (unsigned long long)ZTG(sql_dropped));
     fprintf(fp, ",\"total_sql_ns\":%llu", (unsigned long long)ZTG(total_sql_ns));
+    fprintf(fp, ",\"total_http\":%u", ZTG(http_count));
+    fprintf(fp, ",\"http_dropped\":%llu", (unsigned long long)ZTG(http_dropped));
+    fprintf(fp, ",\"total_http_ns\":%llu", (unsigned long long)ZTG(total_http_ns));
+    fprintf(fp, ",\"gc_runs\":%llu", (unsigned long long)ZTG(gc_runs));
+    fprintf(fp, ",\"gc_collected\":%llu", (unsigned long long)ZTG(gc_collected));
+    fprintf(fp, ",\"gc_ns\":%llu", (unsigned long long)ZTG(gc_ns));
+    fprintf(fp, ",\"gc_freed_bytes\":%llu", (unsigned long long)ZTG(gc_freed_bytes));
+    fprintf(fp, ",\"compile_count\":%llu", (unsigned long long)ZTG(compile_count));
+    fprintf(fp, ",\"compile_ns\":%llu", (unsigned long long)ZTG(compile_ns));
     const char *int_mode = ZTG(observe_all_internals)
         ? "all"
         : (ZTG(extra_internal_count) > 0 ? "custom" : "default");
@@ -1943,14 +2402,16 @@ static void zt_flush_profile(void) {
         zt_json_write_escaped_len(fp, f->name, f->name_len);
         fprintf(fp, ",\"file\":");
         zt_json_write_escaped_len(fp, f->file, f->file_len);
-        fprintf(fp, ",\"line\":%u,\"internal\":%s,\"calls\":%llu,\"self_ns\":%llu,\"incl_ns\":%llu,\"self_alloc\":%llu,\"incl_alloc\":%llu}",
+        fprintf(fp, ",\"line\":%u,\"internal\":%s,\"calls\":%llu,\"self_ns\":%llu,\"incl_ns\":%llu,\"self_alloc\":%llu,\"incl_alloc\":%llu,\"self_net_alloc\":%lld,\"incl_net_alloc\":%lld}",
             f->line,
             f->is_internal ? "true" : "false",
             (unsigned long long)f->calls,
             (unsigned long long)f->self_ns,
             (unsigned long long)f->incl_ns,
             (unsigned long long)f->self_alloc,
-            (unsigned long long)f->incl_alloc
+            (unsigned long long)f->incl_alloc,
+            (long long)f->self_net_alloc,
+            (long long)f->incl_net_alloc
         );
     }
 
@@ -1958,7 +2419,7 @@ static void zt_flush_profile(void) {
     for (uint32_t i = 0; i < ZTG(node_count); i++) {
         zt_node_t *n = &ZTG(nodes)[i];
         if (i > 0) fputc(',', fp);
-        fprintf(fp, "{\"id\":%u,\"parent\":%d,\"func\":%u,\"calls\":%llu,\"self_ns\":%llu,\"incl_ns\":%llu,\"self_alloc\":%llu,\"incl_alloc\":%llu}",
+        fprintf(fp, "{\"id\":%u,\"parent\":%d,\"func\":%u,\"calls\":%llu,\"self_ns\":%llu,\"incl_ns\":%llu,\"self_alloc\":%llu,\"incl_alloc\":%llu,\"self_net_alloc\":%lld,\"incl_net_alloc\":%lld}",
             n->id,
             n->parent_id,
             n->func_id,
@@ -1966,7 +2427,9 @@ static void zt_flush_profile(void) {
             (unsigned long long)n->self_ns,
             (unsigned long long)n->incl_ns,
             (unsigned long long)n->self_alloc,
-            (unsigned long long)n->incl_alloc
+            (unsigned long long)n->incl_alloc,
+            (long long)n->self_net_alloc,
+            (long long)n->incl_net_alloc
         );
     }
 
@@ -1976,7 +2439,25 @@ static void zt_flush_profile(void) {
         if (i > 0) fputc(',', fp);
         fprintf(fp, "{\"sql\":");
         zt_json_write_escaped_len(fp, ev->sql, ev->sql_len);
-        fprintf(fp, ",\"ns\":%llu,\"alloc\":%llu,\"caller\":",
+        fprintf(fp, ",\"start_ns\":%llu,\"ns\":%llu,\"alloc\":%llu,\"caller\":",
+            (unsigned long long)ev->start_ns,
+            (unsigned long long)ev->ns,
+            (unsigned long long)ev->alloc
+        );
+        zt_json_write_escaped_len(fp, ev->caller, ev->caller_len);
+        fprintf(fp, ",\"file\":");
+        zt_json_write_escaped_len(fp, ev->file, ev->file_len);
+        fprintf(fp, ",\"line\":%u}", ev->line);
+    }
+
+    fprintf(fp, "],\"http\":[");
+    for (uint32_t i = 0; i < ZTG(http_count); i++) {
+        zt_http_event_t *ev = &ZTG(http_events)[i];
+        if (i > 0) fputc(',', fp);
+        fprintf(fp, "{\"url\":");
+        zt_json_write_escaped_len(fp, ev->url, ev->url_len);
+        fprintf(fp, ",\"start_ns\":%llu,\"ns\":%llu,\"alloc\":%llu,\"caller\":",
+            (unsigned long long)ev->start_ns,
             (unsigned long long)ev->ns,
             (unsigned long long)ev->alloc
         );
@@ -1994,10 +2475,12 @@ static void zt_flush_profile(void) {
     free(env_script);
     free(env_uri);
 
-    if (is_tmp) {
-        if (!write_ok || rename(ZTG(output_path), ZTG(output_final_path)) != 0) {
-            remove(ZTG(output_path));
-        }
+    if (is_tmp && (!write_ok || rename(ZTG(output_path), ZTG(output_final_path)) != 0)) {
+        remove(ZTG(output_path));
+        write_ok = false;
+    }
+    if (!write_ok) {
+        php_log_err("zendtop: could not finish writing the profile.");
     }
 }
 
@@ -2023,15 +2506,8 @@ static void zt_cleanup_state(void) {
     ZTG(id_map_cap) = 0;
     ZTG(id_map_used) = 0;
 
-    for (uint32_t i = 0; i < ZTG(stmt_map_cap); i++) {
-        if (ZTG(stmt_map)[i].state == 1) {
-            free(ZTG(stmt_map)[i].sql);
-        }
-    }
-    free(ZTG(stmt_map));
-    ZTG(stmt_map) = NULL;
-    ZTG(stmt_map_cap) = 0;
-    ZTG(stmt_map_used) = 0;
+    zt_handle_map_free(&ZTG(stmt_map));
+    zt_handle_map_free(&ZTG(curl_map));
 
     free(ZTG(nodes));
     ZTG(nodes) = NULL;
@@ -2060,6 +2536,20 @@ static void zt_cleanup_state(void) {
     ZTG(sql_events) = NULL;
     ZTG(sql_count) = 0;
     ZTG(sql_cap) = 0;
+
+    for (uint32_t i = 0; i < ZTG(http_count); i++) {
+        free(ZTG(http_events)[i].url);
+        free(ZTG(http_events)[i].caller);
+        free(ZTG(http_events)[i].file);
+    }
+    free(ZTG(http_events));
+    ZTG(http_events) = NULL;
+    ZTG(http_count) = 0;
+    ZTG(http_cap) = 0;
+
+    ZTG(gc_func_id) = UINT32_MAX;
+    ZTG(compile_func_id) = UINT32_MAX;
+    ZTG(curlopt_url) = 0;
 
     free(ZTG(output_path));
     ZTG(output_path) = NULL;
@@ -2180,20 +2670,38 @@ static PHP_GINIT_FUNCTION(zendtop) {
     ZEND_TSRMLS_CACHE_UPDATE();
 #endif
     memset(zendtop_globals, 0, sizeof(zend_zendtop_globals));
+    zendtop_globals->gc_func_id = UINT32_MAX;
+    zendtop_globals->compile_func_id = UINT32_MAX;
 }
 
 static PHP_MINIT_FUNCTION(zendtop) {
     (void)type;
+    /* Initialize shared clock settings once, before any ZTS request threads run. */
+#ifdef __APPLE__
+    mach_timebase_info(&zt_timebase);
+#elif defined(PHP_WIN32)
+    QueryPerformanceFrequency(&zt_qpc_freq);
+#endif
     REGISTER_INI_ENTRIES();
     zend_observer_fcall_register(zendtop_fcall_init);
     zend_observer_fiber_switch_register(zendtop_fiber_switch);
     zend_observer_fiber_destroy_register(zendtop_fiber_destroy);
+    orig_gc_collect_cycles = gc_collect_cycles;
+    gc_collect_cycles = zt_gc_collect_cycles;
+    orig_zend_compile_file = zend_compile_file;
+    zend_compile_file = zt_compile_file;
     return SUCCESS;
 }
 
 static PHP_MSHUTDOWN_FUNCTION(zendtop) {
     (void)type;
     (void)module_number;
+    if (gc_collect_cycles == zt_gc_collect_cycles) {
+        gc_collect_cycles = orig_gc_collect_cycles;
+    }
+    if (zend_compile_file == zt_compile_file) {
+        zend_compile_file = orig_zend_compile_file;
+    }
     UNREGISTER_INI_ENTRIES();
     return SUCCESS;
 }
@@ -2284,9 +2792,22 @@ static PHP_RINIT_FUNCTION(zendtop) {
             ZTG(req_uri) = strdup(SG(request_info).request_uri);
         }
         ZTG(request_start_ns) = zt_now_ns();
+        ZTG(request_start_cpu_ns) = zt_thread_cpu_ns();
         ZTG(total_calls) = 0;
         ZTG(total_sql_ns) = 0;
         ZTG(sql_dropped) = 0;
+        ZTG(total_http_ns) = 0;
+        ZTG(http_dropped) = 0;
+        ZTG(collecting) = false;
+        ZTG(gc_runs) = 0;
+        ZTG(gc_collected) = 0;
+        ZTG(gc_ns) = 0;
+        ZTG(gc_freed_bytes) = 0;
+        ZTG(compile_count) = 0;
+        ZTG(compile_ns) = 0;
+        ZTG(gc_func_id) = UINT32_MAX;
+        ZTG(compile_func_id) = UINT32_MAX;
+        ZTG(curlopt_url) = 0;
         ZTG(current_stack) = NULL;
     } else {
         ZTG(active) = false;

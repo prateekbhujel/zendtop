@@ -14,7 +14,7 @@ final class WatchApp
 {
     private const MAX_ENTRIES = 200;
 
-    /** @var array<string, true> */
+    /** @var array<string, true|string> Completed files, or a file signature for failed reads. */
     private array $seenFiles = [];
 
     /** @var list<WatchEntry> Newest request first */
@@ -49,7 +49,8 @@ final class WatchApp
                 $now = microtime(true);
                 if (($now - $lastPoll) >= 0.15) {
                     $lastPoll = $now;
-                    if ($this->pollDirectory() > 0) {
+                    $previousMessage = $this->flashMessage;
+                    if ($this->pollDirectory() > 0 || $this->flashMessage !== $previousMessage) {
                         $dirty = true;
                     }
                 }
@@ -123,23 +124,22 @@ final class WatchApp
         $files = glob(rtrim($this->watchDir, '/\\').'/*.ztp') ?: [];
         sort($files);
 
-        // Prune deleted/rotated files so seenFiles never grows unbounded in long-running watch sessions.
         if ([] !== $this->seenFiles) {
             $this->seenFiles = array_intersect_key($this->seenFiles, array_flip($files));
         }
 
         $unseen = [];
         foreach ($files as $file) {
-            if (!isset($this->seenFiles[$file])) {
-                $unseen[] = $file;
+            $seen = $this->seenFiles[$file] ?? null;
+            if (true === $seen || (null !== $seen && $seen === self::fileSignature($file))) {
+                continue;
             }
+            $unseen[] = $file;
         }
         if ([] === $unseen) {
             return 0;
         }
 
-        // If a directory already has hundreds/thousands of .ztp files, skip older ones
-        // beyond MAX_ENTRIES without opening or parsing them.
         if (\count($unseen) > self::MAX_ENTRIES) {
             $skipCount = \count($unseen) - self::MAX_ENTRIES;
             for ($i = 0; $i < $skipCount; $i++) {
@@ -162,7 +162,13 @@ final class WatchApp
                 }
                 $added++;
             } catch (\Throwable) {
-                // Skip unreadable or incomplete files
+                // A profile copied into a watched directory can still be in transit.
+                $this->seenFiles[$file] = self::fileSignature($file);
+                $this->flashMessage = 'Cannot read '.basename($file);
+                continue;
+            }
+            if ($this->flashMessage === 'Cannot read '.basename($file)) {
+                $this->flashMessage = null;
             }
         }
 
@@ -171,6 +177,14 @@ final class WatchApp
         }
 
         return $added;
+    }
+
+    private static function fileSignature(string $file): string
+    {
+        clearstatcache(true, $file);
+        $stat = @stat($file);
+
+        return $stat ? $stat['ino'].':'.$stat['mtime'].':'.$stat['size'] : 'missing';
     }
 
     public function loadFullProfile(WatchEntry $entry): ?Profile
@@ -238,7 +252,7 @@ final class WatchApp
         $rows = max(1, $rows);
 
         $out = "\e[?2026h".($clearScreen ? "\e[2J" : '')."\e[H".Ansi::style(Theme::TEXT, Theme::BG);
-        if ($cols < 80 || $rows < 22) {
+        if (DashboardRenderer::tooSmall($cols, $rows)) {
             return $out.DashboardRenderer::renderTooSmall($cols, $rows)."\e[J".Ansi::RESET."\e[?2026l";
         }
 
@@ -271,15 +285,12 @@ final class WatchApp
         $maxTarget = max(14, $cols - 42);
         $left = Ansi::style(Theme::BRAND, $bg, true).' zendtop '.$this->modeTitle.' '
             .Ansi::style(Theme::BORDER, $bg).'│ '
-            .Ansi::style(Theme::GREEN, $bg, true).'● Live '
+            .Ansi::style(Theme::GREEN, $bg, true).'● live '
             .Ansi::style(Theme::TEXT_BRIGHT, $bg).Format::truncate($this->targetLabel, $maxTarget).' ';
 
         $count = \count($this->profiles);
         $leftLen = Ansi::visibleLen($left);
-        $right = Ansi::style(Theme::MUTED, $bg).sprintf('%d captured · PHP %s · %s ', $count, PHP_VERSION, $this->driver->backendName());
-        if ($leftLen + Ansi::visibleLen($right) + 1 > $cols) {
-            $right = Ansi::style(Theme::MUTED, $bg).sprintf('%d captured · PHP %s ', $count, PHP_VERSION);
-        }
+        $right = Ansi::style(Theme::MUTED, $bg).sprintf('%d captured · PHP %s ', $count, PHP_VERSION);
         if ($leftLen + Ansi::visibleLen($right) + 1 > $cols) {
             $right = Ansi::style(Theme::MUTED, $bg).sprintf('%d reqs ', $count);
         }
@@ -294,7 +305,7 @@ final class WatchApp
         $count = \count($this->profiles);
         $slowest = 0;
         $maxMem = 0;
-        $totalN1Reqs = 0;
+        $withLoops = 0;
         $sumWall = 0;
         foreach ($this->profiles as $p) {
             $sumWall += $p->wallNs;
@@ -304,27 +315,42 @@ final class WatchApp
             if ($p->peakMemBytes > $maxMem) {
                 $maxMem = $p->peakMemBytes;
             }
-            if ($p->nPlusOneCount > 0) {
-                $totalN1Reqs++;
+            if ($p->nPlusOneCount + $p->httpLoops > 0) {
+                $withLoops++;
             }
         }
         $avgWall = $count > 0 ? intdiv($sumWall, $count) : 0;
 
-        // 1. Top 4 KPI cards (height 4)
-        $cw = UiBox::splitWidths($cols, 4, 1);
-        $cards = [
-            $this->kpiCard('Requests', Format::count($count), $count > 0 ? 'Newest first' : 'Waiting...', Theme::ACCENT, $cw[0]),
-            $this->kpiCard('Slowest / Avg', $count > 0 ? Format::ns($slowest) : '—', $count > 0 ? 'Avg '.Format::ns($avgWall) : 'Idle', $slowest >= 50_000_000 ? Theme::AMBER : Theme::TEXT_BRIGHT, $cw[1]),
-            $this->kpiCard('Max Peak RAM', $count > 0 ? Format::bytes($maxMem) : '—', 'Heap peak', Theme::PURPLE, $cw[2]),
-            $this->kpiCard('N+1 Alerts', $totalN1Reqs > 0 ? sprintf('%d %s', $totalN1Reqs, 1 === $totalN1Reqs ? 'request' : 'requests') : '0 alerts', $totalN1Reqs > 0 ? 'Enter for SQL' : 'None', $totalN1Reqs > 0 ? Theme::RED : Theme::GREEN, $cw[3], $totalN1Reqs > 0 ? [95, 42, 48] : Theme::BORDER),
+        // 1-line summary strip (replaces 4 KPI cards)
+        $statItems = [
+            Ansi::style(Theme::TEXT_BRIGHT, Theme::BG, true).Format::count($count).Ansi::style(Theme::MUTED, Theme::BG).' requests',
+            Ansi::style(Theme::MUTED, Theme::BG).'slowest '.Ansi::style($slowest >= 50_000_000 ? Theme::AMBER : Theme::TEXT_BRIGHT, Theme::BG, true).($count > 0 ? Format::ns($slowest) : '-'),
+            Ansi::style(Theme::MUTED, Theme::BG).'avg '.Ansi::style(Theme::TEXT, Theme::BG).($count > 0 ? Format::ns($avgWall) : '-'),
+            Ansi::style(Theme::MUTED, Theme::BG).'max ram '.Ansi::style(Theme::PURPLE, Theme::BG).($count > 0 ? self::compactBytes($maxMem) : '-'),
+            $withLoops > 0
+                ? Ansi::style(Theme::RED, Theme::BG, true).sprintf('%d with loops', $withLoops)
+                : Ansi::style(Theme::GREEN, Theme::BG).'0 loops',
         ];
-        $lines = UiBox::hstack($cards, 1);
+        $sep = Ansi::style(Theme::BORDER, Theme::BG).' · ';
+        $strip = '';
+        $used = 0;
+        foreach ($statItems as $i => $item) {
+            $len = Ansi::visibleLen($item) + ($i > 0 ? 3 : 0);
+            if ($used + $len > $cols) {
+                break;
+            }
+            $strip .= ($i > 0 ? $sep : '').$item;
+            $used += $len;
+        }
 
-        // 2. Main Live Requests Table + Bottom Selected Preview
-        $previewH = 5;
-        $tableH = max(6, $height - 4 - $previewH);
-        $listH = max(2, $tableH - 3);
-        $innerW = $cols - 2;
+        $lines = [
+            Ansi::fitAnsi($strip, $cols, Theme::BG),
+            UiBox::rule($cols),
+        ];
+
+        $previewH = 3; // 1 header + 2 lines
+        $tableH = max(5, $height - 2 - $previewH - 1); // 1 rule before preview
+        $listH = max(2, $tableH - 2); // 1 section header + 1 col header
 
         $this->cursor = $count > 0 ? max(0, min($this->cursor, $count - 1)) : 0;
         $this->scroll = max(0, min($this->scroll, max(0, $count - $listH)));
@@ -334,19 +360,23 @@ final class WatchApp
             $this->scroll = $this->cursor - $listH + 1;
         }
 
-        $compact = $innerW < 96;
-        $timeW = $compact ? 8 : 9;
+        $rightTag = null !== $this->baseline
+            ? 'baseline: '.Format::truncate($this->baseline->displayScript(), 24)
+            : 'enter inspect';
+        $lines[] = UiBox::sectionHeader('Live Requests', $cols, $rightTag, Theme::TEXT_BRIGHT);
+
+        $compact = $cols < 96;
+        $timeW = 8;
         $statW = $compact ? 4 : 6;
         $methW = $compact ? 4 : 6;
         $wallW = $compact ? 8 : 10;
-        $memW = $compact ? 7 : 10;
-        $sqlW = $compact ? 5 : 7;
-        $issW = 9;
+        $memW = $compact ? 7 : 9;
+        $sqlW = $compact ? 5 : 6;
+        $issW = 8;
         $fixedW = 2 + $timeW + 1 + $statW + 1 + $methW + 1 + 1 + $wallW + 1 + $memW + 1 + $sqlW + 1 + $issW;
-        $uriW = max(12, $innerW - $fixedW);
+        $uriW = max(12, $cols - $fixedW);
 
-        $tableRows = [];
-        $tableRows[] = Ansi::style(Theme::MUTED, Theme::BG, true)
+        $lines[] = Ansi::style(Theme::SUBTLE, Theme::BG, true)
             .'  '.Ansi::pad('Time', $timeW)
             .' '.Ansi::pad($compact ? 'Code' : 'Status', $statW)
             .' '.Ansi::pad($compact ? 'Mth' : 'Method', $methW)
@@ -357,24 +387,29 @@ final class WatchApp
             .' '.Ansi::pad('Issues', $issW);
 
         if (0 === $count) {
-            $tableRows[] = '';
-            $tableRows[] = '  '.Ansi::style(Theme::TEXT_BRIGHT, Theme::BG, true).'Waiting for requests...';
-            $tableRows[] = '';
+            $emptyLines = [
+                '',
+                '  '.Ansi::style(Theme::TEXT_BRIGHT, Theme::BG, true).'Waiting for requests...',
+                '',
+            ];
             foreach (explode("\n", $this->emptyHint) as $hintLine) {
-                $tableRows[] = '  '.Ansi::style(Theme::MUTED, Theme::BG).Format::truncate($hintLine, max(12, $innerW - 2));
+                $emptyLines[] = '  '.Ansi::style(Theme::MUTED, Theme::BG).Format::truncate($hintLine, max(12, $cols - 2));
+            }
+            for ($i = 0; $i < $listH; $i++) {
+                $lines[] = $emptyLines[$i] ?? '';
             }
         } else {
             for ($i = 0; $i < $listH; $i++) {
                 $idx = $this->scroll + $i;
                 if (!isset($this->profiles[$idx])) {
-                    $tableRows[] = '';
+                    $lines[] = '';
                     continue;
                 }
                 $p = $this->profiles[$idx];
                 $sel = ($idx === $this->cursor);
                 $isBase = ($this->baseline === $p);
                 $rowBg = $sel ? Theme::SELECT_BG : Theme::BG;
-                $gutter = $sel ? Ansi::style(Theme::ACCENT, $rowBg, true).'┃' : ($isBase ? Ansi::style(Theme::AMBER, $rowBg, true).'B' : Ansi::bgRgb($rowBg).' ');
+                $gutter = $sel ? Ansi::style(Theme::BRAND, $rowBg, true).'▌' : ($isBase ? Ansi::style(Theme::AMBER, $rowBg, true).'B' : Ansi::bgRgb($rowBg).' ');
 
                 $timeStr = $p->startedAt > 0 ? date('H:i:s', $p->startedAt) : '--:--:--';
                 $status = $p->isHttp() ? (string) ($p->httpStatus ?: 200) : 'CLI';
@@ -387,19 +422,24 @@ final class WatchApp
                 $method = $p->isHttp() ? $p->httpMethod : 'CLI';
                 $endpoint = $p->isHttp() ? $p->httpUri : $p->displayScript();
 
-                $n1 = $p->nPlusOneCount;
-                $issueLabel = $n1 > 0 ? sprintf(' N+1(%d) ', $n1) : '   OK    ';
-                $issueCell = $n1 > 0
-                    ? Ansi::style(Theme::PILL_RED_FG, Theme::PILL_RED_BG, true).Ansi::pad($issueLabel, $issW).Ansi::bgRgb($rowBg)
-                    : Ansi::style(Theme::PILL_GREEN_FG, Theme::PILL_GREEN_BG, true).Ansi::pad($issueLabel, $issW).Ansi::bgRgb($rowBg);
+                $loops = $p->nPlusOneCount + $p->httpLoops;
+                if ($loops > 0) {
+                    $issueCell = Ansi::style(Theme::RED, $rowBg, true).Ansi::pad(sprintf($p->httpLoops > 0 ? 'Loop(%d)' : 'N+1(%d)', $loops), $issW);
+                } elseif ($p->gcNs >= 5_000_000) {
+                    $issueCell = Ansi::style(Theme::PURPLE, $rowBg, true).Ansi::pad('GC', $issW);
+                } elseif ($p->totalHttp > 0) {
+                    $issueCell = Ansi::style(Theme::HTTP, $rowBg).Ansi::pad('HTTP('.$p->totalHttp.')', $issW);
+                } else {
+                    $issueCell = Ansi::style(Theme::GREEN, $rowBg).Ansi::pad('OK', $issW);
+                }
 
                 $wallColor = $p->wallNs >= 100_000_000 ? Theme::RED : ($p->wallNs >= 20_000_000 ? Theme::AMBER : Theme::TEXT_BRIGHT);
                 $memStr = $compact ? self::compactBytes($p->peakMemBytes) : Format::bytes($p->peakMemBytes);
 
-                $tableRows[] = $gutter.' '
-                    .Ansi::style($sel ? Theme::TEXT : Theme::MUTED, $rowBg).Ansi::pad($timeStr, $timeW)
+                $lines[] = $gutter.' '
+                    .Ansi::style($sel ? Theme::TEXT : Theme::SUBTLE, $rowBg).Ansi::pad($timeStr, $timeW)
                     .' '.Ansi::style($statusColor, $rowBg, true).Ansi::pad(Format::truncate($status, $statW), $statW)
-                    .' '.Ansi::style(Theme::ACCENT, $rowBg, $sel).Ansi::pad(Format::truncate($method, $methW), $methW)
+                    .' '.Ansi::style(Theme::BRAND, $rowBg, $sel).Ansi::pad(Format::truncate($method, $methW), $methW)
                     .' '.Ansi::style($sel ? Theme::TEXT_BRIGHT : Theme::TEXT, $rowBg, $sel).Ansi::pad(Format::truncate($endpoint, $uriW), $uriW)
                     .' '.Ansi::style($wallColor, $rowBg, $sel || $p->wallNs >= 20_000_000).sprintf('%'.$wallW.'s', Format::ns($p->wallNs))
                     .' '.Ansi::style(Theme::PURPLE, $rowBg).sprintf('%'.$memW.'s', $memStr)
@@ -408,53 +448,64 @@ final class WatchApp
             }
         }
 
-        $rightTag = null !== $this->baseline
-            ? 'Baseline: '.Format::truncate($this->baseline->displayScript(), 24)
-            : 'Enter to inspect';
+        $lines[] = UiBox::rule($cols);
 
-        $lines = array_merge($lines, UiBox::render('Live Requests', $tableRows, $cols, $tableH, Theme::BORDER_ACTIVE, $rightTag));
-
-        // 3. Bottom Selected Request Preview (height 5)
+        // Compact selected request preview
         $selProfile = $this->profiles[$this->cursor] ?? null;
-        $previewRows = [];
+        $lines[] = UiBox::sectionHeader('Selected Request', $cols, null !== $selProfile ? Format::ns($selProfile->wallNs) : null);
+
         if (null !== $selProfile) {
-            $metaLine = sprintf('Calls: %s · SQL: %d (%s)', Format::count($selProfile->totalCalls), $selProfile->totalSql, Format::ns($selProfile->totalSqlNs));
-            $scriptMax = max(12, $innerW - Format::strLen($metaLine) - 4);
-            $previewRows[] = ' '.Ansi::style(Theme::TEXT_BRIGHT, Theme::BG, true).Format::truncate($selProfile->displayScript(), $scriptMax)
-                .'  '.Ansi::style(Theme::MUTED, Theme::BG).$metaLine;
-            if (null !== $selProfile->topFinding) {
-                $previewRows[] = ' '.Ansi::style(Theme::AMBER, Theme::BG, true).'Top finding: '
-                    .Ansi::style(Theme::TEXT, Theme::BG).Format::truncate($selProfile->topFinding, max(10, $innerW - 15));
-            } else {
-                $previewRows[] = ' '.Ansi::style(Theme::GREEN, Theme::BG).'No issues.';
+            $extras = [
+                'calls '.Format::count($selProfile->totalCalls),
+                sprintf('sql %d (%s)', $selProfile->totalSql, Format::ns($selProfile->totalSqlNs)),
+            ];
+            if ($selProfile->totalHttp > 0) {
+                $extras[] = 'http '.$selProfile->totalHttp;
             }
-            $previewRows[] = ' '.Ansi::style(Theme::MUTED, Theme::BG).Format::truncate('Enter inspect · b baseline · d diff · c clear', max(12, $innerW - 2));
+            if ($selProfile->gcRuns > 0) {
+                $extras[] = sprintf('gc %dx (%s)', $selProfile->gcRuns, Format::ns($selProfile->gcNs));
+            }
+            if ($selProfile->compileCount > 0) {
+                $extras[] = 'cmp '.$selProfile->compileCount;
+            }
+            $metaLine = implode(' · ', $extras);
+            $scriptMax = max(12, $cols - Format::strLen($metaLine) - 3);
+            $lines[] = Ansi::style(Theme::TEXT_BRIGHT, Theme::BG, true).Format::truncate($selProfile->displayScript(), $scriptMax)
+                .'   '.Ansi::style(Theme::MUTED, Theme::BG).$metaLine;
+
+            if (null !== $selProfile->topFinding) {
+                $lines[] = Ansi::style(Theme::BRAND, Theme::BG, true).'top finding  '
+                    .Ansi::style(Theme::TEXT, Theme::BG).Format::truncate($selProfile->topFinding, max(10, $cols - 13));
+            } else {
+                $lines[] = Ansi::style(Theme::GREEN, Theme::BG).'no issues';
+            }
         } else {
-            $previewRows[] = ' '.Ansi::style(Theme::MUTED, Theme::BG).Format::truncate('Select a request and press Enter to inspect.', max(12, $innerW - 2));
+            $lines[] = Ansi::style(Theme::MUTED, Theme::BG).Format::truncate('Select a request and press enter to inspect.', $cols);
+            $lines[] = '';
         }
 
-        return array_merge($lines, UiBox::render('Selected Request', $previewRows, $cols, $previewH));
+        return $lines;
     }
 
     private function renderFooter(int $cols): string
     {
         $bg = Theme::BAR_BG;
         if (null !== $this->flashMessage) {
-            return Ansi::fitAnsi(Ansi::style(Theme::GREEN, $bg, true).' ✓ '.Ansi::style(Theme::TEXT_BRIGHT, $bg).$this->flashMessage, $cols, $bg);
+            return Ansi::fitAnsi(Ansi::style(Theme::TEXT_BRIGHT, $bg).' '.$this->flashMessage, $cols, $bg);
         }
 
         $items = [
-            ['↑↓', 'Select'],
-            ['Enter', 'Inspect'],
-            ['b', 'Baseline'],
-            ['d', 'Diff'],
-            ['c', 'Clear'],
-            ['q', 'Quit'],
+            ['↑↓', 'select'],
+            ['enter', 'inspect'],
+            ['b', 'baseline'],
+            ['d', 'diff'],
+            ['c', 'clear'],
+            ['q', 'quit'],
         ];
         $line = Ansi::bgRgb($bg).' ';
         foreach ($items as [$key, $label]) {
-            $line .= Ansi::style(Theme::TEXT_BRIGHT, Theme::SELECT_BG, true).' '.$key.' '
-                .Ansi::style(Theme::MUTED, $bg).' '.$label.'  ';
+            $line .= Ansi::style(Theme::TEXT_BRIGHT, $bg, true).$key
+                .Ansi::style(Theme::MUTED, $bg).' '.$label.'   ';
         }
 
         return Ansi::fitAnsi($line, $cols, $bg);
@@ -472,21 +523,5 @@ final class WatchApp
         }
 
         return $sign.$abs.'B';
-    }
-
-    /**
-     * @param array{0: int, 1: int, 2: int} $valueRgb
-     * @param array{0: int, 1: int, 2: int} $borderRgb
-     * @return list<string>
-     */
-    private function kpiCard(string $label, string $value, string $sub, array $valueRgb, int $width, array $borderRgb = Theme::BORDER): array
-    {
-        $inner = max(4, $width - 2);
-        $rows = [
-            ' '.Ansi::style($valueRgb, Theme::BG, true).Format::truncate($value, $inner - 1),
-            ' '.Ansi::style(Theme::MUTED, Theme::BG).Format::truncate($sub, $inner - 1),
-        ];
-
-        return UiBox::render($label, $rows, $width, 4, $borderRgb);
     }
 }
