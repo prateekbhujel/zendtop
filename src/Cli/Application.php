@@ -7,6 +7,7 @@ namespace ZendTop\Cli;
 use ZendTop\Export\HtmlFlamegraphExporter;
 use ZendTop\Export\MarkdownDiffExporter;
 use ZendTop\Format;
+use ZendTop\Profile\Diagnostic;
 use ZendTop\Profile\HttpGroup;
 use ZendTop\Profile\Profile;
 use ZendTop\Profile\ProfileDiff;
@@ -834,6 +835,9 @@ TEXT);
         if ($p->totalHttp > 0) {
             $parts[] = sprintf('HTTP: %d (%s)', $p->totalHttp, Format::ns($p->totalHttpNs));
         }
+        if ($p->sessionNs >= 10_000_000) {
+            $parts[] = 'Session: '.Format::ns($p->sessionNs);
+        }
         if ($p->gcRuns > 0) {
             $parts[] = sprintf('GC: %d (%s, %s collected)', $p->gcRuns, Format::ns($p->gcNs), Format::count($p->gcCollected));
         }
@@ -924,6 +928,17 @@ TEXT);
                     Format::ns($chain->longestNs),
                     Format::ns($saveable),
                 ));
+            }
+        }
+        foreach ($p->diagnostics() as $diag) {
+            if (Diagnostic::KIND_SESSION === $diag->kind) {
+                fwrite(\STDOUT, sprintf(
+                    "\nSession:\n  [SESS] %8s  %-28s  %s\n",
+                    Format::ns($p->sessionNs),
+                    Format::truncate($diag->shortLocation(), 28),
+                    $diag->advice,
+                ));
+                break;
             }
         }
         fwrite(\STDOUT, "\n");

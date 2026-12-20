@@ -489,11 +489,13 @@ final class WatchApp
                     default => $sel ? Theme::TEXT : Theme::MUTED,
                 };
                 $method = $p->isHttp() ? $p->httpMethod : 'CLI';
-                $endpoint = $p->isHttp() ? $p->httpUri : $p->displayScript();
+                $endpoint = '' !== $p->label ? $p->label : ($p->isHttp() ? $p->httpUri : $p->displayScript());
 
                 $loops = $p->nPlusOneCount + $p->httpLoops;
                 if ($loops > 0) {
                     $issueCell = Ansi::style(Theme::RED, $rowBg, true).Ansi::pad(sprintf($p->httpLoops > 0 ? 'Loop(%d)' : 'N+1(%d)', $loops), $issW);
+                } elseif ($p->sessionNs >= 10_000_000) {
+                    $issueCell = Ansi::style(Theme::AMBER, $rowBg, true).Ansi::pad('SESS', $issW);
                 } elseif ($p->gcNs >= 5_000_000) {
                     $issueCell = Ansi::style(Theme::PURPLE, $rowBg, true).Ansi::pad('GC', $issW);
                 } elseif ($p->totalHttp > 0) {
@@ -531,6 +533,9 @@ final class WatchApp
             ];
             if ($selProfile->totalHttp > 0) {
                 $extras[] = 'http '.$selProfile->totalHttp;
+            }
+            if ($selProfile->sessionNs >= 10_000_000) {
+                $extras[] = 'sess '.Format::ns($selProfile->sessionNs);
             }
             if ($selProfile->gcRuns > 0) {
                 $extras[] = sprintf('gc %dx (%s)', $selProfile->gcRuns, Format::ns($selProfile->gcNs));

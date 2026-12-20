@@ -72,8 +72,34 @@ zendtop watch /var/lib/zendtop/shop /var/lib/zendtop/billing
 
 When finished, remove the temporary configuration, reload PHP-FPM, and delete remaining profiles.
 
-## Containers and workers
+## Containers and long-lived workers
 
 For Docker, put `99-zendtop.ini` in `/usr/local/etc/php/conf.d/` and mount the output directory where the watcher can read it. Alpine uses musl builds.
 
-PHP-FPM, Apache mod_php, CGI and FrankenPHP classic mode have a PHP request boundary. In Octane, RoadRunner, Swoole and FrankenPHP worker mode, one process can handle many requests. zendtop cannot separate them yet.
+PHP-FPM, Apache mod_php, CGI and FrankenPHP classic mode cycle a PHP request per HTTP hit. Long-lived workers (Swoole, Laravel Octane, FrankenPHP worker mode, RoadRunner, `queue:work`, `messenger:consume`) stay inside one PHP request across thousands of iterations. Set `zendtop.worker=1` (`PHP_INI_SYSTEM`) so `RINIT` stays idle while keeping observer hooks armed for pre-warmed functions and closures:
+
+```ini
+extension=/usr/local/lib/zendtop.so
+zendtop.worker=1
+zendtop.output_dir=/var/lib/zendtop
+zendtop.max_files=200
+zendtop.min_wall_ms=50
+```
+
+Then wrap each request or queue job with `zendtop_start()` and `zendtop_stop()`:
+
+```php
+if (function_exists('zendtop_start') && zendtop_start($request->getMethod().' '.$request->getRequestUri())) {
+    try {
+        $response = $next($request);
+    } finally {
+        zendtop_stop(); // returns the written .ztp path, or null if skipped by min_wall_ms
+    }
+}
+```
+
+`zendtop_start(?string $label = null, ?string $outputPath = null): bool` respects `zendtop.sample_rate`, and `zendtop_stop(?string $outputPath = null): ?string` writes an isolated `.ztp` file with its own call tree, SQL/HTTP events, and per-iteration peak memory. Note: worker profiling is per-process/per-thread, so run it on sequential worker loops rather than overlapping Swoole coroutines inside one process.
+
+## Shared hosting (cPanel)
+
+If your host gives you SSH access, you can profile CLI scripts and commands without root (`php -d extension=~/.zendtop/zendtop.so ...` or `zendtop run --summary -- php artisan ...`). For web traffic on locked-down shared cPanel plans that block custom `extension=` directives in `php.ini` / PHP Selector, PHP cannot load a C `zend_observer` extension for web requests.

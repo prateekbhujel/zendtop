@@ -330,4 +330,218 @@ PHP);
             self::terminateProcess($srv);
         }
     }
+
+    public function testCurlMultiCapturesConcurrentAndFallbackTransfersWithoutFalseSequentialFlag(): void
+    {
+        if (!\function_exists('curl_multi_init')) {
+            $this->markTestSkipped('cURL multi not loaded');
+        }
+
+        $port = self::allocateFreePort();
+        $srvFile = $this->tmpDir().'/async_http_srv.php';
+        // Non-blocking stream_select server handles multiple concurrent sockets on POSIX and Windows.
+        file_put_contents($srvFile, <<<PHP
+<?php
+\$srv = stream_socket_server('tcp://127.0.0.1:{$port}', \$errno, \$errstr);
+if (!\$srv) {
+    fwrite(STDERR, "bind failed: {\$errstr}\\n");
+    exit(1);
+}
+stream_set_blocking(\$srv, false);
+\$clients = [];
+\$deadline = hrtime(true) + 15_000_000_000;
+while (hrtime(true) < \$deadline) {
+    \$read = [\$srv];
+    foreach (\$clients as \$id => \$c) {
+        if (!\$c['ready']) {
+            \$read[] = \$c['sock'];
+        }
+    }
+    \$w = \$e = null;
+    @stream_select(\$read, \$w, \$e, 0, 5000);
+    if (in_array(\$srv, \$read, true)) {
+        while (\$conn = @stream_socket_accept(\$srv, 0)) {
+            stream_set_blocking(\$conn, false);
+            \$clients[(int) \$conn] = ['sock' => \$conn, 'buf' => '', 'ready' => false, 'sendAt' => 0];
+        }
+    }
+    \$now = hrtime(true);
+    foreach (\$clients as \$id => &\$c) {
+        if (!\$c['ready'] && in_array(\$c['sock'], \$read, true)) {
+            \$chunk = fread(\$c['sock'], 4096);
+            if (\$chunk === '' || \$chunk === false) {
+                if (feof(\$c['sock'])) {
+                    fclose(\$c['sock']);
+                    unset(\$clients[\$id]);
+                    continue;
+                }
+            } else {
+                \$c['buf'] .= \$chunk;
+                if (str_contains(\$c['buf'], "\\r\\n\\r\\n")) {
+                    \$delayMs = 10;
+                    if (preg_match('#GET /delay/(\d+)#', \$c['buf'], \$m)) {
+                        \$delayMs = min(200, max(1, (int) \$m[1]));
+                    }
+                    \$c['ready'] = true;
+                    \$c['sendAt'] = \$now + \$delayMs * 1_000_000;
+                }
+            }
+        }
+        if (\$c['ready'] && \$now >= \$c['sendAt']) {
+            @fwrite(\$c['sock'], "HTTP/1.1 200 OK\\r\\nContent-Length: 2\\r\\nConnection: close\\r\\n\\r\\nOK");
+            fclose(\$c['sock']);
+            unset(\$clients[\$id]);
+        }
+    }
+    unset(\$c);
+}
+PHP);
+
+        $nullDev = self::nullDevice();
+        $srv = proc_open(
+            [PHP_BINARY, $srvFile],
+            [0 => ['file', $nullDev, 'r'], 1 => ['file', $nullDev, 'w'], 2 => ['file', $nullDev, 'w']],
+            $pipes,
+        );
+
+        try {
+            $this->assertTrue(self::waitForPort($port));
+
+            $client = $this->tmpDir().'/multi_client.php';
+            $out = $this->tmpDir().'/multi_client.ztp';
+            file_put_contents($client, <<<PHP
+<?php
+function runConcurrentPool(int \$port): void {
+    \$mh = curl_multi_init();
+    \$handles = [];
+    foreach ([20, 55, 90] as \$ms) {
+        \$ch = curl_init("http://bob:topsecret@127.0.0.1:{\$port}/delay/{\$ms}?token=xyz");
+        curl_setopt(\$ch, CURLOPT_RETURNTRANSFER, true);
+        curl_multi_add_handle(\$mh, \$ch);
+        \$handles[] = \$ch;
+    }
+    do {
+        \$status = curl_multi_exec(\$mh, \$active);
+        if (\$active) {
+            curl_multi_select(\$mh, 0.05);
+        }
+        while (false !== (\$info = curl_multi_info_read(\$mh))) {
+            curl_multi_remove_handle(\$mh, \$info['handle']);
+        }
+    } while (\$active && \$status === CURLM_OK);
+    curl_multi_close(\$mh);
+}
+
+function runFallbackAndEdgeCases(int \$port): void {
+    // 1. Remove-only path (no curl_multi_info_read)
+    \$mh = curl_multi_init();
+    \$ch = curl_init("http://127.0.0.1:{\$port}/delay/15?step=remove");
+    curl_setopt(\$ch, CURLOPT_RETURNTRANSFER, true);
+    curl_multi_add_handle(\$mh, \$ch);
+    do {
+        \$status = curl_multi_exec(\$mh, \$active);
+        if (\$active) {
+            curl_multi_select(\$mh, 0.05);
+        }
+    } while (\$active && \$status === CURLM_OK);
+    curl_multi_remove_handle(\$mh, \$ch);
+
+    // 2. Added then removed before curl_multi_exec must not record a fake request
+    \$unused = curl_init("http://127.0.0.1:{\$port}/never-sent");
+    curl_multi_add_handle(\$mh, \$unused);
+    curl_multi_remove_handle(\$mh, \$unused);
+
+    // 3. Failed curl_setopt_array sentinel inside curl_multi increments http_dropped
+    \$bad = curl_init("http://127.0.0.1:{\$port}/delay/10");
+    curl_setopt(\$bad, CURLOPT_RETURNTRANSFER, true);
+    try {
+        curl_setopt_array(\$bad, [0 => 1, CURLOPT_URL => "http://127.0.0.1:{\$port}/wrong"]);
+    } catch (ValueError) {
+    }
+    curl_multi_add_handle(\$mh, \$bad);
+    do {
+        \$status = curl_multi_exec(\$mh, \$active);
+        if (\$active) {
+            curl_multi_select(\$mh, 0.05);
+        }
+    } while (\$active && \$status === CURLM_OK);
+    curl_multi_close(\$mh);
+
+    // 4. Abandoned multi handle (no remove, no close) flushes cleanly at shutdown
+    \$mh2 = curl_multi_init();
+    \$ch2 = curl_init("http://127.0.0.1:{\$port}/delay/15?step=abandoned");
+    curl_setopt(\$ch2, CURLOPT_RETURNTRANSFER, true);
+    curl_multi_add_handle(\$mh2, \$ch2);
+    do {
+        \$status = curl_multi_exec(\$mh2, \$active);
+        if (\$active) {
+            curl_multi_select(\$mh2, 0.05);
+        }
+    } while (\$active && \$status === CURLM_OK);
+}
+
+runConcurrentPool({$port});
+usleep(15000);
+runFallbackAndEdgeCases({$port});
+PHP);
+
+            [$code, , $err] = self::runShell([
+                PHP_BINARY, '-d', 'extension="'.self::extPath().'"', '-d', 'zendtop.output="'.$out.'"', $client,
+            ]);
+            $this->assertSame(0, $code, $err);
+
+            $raw = (string) file_get_contents($out);
+            $this->assertStringNotContainsString('topsecret', $raw);
+            $this->assertStringNotContainsString('token=xyz', $raw);
+            $this->assertStringNotContainsString('/never-sent', $raw);
+            $this->assertStringNotContainsString('/wrong', $raw);
+
+            $prof = ProfileLoader::loadFile($out);
+            $this->assertSame(5, $prof->totalHttp);
+            $this->assertSame(1, $prof->httpDropped);
+
+            $poolEvents = array_values(array_filter(
+                $prof->httpEvents,
+                static fn (HttpEvent $ev): bool => 'runConcurrentPool' === $ev->caller,
+            ));
+            $this->assertCount(3, $poolEvents);
+            // All 3 concurrent handles started in the same curl_multi_exec call and overlap.
+            $this->assertSame($poolEvents[0]->startNs, $poolEvents[1]->startNs);
+            $this->assertSame($poolEvents[0]->startNs, $poolEvents[2]->startNs);
+            $durations = array_map(static fn (HttpEvent $ev): int => $ev->ns, $poolEvents);
+            sort($durations);
+            $this->assertGreaterThan($durations[0] + 25_000_000, $durations[2]);
+
+            // Overlapping parallel calls have strictly smaller wall union than cumulative total.
+            $this->assertLessThan($prof->totalHttpNs, $prof->httpWallNs());
+            $this->assertSame([], $prof->httpChains());
+
+            $fallbackEvents = array_values(array_filter(
+                $prof->httpEvents,
+                static fn (HttpEvent $ev): bool => 'runFallbackAndEdgeCases' === $ev->caller,
+            ));
+            $this->assertCount(2, $fallbackEvents);
+            foreach ($fallbackEvents as $ev) {
+                $this->assertGreaterThan(5_000_000, $ev->ns);
+            }
+
+            // Concurrent loop calls never print >100% of wall time in diagnostics.
+            $parallelLoop = ProfileLoader::fromJson(json_encode([
+                'version' => 1,
+                'meta' => ['wall_ns' => 50_000_000, 'total_http' => 3, 'total_http_ns' => 120_000_000],
+                'http' => [
+                    ['url' => 'https://api.test/items/1', 'start_ns' => 5_000_000, 'ns' => 40_000_000, 'caller' => 'pool', 'file' => 'a.php', 'line' => 5],
+                    ['url' => 'https://api.test/items/2', 'start_ns' => 5_000_000, 'ns' => 40_000_000, 'caller' => 'pool', 'file' => 'a.php', 'line' => 5],
+                    ['url' => 'https://api.test/items/3', 'start_ns' => 5_000_000, 'ns' => 40_000_000, 'caller' => 'pool', 'file' => 'a.php', 'line' => 5],
+                ],
+            ], \JSON_THROW_ON_ERROR));
+            $this->assertSame(40_000_000, $parallelLoop->httpWallNs());
+            $diags = $parallelLoop->diagnostics();
+            $this->assertSame(Diagnostic::KIND_HTTP, $diags[0]->kind);
+            $this->assertStringContainsString('cumulative', $diags[0]->summary);
+            $this->assertStringContainsString('(parallel)', $diags[0]->metrics['Total HTTP']);
+        } finally {
+            self::terminateProcess($srv);
+        }
+    }
 }

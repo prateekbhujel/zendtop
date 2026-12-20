@@ -153,6 +153,12 @@ final class ProfileLoader
             httpEvents: $httpEvents,
             app: Format::sanitizeText((string) ($meta['app'] ?? '')),
             nodesDropped: (int) ($meta['nodes_dropped'] ?? 0),
+            sessionCalls: (int) ($meta['session_calls'] ?? 0),
+            sessionNs: (int) ($meta['session_ns'] ?? 0),
+            sessionCaller: Format::sanitizeText((string) ($meta['session_caller'] ?? '')),
+            sessionFile: Format::sanitizeText((string) ($meta['session_file'] ?? '')),
+            sessionLine: (int) ($meta['session_line'] ?? 0),
+            label: Format::sanitizeText((string) ($meta['label'] ?? '')),
         );
     }
 
@@ -189,6 +195,12 @@ final class ProfileLoader
         $gcFreedBytes = 0;
         $compileCount = 0;
         $compileNs = 0;
+        $sessionCalls = 0;
+        $sessionNs = 0;
+        $maxSessionNs = -1;
+        $sessionCaller = '';
+        $sessionFile = '';
+        $sessionLine = 0;
         $nodesDropped = 0;
         $procCount = 0;
 
@@ -240,6 +252,18 @@ final class ProfileLoader
             $gcFreedBytes += (int) ($meta['gc_freed_bytes'] ?? 0);
             $compileCount += (int) ($meta['compile_count'] ?? 0);
             $compileNs += (int) ($meta['compile_ns'] ?? 0);
+            $procSessionCalls = (int) ($meta['session_calls'] ?? 0);
+            $procSessionNs = (int) ($meta['session_ns'] ?? 0);
+            if ($procSessionCalls > 0) {
+                $sessionCalls += $procSessionCalls;
+                $sessionNs += $procSessionNs;
+                if ($procSessionNs > $maxSessionNs) {
+                    $maxSessionNs = $procSessionNs;
+                    $sessionCaller = (string) ($meta['session_caller'] ?? '');
+                    $sessionFile = (string) ($meta['session_file'] ?? '');
+                    $sessionLine = (int) ($meta['session_line'] ?? 0);
+                }
+            }
             $nodesDropped += (int) ($meta['nodes_dropped'] ?? 0);
 
             /** @var array<int, int> $localToGlobalFunc */
@@ -369,6 +393,16 @@ final class ProfileLoader
         }
         if (!empty($primaryMeta['app'])) {
             $outMeta['app'] = (string) $primaryMeta['app'];
+        }
+        if (!empty($primaryMeta['label'])) {
+            $outMeta['label'] = (string) $primaryMeta['label'];
+        }
+        if ($sessionCalls > 0) {
+            $outMeta['session_calls'] = $sessionCalls;
+            $outMeta['session_ns'] = $sessionNs;
+            $outMeta['session_caller'] = $sessionCaller;
+            $outMeta['session_file'] = $sessionFile;
+            $outMeta['session_line'] = $sessionLine;
         }
         if ($nodesDropped > 0) {
             $outMeta['nodes_dropped'] = $nodesDropped;

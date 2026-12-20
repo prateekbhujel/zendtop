@@ -20,7 +20,7 @@ final class ObserverTest extends TestCase
 
         [$ttyCode, $ttyOut] = self::runShell([
             PHP_BINARY, '-d', 'extension='.$ext, '-r',
-            'echo (int)(function_exists("zendtop_tty_enter") && function_exists("zendtop_tty_leave") && function_exists("zendtop_tty_size") && function_exists("zendtop_tty_read_key") && function_exists("zendtop_discard"));',
+            'echo (int)(function_exists("zendtop_tty_enter") && function_exists("zendtop_tty_leave") && function_exists("zendtop_tty_size") && function_exists("zendtop_tty_read_key") && function_exists("zendtop_start") && function_exists("zendtop_stop") && function_exists("zendtop_discard"));',
         ]);
         $this->assertSame(0, $ttyCode);
         $this->assertSame('1', trim($ttyOut));

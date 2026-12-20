@@ -199,6 +199,9 @@ final class DashboardRenderer
             $items[] = Ansi::style(Theme::MUTED, Theme::BG).'http '.Ansi::style(Theme::HTTP, Theme::BG, true).Format::ns($p->totalHttpNs)
                 .Ansi::style(Theme::MUTED, Theme::BG).' ('.self::compactCount($p->totalHttp).')';
         }
+        if ($p->sessionNs >= 10_000_000) {
+            $items[] = Ansi::style(Theme::MUTED, Theme::BG).'sess '.Ansi::style(Theme::AMBER, Theme::BG, true).Format::ns($p->sessionNs);
+        }
         if ($p->gcRuns > 0) {
             $items[] = Ansi::style(Theme::MUTED, Theme::BG).'gc '.Ansi::style(Theme::PURPLE, Theme::BG, true).Format::ns($p->gcNs)
                 .Ansi::style(Theme::MUTED, Theme::BG).' ('.$p->gcRuns.')';
@@ -243,7 +246,7 @@ final class DashboardRenderer
     private static function renderAnatomyBar(Profile $p, int $width): string
     {
         $sqlNs = max(0, $p->totalSqlNs);
-        $httpNs = max(0, $p->totalHttpNs);
+        $httpNs = $p->httpWallNs();
         $gcNs = max(0, $p->gcNs);
         $cmpNs = max(0, $p->compileNs);
         $subTotal = $sqlNs + $httpNs + $gcNs + $cmpNs;
@@ -1573,8 +1576,8 @@ final class DashboardRenderer
             Diagnostic::KIND_N_PLUS_ONE, Diagnostic::KIND_SQL_DUP => Theme::RED,
             Diagnostic::KIND_SQL_SLOW => Theme::TEAL,
             Diagnostic::KIND_HTTP, Diagnostic::KIND_HTTP_SEQ => Theme::HTTP,
+            Diagnostic::KIND_SESSION, Diagnostic::KIND_COMPILE => Theme::AMBER,
             Diagnostic::KIND_GC, Diagnostic::KIND_MEMORY => Theme::PURPLE,
-            Diagnostic::KIND_COMPILE => Theme::AMBER,
             default => Theme::BRAND,
         };
     }

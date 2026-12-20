@@ -65,6 +65,12 @@ final class Profile
         public readonly array $httpEvents = [],
         public readonly string $app = '',
         public readonly int $nodesDropped = 0,
+        public readonly int $sessionCalls = 0,
+        public readonly int $sessionNs = 0,
+        public readonly string $sessionCaller = '',
+        public readonly string $sessionFile = '',
+        public readonly int $sessionLine = 0,
+        public readonly string $label = '',
     ) {}
 
     public function totalMetric(string $mode): int
@@ -81,6 +87,46 @@ final class Profile
     public function durationNs(): int
     {
         return $this->processes > 1 ? $this->totalMetric('time') : $this->wallNs;
+    }
+
+    /** Wall-clock union of outgoing HTTP intervals (handles overlapping curl_multi calls). */
+    public function httpWallNs(): int
+    {
+        if ($this->processes > 1 || [] === $this->httpEvents) {
+            return max(0, $this->totalHttpNs);
+        }
+
+        $intervals = [];
+        foreach ($this->httpEvents as $ev) {
+            if (null === $ev->startNs) {
+                return max(0, $this->totalHttpNs);
+            }
+            if ($ev->ns > 0) {
+                $s = max(0, $ev->startNs);
+                $intervals[] = [$s, $s + $ev->ns];
+            }
+        }
+        if ([] === $intervals) {
+            return max(0, $this->totalHttpNs);
+        }
+
+        usort($intervals, static fn (array $a, array $b): int => ($a[0] <=> $b[0]) ?: ($a[1] <=> $b[1]));
+        $wall = 0;
+        [$curStart, $curEnd] = $intervals[0];
+        for ($i = 1, $n = \count($intervals); $i < $n; $i++) {
+            [$s, $e] = $intervals[$i];
+            if ($s <= $curEnd) {
+                if ($e > $curEnd) {
+                    $curEnd = $e;
+                }
+            } else {
+                $wall += $curEnd - $curStart;
+                $curStart = $s;
+                $curEnd = $e;
+            }
+        }
+
+        return $wall + ($curEnd - $curStart);
     }
 
     /**
@@ -270,9 +316,12 @@ final class Profile
             $coveredCallers[$hg->caller] = true;
             $node = $this->hottestNodeByName($hg->caller);
             $isLoop = HttpGroup::SEVERITY_N_PLUS_ONE === $hg->severity;
+            $parallelCumulative = $hg->totalNs > $duration;
             $metrics = [
                 'Requests' => Format::count($hg->count).'x',
-                'Total HTTP' => Format::ns($hg->totalNs).' ('.Format::pct($hg->totalNs, $duration).')',
+                'Total HTTP' => $parallelCumulative
+                    ? Format::ns($hg->totalNs).' (parallel)'
+                    : Format::ns($hg->totalNs).' ('.Format::pct($hg->totalNs, $duration).')',
                 'Avg / Max' => Format::ns($hg->avgNs()).' / '.Format::ns($hg->maxNs),
                 'Caller' => $hg->displayCaller(),
             ];
@@ -291,7 +340,9 @@ final class Profile
                 title: $hg->normalizedUrl,
                 impact: sprintf('%dx · %s', $hg->count, Format::ns($hg->totalNs)),
                 summary: $isLoop
-                    ? sprintf('%d HTTP calls (%s of %s)', $hg->count, Format::pct($hg->totalNs, $duration), $timeLabel)
+                    ? ($parallelCumulative
+                        ? sprintf('%d HTTP calls (%s cumulative)', $hg->count, Format::ns($hg->totalNs))
+                        : sprintf('%d HTTP calls (%s of %s)', $hg->count, Format::pct($hg->totalNs, $duration), $timeLabel))
                     : sprintf('Slow HTTP %s', Format::ns($hg->maxNs)),
                 advice: sprintf('%dx %s from %s (%s total, %s avg).', $hg->count, $hg->normalizedUrl, $hg->displayCaller(), Format::ns($hg->totalNs), Format::ns($hg->avgNs())),
                 file: $hg->file,
@@ -343,6 +394,42 @@ final class Profile
                 endpoints: $chain->endpoints,
             );
             break;
+        }
+
+        // 2c. Session lock wait (session_start blocking on concurrent session lock)
+        $hasSessionDiag = false;
+        if ($this->sessionCalls > 0
+            && $this->sessionNs >= 10_000_000
+            && (($this->sessionNs / $duration) >= 0.05 || $this->sessionNs >= 50_000_000)
+        ) {
+            $hasSessionDiag = true;
+            $sessNode = $this->hottestNodeByName('session_start');
+            $parentNode = (null !== $sessNode && $sessNode->parentId >= 0) ? ($this->nodes[$sessNode->parentId] ?? null) : null;
+            $callerName = '' !== $this->sessionCaller
+                ? Format::cleanFuncName($this->sessionCaller)
+                : (null !== $parentNode ? Format::cleanFuncName($parentNode->func->name) : 'session_start');
+            $sessFile = '' !== $this->sessionFile ? $this->sessionFile : ($parentNode?->func->file ?? '');
+            $sessLine = $this->sessionLine > 0 ? $this->sessionLine : ($parentNode?->func->line ?? 0);
+            if ('' !== $this->sessionCaller) {
+                $coveredCallers[$this->sessionCaller] = true;
+            }
+            $out[] = new Diagnostic(
+                kind: Diagnostic::KIND_SESSION,
+                badge: 'SESS',
+                title: 'session_start() lock wait',
+                impact: Format::ns($this->sessionNs),
+                summary: sprintf('Blocked %s (%s of %s) in %s', Format::ns($this->sessionNs), Format::pct($this->sessionNs, $duration), $timeLabel, $callerName),
+                advice: sprintf("session_start() waited %s. Call session_write_close() early or pass ['read_and_close' => true] for read-only requests.", Format::ns($this->sessionNs)),
+                file: $sessFile,
+                line: $sessLine,
+                metrics: [
+                    'Session Wait' => Format::ns($this->sessionNs).' ('.Format::pct($this->sessionNs, $duration).')',
+                    'Calls' => Format::count($this->sessionCalls),
+                    'Caller' => $callerName,
+                ],
+                callPath: $this->callPathForNode($sessNode),
+                funcId: $sessNode?->funcId,
+            );
         }
 
         // 3. Cyclic GC pause finding
@@ -450,6 +537,7 @@ final class Profile
                 || str_starts_with($f->name, 'SQLite3')
                 || str_starts_with($f->name, 'pg_query')
                 || str_starts_with($f->name, 'curl_')
+                || ($hasSessionDiag && 'session_start' === $f->name)
                 || isset($coveredCallers[$f->name])
             ) {
                 continue;
@@ -495,6 +583,9 @@ final class Profile
 
     public function displayScript(): string
     {
+        if ('' !== $this->label) {
+            return $this->label;
+        }
         if ('' !== $this->httpMethod && '' !== $this->httpUri) {
             return $this->httpMethod.' '.$this->httpUri;
         }

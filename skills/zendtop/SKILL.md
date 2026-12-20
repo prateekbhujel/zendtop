@@ -1,6 +1,6 @@
 ---
 name: zendtop
-description: Profile slow PHP scripts, Laravel/Symfony commands, PHPUnit tests, local HTTP routes, and production PHP-FPM requests with zendtop to find CPU hotspots, Zend heap allocations, GC pauses, file compiles, SQL (PDO, mysqli, SQLite3, pg_query) N+1 callsites, and outgoing HTTP loops or sequential chains in ~300 tokens before editing code. Use whenever a user reports slow PHP execution, high memory usage, N+1 queries, slow API calls, or asks for before/after performance numbers.
+description: Profile slow PHP scripts, Laravel/Symfony commands, PHPUnit tests, local HTTP routes, long-lived workers, and production PHP-FPM requests with zendtop to find CPU hotspots, Zend heap allocations, GC pauses, file compiles, session lock waits, SQL (PDO, mysqli, SQLite3, pg_query) N+1 callsites, and outgoing HTTP loops or sequential chains (curl, curl_multi, HTTP streams) in ~300 tokens before editing code. Use whenever a user reports slow PHP execution, high memory usage, N+1 queries, slow API calls, session lock stalls, or asks for before/after performance numbers.
 ---
 
 # zendtop profiling skill
@@ -43,7 +43,7 @@ On a fresh install, run `$ZT run --summary -- php -r "echo PHP_VERSION, PHP_EOL;
    ```sh
    $ZT run --summary -o /tmp/zt-before.ztp -- php artisan test --filter=OrderControllerTest
    ```
-   `--summary` prints ~25 lines (~300 tokens): wall and CPU time, peak RAM, GC pauses, file compiles, total calls, dropped-event counts, top functions by self time, SQL groups (`[N+1]`, `[SLOW]`, `[DUP]`), and outgoing HTTP groups (`[LOOP]`, `[SLOW]`, `[SEQ]`) with exact `file:line` callsites.
+   `--summary` prints ~25 lines (~300 tokens): wall and CPU time, peak RAM, GC pauses, file compiles, session lock waits (`[SESS]`), total calls, dropped-event counts, top functions by self time, SQL groups (`[N+1]`, `[SLOW]`, `[DUP]`), and outgoing HTTP groups (`[LOOP]`, `[SLOW]`, `[SEQ]`, covering `curl_exec`, `curl_multi_*`, and HTTP streams) with exact `file:line` callsites.
 2. Read only the files and line ranges cited by the hotspots, SQL, and HTTP findings. Avoid scanning unrelated directories.
 3. If you need memory-sorted functions or a specific query from the `.ztp` file, filter it with a one-liner instead of reading the raw JSON into context:
    ```sh
@@ -95,7 +95,7 @@ Note: if the project uses a custom router (for example Laravel `public/index.php
 - Store `zendtop.output_dir` outside the public web root (for example `/var/lib/zendtop`, `chmod 750`, owned by the PHP-FPM user).
 - Trigger a specific request via header (`curl -H "X-ZendTop: <secret>" https://...`) or cookie (`Cookie: zendtop=<secret>`). Untriggered and unsampled requests return `{NULL, NULL}` from `zend_observer` and write nothing to disk. When both `zendtop.trigger` and `zendtop.sample_rate` are set, a request must match both.
 - For multi-app servers, set `zendtop.app=<name>` per PHP-FPM pool and tell the user they can run `zendtop watch <dir1> [dir2 ...]` (pressing `a` to filter by app).
-- Do not recommend `zendtop.trigger` for per-request HTTP profiling on Swoole, RoadRunner, or Laravel Octane long-lived worker loops (those do not cycle `RINIT`/`RSHUTDOWN` per HTTP request).
+- For long-lived workers (Swoole, Laravel Octane, FrankenPHP worker mode, RoadRunner, `queue:work`, `messenger:consume`), set `zendtop.worker=1` alongside `zendtop.output_dir` (plus `max_files` / `min_wall_ms` / `sample_rate`) and wrap each request or job with `zendtop_start($label)` and `zendtop_stop()`. Do not rely on `RINIT` `zendtop.trigger` inside worker loops.
 - Never commit `.ztp` files to Git; they contain file paths, request URIs, and SQL query strings.
 
 ## 6. Hard rules

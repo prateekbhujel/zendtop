@@ -113,6 +113,9 @@ final class HtmlFlamegraphExporter
                 'sqlNs' => $profile->totalSqlNs,
                 'http' => $profile->totalHttp,
                 'httpNs' => $profile->totalHttpNs,
+                'httpWallNs' => $profile->httpWallNs(),
+                'sessionCalls' => $profile->sessionCalls,
+                'sessionNs' => $profile->sessionNs,
                 'gcRuns' => $profile->gcRuns,
                 'gcNs' => $profile->gcNs,
                 'gcCollected' => $profile->gcCollected,
@@ -258,6 +261,7 @@ final class HtmlFlamegraphExporter
     <span>calls <b>{{CALLS}}</b></span>
 {{SQL_STAT}}
 {{HTTP_STAT}}
+{{SESSION_STAT}}
 {{GC_STAT}}
 {{COMPILE_STAT}}
 {{N_PLUS_ONE_STAT}}
@@ -313,13 +317,14 @@ const metric = n => mode === 'memory' ? Math.max(0, n.inclAlloc) : Math.max(0, n
 
 function renderAnatomy() {
   const m = DATA.meta;
-  const sub = m.sqlNs + m.httpNs + m.gcNs + m.compileNs;
+  const httpWall = m.httpWallNs ?? m.httpNs;
+  const sub = m.sqlNs + httpWall + m.gcNs + m.compileNs;
   const phpNs = Math.max(0, m.durationNs - sub);
   const denom = Math.max(1, phpNs + sub);
   const segs = [
     { key:'App / PHP', ns:phpNs, color:'var(--copper)' },
     { key:`SQL (${m.sql})`, ns:m.sqlNs, color:'var(--teal)' },
-    { key:`HTTP (${m.http})`, ns:m.httpNs, color:'var(--http)' },
+    { key:`HTTP (${m.http})`, ns:httpWall, color:'var(--http)' },
     { key:`GC (${m.gcRuns})`, ns:m.gcNs, color:'var(--plum)' },
     { key:`Compile (${m.compileCount})`, ns:m.compileNs, color:'var(--ochre)' },
   ].filter(s => s.ns > 0);
@@ -331,7 +336,7 @@ function renderAnatomy() {
 function colorFor(node) {
   const name = node.name;
   if (name === '{gc}') return '#785294';
-  if (name === '{compile}') return '#8e7030';
+  if (name === '{compile}' || name === 'session_start' || name === 'session_write_close') return '#8e7030';
   let h = 0; for (let i = 0; i < name.length; i++) h = ((h << 5) - h + name.charCodeAt(i)) | 0;
   h = Math.abs(h);
   if (name.startsWith('curl_') || name === 'file_get_contents') return ['#386286','#325a7e'][h%2];
@@ -492,6 +497,7 @@ HTML;
             '{{CALLS}}' => htmlspecialchars(Format::count($profile->totalCalls), \ENT_QUOTES, 'UTF-8'),
             '{{SQL_STAT}}' => $profile->totalSql > 0 ? '<span>sql <b>'.$profile->totalSql.'</b> ('.htmlspecialchars(Format::ns($profile->totalSqlNs), \ENT_QUOTES, 'UTF-8').')</span>' : '',
             '{{HTTP_STAT}}' => $profile->totalHttp > 0 ? '<span>http <b>'.$profile->totalHttp.'</b> ('.htmlspecialchars(Format::ns($profile->totalHttpNs), \ENT_QUOTES, 'UTF-8').')</span>' : '',
+            '{{SESSION_STAT}}' => $profile->sessionNs >= 10_000_000 ? '<span>session <b>'.htmlspecialchars(Format::ns($profile->sessionNs), \ENT_QUOTES, 'UTF-8').'</b></span>' : '',
             '{{GC_STAT}}' => $profile->gcRuns > 0 ? '<span>gc <b>'.$profile->gcRuns.'x</b> ('.htmlspecialchars(Format::ns($profile->gcNs), \ENT_QUOTES, 'UTF-8').')</span>' : '',
             '{{COMPILE_STAT}}' => $profile->compileCount > 0 ? '<span>compile <b>'.$profile->compileCount.'</b> ('.htmlspecialchars(Format::ns($profile->compileNs), \ENT_QUOTES, 'UTF-8').')</span>' : '',
             '{{N_PLUS_ONE_STAT}}' => $nPlusOne > 0 ? "<span class=\"stat-red\">{$nPlusOne} N+1</span>" : '',
