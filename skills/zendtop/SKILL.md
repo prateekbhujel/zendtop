@@ -35,6 +35,7 @@ On a fresh install, run `$ZT run --summary -- php -r "echo PHP_VERSION, PHP_EOL;
 | User wants to browse their own web app interactively | Tell the user to run `zendtop serve` in their terminal |
 | Saved `.ztp` file from a server or teammate | `$ZT view --summary <file.ztp>` |
 | Verify a fix with exact numbers | Capture `/tmp/zt-after.ztp`, then run `$ZT diff --markdown /tmp/zt-before.ztp /tmp/zt-after.ztp` |
+| Gate CI builds on N+1s or SQL/HTTP/RAM budgets | `$ZT check [base.ztp] pr.ztp --no-n1 --max-sql=30 --max-mem=64M --markdown` |
 | Production VPS / PHP-FPM request | Configure `zendtop.output_dir` with `zendtop.trigger=<secret>` (or bounded `sample_rate`/`min_wall_ms`/`max_nodes`/`max_files`) and inspect via `$ZT view --summary` or `zendtop watch` (see Section 5) |
 
 ## 3. Standard fix-and-verify loop (low token budget)
@@ -98,10 +99,27 @@ Note: if the project uses a custom router (for example Laravel `public/index.php
 - For sequential workers, set `zendtop.worker=1` and `zendtop.output_dir`. Always run the job. If `zendtop_start($label)` returned true, call `zendtop_stop()` in `finally`. The HTTP trigger is ignored in worker mode.
 - Never commit `.ztp` files to Git; they contain file paths, request URIs, and SQL query strings.
 
-## 6. Hard rules
+## 6. CI/CD performance gates (`zendtop check`)
+
+Use `zendtop check` to fail CI builds on performance budgets or baseline regressions across GitHub Actions, GitLab CI, Gitea Actions, Jenkins, or local pre-merge checks:
+
+```sh
+# Single-profile budget
+$ZT run --summary -o /tmp/pr.ztp -- vendor/bin/phpunit tests/Feature/OrdersTest.php
+$ZT check /tmp/pr.ztp --no-n1 --no-http-loops --max-sql=30 --max-http=5 --max-mem=64M
+
+# Baseline comparison (default branch vs PR) with Markdown report
+$ZT check /tmp/main.ztp /tmp/pr.ztp --no-new-n1 --max-sql-delta=0 --max-http-delta=0 --max-mem-delta=5M --markdown
+```
+
+- Exit codes: `0` when all checks pass, `1` when a budget or delta check fails, `2` on invalid flags, missing rules, or an unreadable profile.
+- Prefer deterministic checks (SQL query count, N+1 count, HTTP call count, HTTP loops, peak Zend heap memory) over strict wall-time limits (`--max-wall`, `--max-wall-delta`) on shared CI runners.
+- `--max-sql` and `--max-http` (and their delta flags) include dropped events if a capture hit the event limit.
+
+## 7. Hard rules
 
 - Never `cat` or `read_file` a raw `.ztp` JSON file into agent context.
-- Always pass `--summary` to `run` and `view`, or `--markdown` to `diff`, inside agent shells.
+- Always pass `--summary` to `run` and `view`, or `--markdown` to `diff` and `check`, inside agent shells.
 - Never fabricate before/after numbers; always run `zendtop diff --markdown` on real captures.
 - Check for dropped events (`nodes_dropped`, `sql_dropped`, `http_dropped`) before treating a profile as complete.
 - Remember that unobserved internal PHP functions roll their time and allocations into their PHP caller's `self_ns` / `self_alloc` (`meta.unobserved_internals_attribution: "caller_self"`). Use `--internals=<csv>` to measure specific internals separately without `--all-internals` overhead. When two runs traced different internals, `zendtop diff` prints `n/a` for the call-count delta instead of a misleading percentage.

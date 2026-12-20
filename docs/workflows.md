@@ -30,7 +30,7 @@ zendtop run -o after.ztp report.php
 zendtop diff before.ztp after.ztp
 ```
 
-Use `zendtop diff --markdown before.ztp after.ztp` for a pull request.
+Use `zendtop diff --markdown before.ztp after.ztp` for a pull request. For automated CI budgets and regression checks, see [CI/CD](ci.md).
 
 ## Read a flamegraph
 

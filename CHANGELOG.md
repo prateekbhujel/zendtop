@@ -8,6 +8,7 @@ All notable changes to `zendtop` are documented in this file.
 - Capture parallel `curl_multi_*` calls and count overlapping HTTP time once per process.
 - Show the slowest `session_start()` call and its source line under `SESS`.
 - Profile one job at a time with `zendtop.worker=1`, `zendtop_start()` and `zendtop_stop()`. ([#7](https://github.com/prateekbhujel/zendtop/issues/7))
+- Added `zendtop check` for CI/CD budgets and baseline regression gates (`--no-n1`, `--no-http-loops`, `--max-sql`, `--max-http`, `--max-mem`, `--max-wall`, delta flags, and `--markdown`) with GitHub Actions, GitLab CI, and Gitea Actions examples.
 
 ## [0.2.4] - 2026-12-20
 

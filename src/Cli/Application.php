@@ -10,6 +10,7 @@ use ZendTop\Format;
 use ZendTop\Profile\Diagnostic;
 use ZendTop\Profile\HttpGroup;
 use ZendTop\Profile\Profile;
+use ZendTop\Profile\ProfileChecker;
 use ZendTop\Profile\ProfileDiff;
 use ZendTop\Profile\ProfileLoader;
 use ZendTop\Profile\SqlGroup;
@@ -66,6 +67,7 @@ final class Application
             'watch' => $this->cmdWatch($args),
             'view' => $this->cmdView($args),
             'diff' => $this->cmdDiff($args),
+            'check' => $this->cmdCheck($args),
             'html' => $this->cmdHtml($args),
             'bench' => $this->cmdBench($args),
             'build' => $this->cmdBuild(),
@@ -619,6 +621,202 @@ final class Application
     }
 
     /** @param list<string> $args */
+    private function cmdCheck(array $args): int
+    {
+        $files = [];
+        $markdown = false;
+        $rules = [];
+        $usesBaselineRule = false;
+
+        $usage = "Usage: zendtop check [before.ztp] <after.ztp> [--no-n1] [--no-http-loops] [--max-sql=N] [--max-http=N] [--max-mem=64M] [--max-wall=200ms] [--no-new-n1] [--no-new-http-loops] [--max-sql-delta=0|10%] [--max-http-delta=0|10%] [--max-mem-delta=5M|10%] [--max-wall-delta=50ms|20%] [--markdown]\n";
+
+        $nextValue = static function (array $args, int &$i, string $flag): ?string {
+            if (str_contains($args[$i], '=')) {
+                return substr($args[$i], strpos($args[$i], '=') + 1);
+            }
+            if (isset($args[$i + 1])) {
+                return $args[++$i];
+            }
+            fwrite(\STDERR, "Missing value for {$flag}.\n");
+
+            return null;
+        };
+
+        $afterSeparator = false;
+        for ($i = 0, $n = \count($args); $i < $n; $i++) {
+            $a = $args[$i];
+            if ($afterSeparator) {
+                $files[] = $a;
+                continue;
+            }
+            if ('--' === $a) {
+                $afterSeparator = true;
+                continue;
+            }
+            if ('-h' === $a || '--help' === $a) {
+                fwrite(\STDOUT, $usage);
+
+                return 0;
+            }
+            if ('--markdown' === $a || '--md' === $a) {
+                $markdown = true;
+                continue;
+            }
+            if ('--no-n1' === $a) {
+                $rules['no_n1'] = true;
+                continue;
+            }
+            if ('--no-http-loops' === $a) {
+                $rules['no_http_loops'] = true;
+                continue;
+            }
+            if ('--no-new-n1' === $a) {
+                $rules['no_new_n1'] = true;
+                $usesBaselineRule = true;
+                continue;
+            }
+            if ('--no-new-http-loops' === $a) {
+                $rules['no_new_http_loops'] = true;
+                $usesBaselineRule = true;
+                continue;
+            }
+
+            $flag = str_contains($a, '=') ? substr($a, 0, strpos($a, '=')) : $a;
+            if ('--max-sql' === $flag || '--max-http' === $flag) {
+                $raw = $nextValue($args, $i, $flag);
+                if (null === $raw) {
+                    return 2;
+                }
+                $val = ProfileChecker::parseNonNegativeInt($raw);
+                if (null === $val) {
+                    fwrite(\STDERR, "Invalid integer for {$flag}: {$raw}\n");
+
+                    return 2;
+                }
+                $rules['--max-sql' === $flag ? 'max_sql' : 'max_http'] = $val;
+                continue;
+            }
+            if ('--max-mem' === $flag) {
+                $raw = $nextValue($args, $i, $flag);
+                if (null === $raw) {
+                    return 2;
+                }
+                $val = ProfileChecker::parseBytes($raw);
+                if (null === $val) {
+                    fwrite(\STDERR, "Invalid memory size for {$flag}: {$raw} (example: 64M, 512K)\n");
+
+                    return 2;
+                }
+                $rules['max_mem_bytes'] = $val;
+                continue;
+            }
+            if ('--max-wall' === $flag) {
+                $raw = $nextValue($args, $i, $flag);
+                if (null === $raw) {
+                    return 2;
+                }
+                $val = ProfileChecker::parseDurationNs($raw);
+                if (null === $val) {
+                    fwrite(\STDERR, "Invalid duration for {$flag}: {$raw} (example: 200ms, 1.5s)\n");
+
+                    return 2;
+                }
+                $rules['max_wall_ns'] = $val;
+                continue;
+            }
+            if ('--max-sql-delta' === $flag || '--max-http-delta' === $flag) {
+                $raw = $nextValue($args, $i, $flag);
+                if (null === $raw) {
+                    return 2;
+                }
+                $val = ProfileChecker::parseDelta($raw, ProfileChecker::parseNonNegativeInt(...));
+                if (null === $val) {
+                    fwrite(\STDERR, "Invalid delta for {$flag}: {$raw} (example: 0, 2, 10%)\n");
+
+                    return 2;
+                }
+                $rules['--max-sql-delta' === $flag ? 'max_sql_delta' : 'max_http_delta'] = $val;
+                $usesBaselineRule = true;
+                continue;
+            }
+            if ('--max-mem-delta' === $flag) {
+                $raw = $nextValue($args, $i, $flag);
+                if (null === $raw) {
+                    return 2;
+                }
+                $val = ProfileChecker::parseDelta($raw, ProfileChecker::parseBytes(...));
+                if (null === $val) {
+                    fwrite(\STDERR, "Invalid delta for {$flag}: {$raw} (example: 5M, 10%)\n");
+
+                    return 2;
+                }
+                $rules['max_mem_delta'] = $val;
+                $usesBaselineRule = true;
+                continue;
+            }
+            if ('--max-wall-delta' === $flag) {
+                $raw = $nextValue($args, $i, $flag);
+                if (null === $raw) {
+                    return 2;
+                }
+                $val = ProfileChecker::parseDelta($raw, ProfileChecker::parseDurationNs(...));
+                if (null === $val) {
+                    fwrite(\STDERR, "Invalid delta for {$flag}: {$raw} (example: 50ms, 20%)\n");
+
+                    return 2;
+                }
+                $rules['max_wall_delta'] = $val;
+                $usesBaselineRule = true;
+                continue;
+            }
+            if (str_starts_with($a, '-')) {
+                fwrite(\STDERR, "Unknown option: {$a}\n{$usage}");
+
+                return 2;
+            }
+            $files[] = $a;
+        }
+
+        if (0 === \count($files) || \count($files) > 2) {
+            fwrite(\STDERR, $usage);
+
+            return 2;
+        }
+        if ([] === $rules) {
+            fwrite(\STDERR, "Specify at least one check flag (for example --no-n1 or --max-sql=30).\n{$usage}");
+
+            return 2;
+        }
+        if ($usesBaselineRule && 2 !== \count($files)) {
+            fwrite(\STDERR, "Baseline delta checks require two profile files: zendtop check <before.ztp> <after.ztp> ...\n");
+
+            return 2;
+        }
+        if (2 === \count($files) && !$usesBaselineRule) {
+            fwrite(\STDERR, "Two profile files require a baseline rule (for example --no-new-n1 or --max-sql-delta=0). Run zendtop check separately for each file.\n");
+
+            return 2;
+        }
+
+        try {
+            $baseline = 2 === \count($files) ? ProfileLoader::loadFile($files[0]) : null;
+            $target = ProfileLoader::loadFile(2 === \count($files) ? $files[1] : $files[0]);
+        } catch (\RuntimeException $e) {
+            fwrite(\STDERR, 'zendtop: '.$e->getMessage()."\n");
+
+            return 2;
+        }
+
+        $result = ProfileChecker::evaluate($target, $rules, $baseline);
+        $output = $markdown
+            ? ProfileChecker::formatMarkdown($target, $result, $baseline)
+            : ProfileChecker::formatText($target, $result, $baseline);
+        fwrite(\STDOUT, $output);
+
+        return $result['passed'] ? 0 : 1;
+    }
+
+    /** @param list<string> $args */
     private function cmdHtml(array $args): int
     {
         $in = null;
@@ -805,6 +1003,7 @@ TEXT);
 
         fwrite(\STDOUT, <<<'TEXT'
   zendtop watch <dir>               Watch a profile directory
+  zendtop check pr.ztp --no-n1      Fail CI on budgets or regressions
   zendtop bench -- php report.php   Measure overhead
   zendtop build                     Compile the extension
   zendtop doctor                    Check the installation
@@ -814,6 +1013,7 @@ TEXT);
   run        -o saved.ztp  --html=report.html  -- php <command>
   run/view   --summary  --tab=overview|flame|sql
   diff       --markdown
+  check      [base.ztp] pr.ztp  --no-n1  --max-sql=30  --max-mem=64M  --markdown
   html       -o report.html
   bench      --runs=5
 

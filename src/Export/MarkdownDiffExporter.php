@@ -80,7 +80,7 @@ final class MarkdownDiffExporter
         return implode("\n", $lines)."\n";
     }
 
-    private static function inlineCode(string $value, bool $escapePipe = false): string
+    public static function inlineCode(string $value, bool $escapePipe = false): string
     {
         $clean = str_replace('`', "'", Format::sanitizeText($value));
         if ($escapePipe) {
