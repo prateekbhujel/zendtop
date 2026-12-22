@@ -224,6 +224,7 @@ typedef struct {
     int64_t self_net_acc;
     size_t last_mem;
     bool is_gen_resume;
+    bool in_pdo_tx;
 } zt_frame_t;
 
 typedef struct {
@@ -464,7 +465,9 @@ static inline bool zt_is_hex_digit(unsigned char c) {
 }
 
 /* Strip SQL comments and replace string/hex/numeric literals with ? at capture time. */
-static char *zt_redact_sql(const char *src, size_t len, size_t *out_len) {
+static char *zt_redact_sql(const char *src, size_t len, const char *driver, size_t *out_len) {
+    bool pgsql = strcmp(driver, "pgsql") == 0;
+    bool sqlite = strcmp(driver, "sqlite") == 0;
     char *dst = (char *)malloc(len + 1);
     if (!dst) {
         *out_len = 0;
@@ -474,9 +477,9 @@ static char *zt_redact_sql(const char *src, size_t len, size_t *out_len) {
     size_t o = 0;
     while (i < len) {
         unsigned char c = (unsigned char)src[i];
-        /* Preserve double-quoted and backtick identifiers. */
-        if (c == '"' || c == '`') {
-            char q = (char)c;
+        /* MySQL and SQLite can interpret double quotes as strings. */
+        if ((pgsql && c == '"') || c == '`' || (sqlite && c == '[')) {
+            char q = c == '[' ? ']' : (char)c;
             dst[o++] = src[i++];
             while (i < len) {
                 dst[o++] = src[i];
@@ -492,19 +495,27 @@ static char *zt_redact_sql(const char *src, size_t len, size_t *out_len) {
             }
             continue;
         }
-        /* Strip block comments except MySQL executable hint comments. */
-        if (c == '/' && i + 1 < len && src[i + 1] == '*' && !(i + 2 < len && src[i + 2] == '!')) {
+        /* PostgreSQL nests block comments. Strip executable comments too. */
+        if (c == '/' && i + 1 < len && src[i + 1] == '*') {
             i += 2;
-            while (i + 1 < len && !(src[i] == '*' && src[i + 1] == '/')) {
-                i++;
+            size_t depth = 1;
+            while (depth && i < len) {
+                if (i + 1 < len && src[i] == '*' && src[i + 1] == '/') {
+                    depth--;
+                    i += 2;
+                } else if (pgsql && i + 1 < len && src[i] == '/' && src[i + 1] == '*') {
+                    depth++;
+                    i += 2;
+                } else {
+                    i++;
+                }
             }
-            i = (i + 1 < len) ? i + 2 : len;
             dst[o++] = ' ';
             continue;
         }
-        /* Strip -- line comments. */
-        if (c == '-' && i + 1 < len && src[i + 1] == '-') {
-            i += 2;
+        if ((c == '-' && i + 1 < len && src[i + 1] == '-')
+            || (c == '#' && !pgsql && !sqlite)) {
+            i++;
             while (i < len && src[i] != '\n' && src[i] != '\r') {
                 i++;
             }
@@ -512,24 +523,31 @@ static char *zt_redact_sql(const char *src, size_t len, size_t *out_len) {
             continue;
         }
         /* Typed string literal prefix: E'...', N'...', X'...', B'...'. */
+        bool escape_string = false;
         if ((c == 'e' || c == 'E' || c == 'n' || c == 'N' || c == 'x' || c == 'X' || c == 'b' || c == 'B')
             && i + 1 < len && src[i + 1] == '\''
             && (i == 0 || !zt_is_ident_char((unsigned char)src[i - 1]))
         ) {
+            escape_string = pgsql && (c == 'e' || c == 'E');
             i++;
             c = '\'';
         }
-        /* Single-quoted string literal. */
-        if (c == '\'') {
+        if (c == '\'' || c == '"') {
             i++;
             while (i < len) {
-                if (src[i] == '\\' && i + 1 < len) {
+                if (!sqlite && src[i] == '\\' && i + 1 < len) {
+                    /* Without the connection's escape mode the quote could
+                     * end the literal. Avoid exposing the following value. */
+                    if (!escape_string && src[i + 1] == (char)c) {
+                        i = len;
+                        break;
+                    }
                     i += 2;
                     continue;
                 }
-                if (src[i] == '\'') {
+                if (src[i] == (char)c) {
                     i++;
-                    if (i < len && src[i] == '\'') {
+                    if (i < len && src[i] == (char)c) {
                         i++;
                         continue;
                     }
@@ -568,13 +586,13 @@ static char *zt_redact_sql(const char *src, size_t len, size_t *out_len) {
                 }
             }
         }
-        /* Hex literal 0x... */
-        if (c == '0' && i + 2 < len && (src[i + 1] == 'x' || src[i + 1] == 'X')
-            && zt_is_hex_digit((unsigned char)src[i + 2])
+        /* Hex, binary and octal literals can include digit separators. */
+        if (c == '0' && i + 2 < len && strchr("xXbBoO", src[i + 1])
+            && (zt_is_hex_digit((unsigned char)src[i + 2]) || src[i + 2] == '_')
             && (i == 0 || !zt_is_ident_char((unsigned char)src[i - 1]))
         ) {
             i += 2;
-            while (i < len && zt_is_hex_digit((unsigned char)src[i])) {
+            while (i < len && (zt_is_hex_digit((unsigned char)src[i]) || src[i] == '_')) {
                 i++;
             }
             dst[o++] = '?';
@@ -586,12 +604,12 @@ static char *zt_redact_sql(const char *src, size_t len, size_t *out_len) {
                 && src[i - 1] != '$' && src[i - 1] != '?' && src[i - 1] != ':' && src[i - 1] != '@'))
         ) {
             i++;
-            while (i < len && src[i] >= '0' && src[i] <= '9') {
+            while (i < len && ((src[i] >= '0' && src[i] <= '9') || src[i] == '_')) {
                 i++;
             }
             if (i + 1 < len && src[i] == '.' && src[i + 1] >= '0' && src[i + 1] <= '9') {
                 i += 2;
-                while (i < len && src[i] >= '0' && src[i] <= '9') {
+                while (i < len && ((src[i] >= '0' && src[i] <= '9') || src[i] == '_')) {
                     i++;
                 }
             }
@@ -602,7 +620,7 @@ static char *zt_redact_sql(const char *src, size_t len, size_t *out_len) {
                 }
                 if (e < len && src[e] >= '0' && src[e] <= '9') {
                     i = e + 1;
-                    while (i < len && src[i] >= '0' && src[i] <= '9') {
+                    while (i < len && ((src[i] >= '0' && src[i] <= '9') || src[i] == '_')) {
                         i++;
                     }
                 }
@@ -1675,6 +1693,8 @@ static inline void zt_account_memory(zt_frame_t *frame, size_t mem) {
     frame->last_mem = mem;
 }
 
+static bool zt_has_open_pdo_tx(void);
+
 static bool zt_push_frame(uint32_t func_id, void *marker, bool is_gen_resume) {
     if (func_id == UINT32_MAX) {
         return false;
@@ -1736,6 +1756,10 @@ static bool zt_push_frame(uint32_t func_id, void *marker, bool is_gen_resume) {
     frame->self_net_acc = 0;
     frame->last_mem = mem;
     frame->is_gen_resume = is_gen_resume;
+    /* A response callback may commit or start a transaction before return. */
+    zt_http_kind http = ZTG(funcs)[func_id].http_kind;
+    frame->in_pdo_tx = (http == ZT_HTTP_CURL_EXEC || http == ZT_HTTP_CURL_MULTI_EXEC || http == ZT_HTTP_FGC)
+        && zt_has_open_pdo_tx();
 
     if (!is_gen_resume) {
         ZTG(total_calls)++;
@@ -2051,18 +2075,18 @@ static bool zt_has_open_pdo_tx(void) {
         return false;
     }
 #ifdef ZT_HAVE_PDO_HEADERS
-    bool open = false;
     zend_ulong key;
     ZEND_HASH_FOREACH_NUM_KEY(ZTG(pdo_tx_conns), key) {
         zend_object *obj = zend_weakref_key_to_object(key);
         pdo_dbh_t *dbh = php_pdo_dbh_fetch_inner(obj);
-        if (dbh && dbh->in_txn) {
-            open = true;
-        } else {
-            zend_weakrefs_hash_del(ZTG(pdo_tx_conns), obj);
+        /* Match PDO::inTransaction() after an implicit rollback or commit. */
+        if (dbh && (dbh->methods && dbh->methods->in_transaction
+            ? dbh->methods->in_transaction(dbh) : dbh->in_txn)) {
+            return true;
         }
+        zend_weakrefs_hash_del(ZTG(pdo_tx_conns), obj);
     } ZEND_HASH_FOREACH_END();
-    return open;
+    return false;
 #else
     return true;
 #endif
@@ -2160,7 +2184,8 @@ static void zt_record_http_event(
     size_t url_len,
     uint64_t start_offset_ns,
     uint64_t dur_ns,
-    uint64_t alloc_bytes
+    uint64_t alloc_bytes,
+    bool in_pdo_tx
 ) {
     if (!url || url_len == 0) {
         return;
@@ -2180,7 +2205,7 @@ static void zt_record_http_event(
 
     zt_append_http_event(
         url, url_len, start_offset_ns, dur_ns, alloc_bytes,
-        caller_name, caller_name_len, caller_file, caller_file_len, caller_line, node_id, zt_has_open_pdo_tx()
+        caller_name, caller_name_len, caller_file, caller_file_len, caller_line, node_id, in_pdo_tx
     );
 }
 
@@ -2500,7 +2525,8 @@ static void zt_handle_http(
     zt_http_kind kind,
     uint64_t start_offset_ns,
     uint64_t dur_ns,
-    uint64_t alloc_bytes
+    uint64_t alloc_bytes,
+    bool in_pdo_tx
 ) {
     if (kind >= ZT_HTTP_CURL_INIT && kind <= ZT_HTTP_CURL_COPY) {
         zt_update_curl_handle(ex, retval, kind);
@@ -2516,7 +2542,7 @@ static void zt_handle_http(
                     ZTG(http_dropped)++;
                     return;
                 }
-                zt_record_http_event(ex, url, url_len, start_offset_ns, dur_ns, alloc_bytes);
+                zt_record_http_event(ex, url, url_len, start_offset_ns, dur_ns, alloc_bytes, in_pdo_tx);
             }
         }
         return;
@@ -2576,7 +2602,6 @@ static void zt_handle_http(
             if (Z_TYPE_P(mh) == IS_OBJECT) {
                 uint32_t mh_h = Z_OBJ_HANDLE_P(mh);
                 uint64_t end_offset_ns = start_offset_ns + dur_ns;
-                bool in_pdo_tx = zt_has_open_pdo_tx();
                 bool all_done = false;
                 if (ZEND_CALL_NUM_ARGS(ex) >= 2) {
                     zval *running = ZEND_CALL_ARG(ex, 2);
@@ -2586,14 +2611,12 @@ static void zt_handle_http(
                 }
                 for (uint32_t i = 0; i < ZTG(multi_http_count); i++) {
                     zt_multi_http_t *e = &ZTG(multi_http)[i];
-                    if (e->mh_handle != mh_h) {
+                    if (e->mh_handle != mh_h || e->has_done_ns) {
                         continue;
-                    }
-                    if (in_pdo_tx) {
-                        e->in_pdo_tx = true;
                     }
                     if (!e->started_exec) {
                         e->started_exec = true;
+                        e->in_pdo_tx = in_pdo_tx;
                         e->start_offset_ns = start_offset_ns;
                         if (!e->caller) {
                             const char *caller_file = "";
@@ -2661,7 +2684,7 @@ static void zt_handle_http(
                 char clean[ZT_MAX_URL_LEN + 1];
                 size_t clen = zt_sanitize_http_url(Z_STRVAL_P(arg), Z_STRLEN_P(arg), clean, sizeof(clean));
                 if (clen > 0) {
-                    zt_record_http_event(ex, clean, clen, start_offset_ns, dur_ns, alloc_bytes);
+                    zt_record_http_event(ex, clean, clen, start_offset_ns, dur_ns, alloc_bytes, in_pdo_tx);
                 }
             }
         }
@@ -2914,9 +2937,10 @@ static void zt_handle_sql(
 
     char *sql_copy = NULL;
     size_t copy_len = sql_len;
+    const char *driver = zt_sql_driver(ex, kind);
     if (ZTG(redact_sql)) {
         size_t redacted_len = 0;
-        char *redacted = zt_redact_sql(sql_str, sql_len, &redacted_len);
+        char *redacted = zt_redact_sql(sql_str, sql_len, driver, &redacted_len);
         if (!redacted) {
             free(caller_name);
             if (Z_TYPE(rv) != IS_UNDEF) zval_ptr_dtor(&rv);
@@ -2960,7 +2984,7 @@ static void zt_handle_sql(
     zt_sql_event_t *ev = &ZTG(sql_events)[ZTG(sql_count)++];
     ev->sql = sql_copy;
     ev->sql_len = copy_len;
-    ev->driver = zt_sql_driver(ex, kind);
+    ev->driver = driver;
     ev->async = kind == ZT_SQL_PG_SEND_QUERY || kind == ZT_SQL_PG_SEND_EXECUTE;
     ev->start_ns = start_offset_ns;
     ev->ns = dur_ns;
@@ -3029,7 +3053,7 @@ static void zendtop_fcall_end(zend_execute_data *execute_data, zval *retval) {
     if (UNEXPECTED(f->sql_kind != ZT_SQL_NONE)) {
         zt_handle_sql(execute_data, retval, f->sql_kind, start_offset_ns, elapsed, incl_alloc);
     } else if (UNEXPECTED(f->http_kind != ZT_HTTP_NONE)) {
-        zt_handle_http(execute_data, retval, f->http_kind, start_offset_ns, elapsed, incl_alloc);
+        zt_handle_http(execute_data, retval, f->http_kind, start_offset_ns, elapsed, incl_alloc, frame->in_pdo_tx);
     } else if (UNEXPECTED(f->tx_kind != ZT_TX_NONE)) {
         zt_update_pdo_tx(execute_data, retval, f->tx_kind);
     } else if (UNEXPECTED(f->is_session_start)) {

@@ -360,6 +360,52 @@ PHP);
         $this->assertSame(2, $prof->totalSql);
     }
 
+    public function testSqliteRedactionHandlesBackslashesAndAmbiguousQuotes(): void
+    {
+        $out = $this->tmpDir().'/literals.ztp';
+        [$code, $stdout, $err] = self::runShell([
+            PHP_BINARY, '-d', 'extension="'.self::extPath().'"', '-d', 'zendtop.redact_sql=1',
+            '-d', 'zendtop.output="'.$out.'"', '-r', <<<'PHP'
+$pdo = new PDO('sqlite::memory:');
+$query = <<<'SQL'
+SELECT 'C:\', 'private@example.test' AS email, 'it''s here' /*! comment */
+SQL;
+echo $pdo->query($query)->fetchColumn(1);
+// SQLite builds may disable double-quoted strings or lack digit separators.
+// Even unsuccessful calls must be redacted.
+$pdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_SILENT);
+$pdo->query('SELECT "private@example.test", 98_765_432, 0x90_FF, 1.23_45e1_2');
+$pdo->query("SELECT 1 AS [user's id], 'private@example.test'");
+PHP,
+        ]);
+        $this->assertSame(0, $code, $err);
+        $this->assertSame('private@example.test', $stdout);
+        $queries = array_map('trim', array_column(ProfileLoader::loadFile($out)->sqlEvents, 'sql'));
+        $this->assertSame(['SELECT ?, ? AS email, ?', 'SELECT ?, ?, ?, ?', "SELECT ? AS [user's id], ?"], $queries);
+    }
+
+    public function testHttpChecksDriverStateAfterImplicitRollback(): void
+    {
+        $out = $this->tmpDir().'/rollback.ztp';
+        [$code, $stdout, $err] = self::runShell([
+            PHP_BINARY, '-d', 'extension="'.self::extPath().'"', '-d', 'zendtop.output="'.$out.'"', '-r', <<<'PHP'
+$pdo = new PDO('sqlite::memory:');
+$pdo->beginTransaction();
+$pdo->exec('CREATE TABLE ids (id INTEGER PRIMARY KEY); INSERT INTO ids VALUES (1)');
+try {
+    $pdo->exec('INSERT OR ROLLBACK INTO ids VALUES (1)');
+} catch (PDOException) {
+}
+echo (int) $pdo->inTransaction();
+@file_get_contents('http://127.0.0.1:'.$argv[1].'/after');
+PHP, '--', (string) self::allocateFreePort(),
+        ]);
+        $this->assertSame(0, $code, $err);
+        $profile = ProfileLoader::loadFile($out);
+        $this->assertCount(1, $profile->httpEvents);
+        $this->assertSame('1' === $stdout, $profile->httpEvents[0]->inPdoTx);
+    }
+
     public function testPdoTransactionHttpOverlapAndObservedWriteChangesInDiffAndHtml(): void
     {
         $srvFile = $this->tmpDir().'/tx_srv.php';

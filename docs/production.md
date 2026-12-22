@@ -17,7 +17,7 @@ zendtop run --summary -- php -r "echo PHP_VERSION, PHP_EOL;"
 zendtop doctor
 ```
 
-Replace `/path/to/zendtop.so` with that path. Keep the output directory outside the web root. Incoming `REQUEST_URI` query strings and outgoing URL credentials/query parameters are stripped at capture time. Set `zendtop.redact_sql=1` to strip SQL string literals, numbers, and comments before writing `.ztp` files (table/column names and file paths still remain).
+Replace `/path/to/zendtop.so` with that path. Keep the output directory outside the web root. Incoming `REQUEST_URI` query strings and outgoing URL credentials/query parameters are stripped at capture time. Use `zendtop.redact_sql=1` to mask SQL literals and comments before writing profiles. Double quotes can denote strings or identifiers, so zendtop masks both outside PostgreSQL. Review files before sharing. Identifiers, URL paths and file paths can still contain private data.
 
 ```sh
 sudo install -m 755 /path/to/zendtop.so /usr/local/lib/zendtop.so
@@ -122,7 +122,7 @@ Active recording includes synchronous JSON serialization and file write during r
 Current capture limitations:
 
 - Asynchronous `pg_send_query`, `pg_send_query_params`, and `pg_send_execute` record dispatch calls (`async: true`) rather than database completion time.
-- Transaction overlap (`[TX  ]`) tracks `PDO::beginTransaction`, `commit`, and `rollBack` per connection. Raw `BEGIN`/`COMMIT` SQL, `mysqli` transactions, and `ext-pgsql` transactions are not tracked yet, and HTTP overlap inside a transaction does not by itself prove database lock contention.
+- `TX` marks an HTTP call that started with a tracked PDO transaction open. For multi handles, zendtop checks on first dispatch. This does not prove a lock wait. Raw transaction SQL, mysqli and ext-pgsql are outside this check. SQLite on PHP before 8.4 can miss implicit rollbacks.
 - Redis (`phpredis`/`Predis`) and cross-request destructor attribution are not instrumented yet.
 
 ## Shared hosting
