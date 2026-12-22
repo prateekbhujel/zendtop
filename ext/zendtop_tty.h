@@ -295,7 +295,7 @@ static bool zt_tty_enter_native(bool inline_mode) {
     if (zt_tty_active) {
         return true;
     }
-    if (!isatty(STDIN_FILENO)) {
+    if (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO)) {
         return false;
     }
     if (tcgetattr(STDIN_FILENO, &zt_orig_termios) != 0) {

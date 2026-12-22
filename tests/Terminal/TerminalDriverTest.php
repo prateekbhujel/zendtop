@@ -1,0 +1,134 @@
+<?php
+
+declare(strict_types=1);
+
+namespace ZendTop\Tests\Terminal;
+
+use ZendTop\Tests\TestCase;
+
+final class TerminalDriverTest extends TestCase
+{
+    public function testCookedWindowsPromptLeavesNextLineIntact(): void
+    {
+        $script = <<<'CODE'
+require 'tests/bootstrap.php';
+$d = new ZendTop\Terminal\WindowsTerminalDriver();
+$d->enter(true);
+$keys = [$d->readKey()];
+$d->leave();
+$d->enter(true);
+for ($i = 0; $i < 5; ++$i) {
+    $keys[] = $d->readKey();
+}
+$d->leave();
+echo json_encode($keys);
+CODE;
+        $out = $this->runWithInput($script, "b\r\nrép\r\n");
+        $this->assertStringContainsString('["b","r","\u00e9","p","enter","\u0003"]', $out);
+    }
+
+    public function testLegacyExtensionKeepsReceiptsAndStdinMode(): void
+    {
+        if ('Windows' === \PHP_OS_FAMILY) {
+            $this->markTestSkipped('POSIX fallback');
+        }
+        $script = <<<'CODE'
+require 'tests/bootstrap.php';
+function zendtop_tty_enter(): bool { echo 'ALT'; return true; }
+function zendtop_tty_leave(): void { echo 'RESTORE'; }
+function zendtop_tty_read_key(int $timeout): string { return 'native'; }
+$d = new ZendTop\Terminal\ZendTopTerminalDriver();
+$d->enter(true);
+$keys = [];
+for ($i = 0; $i < 67; ++$i) {
+    $keys[] = $d->readKey(0.01);
+}
+$d->leave();
+echo json_encode([array_slice($keys, 63), stream_get_meta_data(STDIN)['blocked']]);
+$d->enter();
+echo $d->readKey();
+$d->leave();
+CODE;
+        $out = $this->runWithInput($script, str_repeat('a', 63)."é名😀\e[3~");
+        $this->assertStringContainsString('[["\u00e9","\u540d","\ud83d\ude00","delete"],true]ALTnativeRESTORE', $out);
+        $this->assertSame(1, substr_count($out, 'ALT'));
+    }
+
+    public function testNativeKeyAndDimensionContracts(): void
+    {
+        foreach (['open', 'fromStdio'] as $factory) {
+            $script = <<<'CODE'
+namespace Time {
+    if (!class_exists(Duration::class)) {
+        class Duration {
+            public static function fromMicroseconds(int $us): self { return new self(); }
+        }
+    }
+}
+namespace Io\Terminal {
+    if (class_exists(Terminal::class)) { exit(77); }
+    if (!class_exists(Terminal::class)) {
+        enum Key { case Delete; case ShiftTab; }
+        class Terminal {
+            public static function FACTORY(): self { return new self(); }
+            public function getSize(): object { return (object) ['cols'=>90,'rows'=>30]; }
+            public function getDimensions(): object { return (object) ['columns'=>90,'rows'=>30]; }
+            public function readKey(TIMEOUT $timeout): Key { return Key::DELETE_KEY; }
+        }
+    }
+}
+namespace {
+    require 'tests/bootstrap.php';
+    if (ZendTop\Terminal\NativeTerminalDriver::isAvailable()) {
+        $d = new ZendTop\Terminal\NativeTerminalDriver();
+        echo json_encode([$d->size(), $d->readKey()]);
+    }
+}
+CODE;
+            $core = 'fromStdio' === $factory;
+            [$rc, $out, $err] = self::runShell([PHP_BINARY, '-n', '-r', strtr($script, [
+                'FACTORY' => $factory, 'TIMEOUT' => $core ? '\Time\Duration' : 'float',
+                'DELETE_KEY' => $core ? 'ShiftTab' : 'Delete',
+            ])], [], self::rootDir());
+            if (77 === $rc) {
+                $this->markTestSkipped('Built-in terminal');
+            }
+            $this->assertSame(0, $rc, $err.$out);
+            $this->assertSame([['cols' => 90, 'rows' => 30], $core ? 'backtab' : 'delete'], json_decode($out, true));
+        }
+    }
+
+    public function testNativeInlineModeSkipsRedirectedOutput(): void
+    {
+        if ('Windows' === \PHP_OS_FAMILY || 0 !== self::runShell(['python3', '-c', 'import pty'])[0]) {
+            $this->markTestSkipped('Requires python3 pty');
+        }
+        $py = <<<'PY'
+import pty, subprocess, sys
+master, slave = pty.openpty()
+sys.stdout.buffer.write(subprocess.check_output(sys.argv[1:], stdin=slave))
+PY;
+        [$rc, $out, $err] = self::runShell([
+            'python3', '-c', $py, PHP_BINARY, '-d', 'extension="'.self::extPath().'"',
+            '-r', 'var_export(zendtop_tty_enter(inline: true)); zendtop_tty_leave();',
+        ]);
+        $this->assertSame(0, $rc, $err.$out);
+        $this->assertSame('false', $out);
+    }
+
+    private function runWithInput(string $script, string $input): string
+    {
+        $file = $this->tmpDir().'/input';
+        file_put_contents($file, $input);
+        $proc = proc_open([PHP_BINARY, '-n', '-d', 'disable_functions=shell_exec', '-r', $script], [
+            0 => ['file', $file, 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w'],
+        ], $pipes, self::rootDir());
+        $out = stream_get_contents($pipes[1]);
+        $err = stream_get_contents($pipes[2]);
+        fclose($pipes[1]);
+        fclose($pipes[2]);
+        $this->assertSame(0, proc_close($proc), $out.$err);
+
+        return $out;
+    }
+}

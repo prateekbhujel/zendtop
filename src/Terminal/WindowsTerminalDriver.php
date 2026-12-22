@@ -15,6 +15,7 @@ final class WindowsTerminalDriver implements TerminalDriver
     private ?\FFI $msvcrt = null;
     private ?\FFI $kernel32 = null;
     private int $origOutCp = 0;
+    private string $line = '';
     /** @var array{cols: int, rows: int}|null */
     private ?array $cachedSize = null;
     private float $lastSizeCheck = 0.0;
@@ -67,14 +68,7 @@ final class WindowsTerminalDriver implements TerminalDriver
 
     public function leave(): void
     {
-        if (null === $this->msvcrt) {
-            while ((stream_get_meta_data(\STDIN)['unread_bytes'] ?? 0) > 0) {
-                $next = @fgetc(\STDIN);
-                if (false === $next || ("\r" !== $next && "\n" !== $next)) {
-                    break;
-                }
-            }
-        }
+        $this->line = '';
         fwrite(\STDOUT, $this->altScreen ? "\e[0m\e[?25h\e[?1049l" : "\e[0m\e[?25h");
         fflush(\STDOUT);
         if (null !== $this->kernel32 && $this->origOutCp > 0) {
@@ -108,7 +102,7 @@ final class WindowsTerminalDriver implements TerminalDriver
         }
         $this->lastSizeCheck = $now;
 
-        $out = @shell_exec('mode con 2>NUL');
+        $out = \function_exists('shell_exec') ? @shell_exec('mode con 2>NUL') : null;
         if (\is_string($out)) {
             $parsed = self::parseModeConSize($out);
             if (null !== $parsed) {
@@ -205,15 +199,16 @@ final class WindowsTerminalDriver implements TerminalDriver
             return null;
         }
 
-        $ch = @fgetc(\STDIN);
-        if (false === $ch) {
-            usleep((int) ($timeoutSec * 1_000_000));
-
-            return null;
+        // Cooked input is delivered one line at a time. Leave the next line for the next prompt.
+        if ('' === $this->line) {
+            $line = fgets(\STDIN);
+            if (false === $line) {
+                return "\x03";
+            }
+            $this->line = str_replace("\r\n", "\n", $line);
         }
-        if ("\r" === $ch && (stream_get_meta_data(\STDIN)['unread_bytes'] ?? 0) > 0) {
-            @fgetc(\STDIN);
-        }
+        $ch = preg_match('/^./us', $this->line, $match) ? $match[0] : $this->line[0];
+        $this->line = substr($this->line, \strlen($ch));
 
         return match ($ch) {
             "\r", "\n" => 'enter',
