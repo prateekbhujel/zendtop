@@ -2028,12 +2028,20 @@ static zend_long zt_get_curlopt_url(void) {
 }
 
 /* On return from an internal first-class callable, This can hold the closure. */
-static zval *zt_sql_receiver(zend_execute_data *ex) {
+static zend_object *zt_sql_receiver(zend_execute_data *ex) {
     zval *obj = &ex->This;
-    if (Z_TYPE_P(obj) == IS_OBJECT && Z_OBJCE_P(obj) == zend_ce_closure) {
-        obj = zend_get_closure_this_ptr(obj);
+    if (Z_TYPE_P(obj) != IS_OBJECT) {
+        return NULL;
     }
-    return obj && Z_TYPE_P(obj) == IS_OBJECT ? obj : NULL;
+    if (Z_OBJCE_P(obj) == zend_ce_closure) {
+#if PHP_VERSION_ID >= 80600
+        return zend_get_closure_this_ptr(Z_OBJ_P(obj));
+#else
+        zval *bound = zend_get_closure_this_ptr(obj);
+        return bound && Z_TYPE_P(bound) == IS_OBJECT ? Z_OBJ_P(bound) : NULL;
+#endif
+    }
+    return Z_OBJ_P(obj);
 }
 
 static bool zt_has_open_pdo_tx(void) {
@@ -2062,11 +2070,10 @@ static void zt_update_pdo_tx(zend_execute_data *ex, zval *retval, zt_tx_kind kin
     if (!retval || Z_TYPE_P(retval) != IS_TRUE) {
         return;
     }
-    zval *conn = zt_sql_receiver(ex);
-    if (!conn) {
+    zend_object *obj = zt_sql_receiver(ex);
+    if (!obj) {
         return;
     }
-    zend_object *obj = Z_OBJ_P(conn);
     if (kind == ZT_TX_PDO_BEGIN) {
         if (!ZTG(pdo_tx_conns)) {
             ZTG(pdo_tx_conns) = zend_new_array(4);
@@ -2663,9 +2670,11 @@ static const char *zt_sql_driver(zend_execute_data *ex, zt_sql_kind kind) {
     if (kind == ZT_SQL_PDO_QUERY || kind == ZT_SQL_PDO_EXEC || kind == ZT_SQL_STMT_EXEC) {
 #ifdef ZT_HAVE_PDO_HEADERS
         /* Inline PDO accessors only. Do not load PDO or call back into PHP. */
-        zval *obj = zt_sql_receiver(ex);
+        zend_object *obj = zt_sql_receiver(ex);
         if (obj) {
-            pdo_dbh_t *dbh = kind == ZT_SQL_STMT_EXEC ? Z_PDO_STMT_P(obj)->dbh : Z_PDO_DBH_P(obj);
+            pdo_dbh_t *dbh = kind == ZT_SQL_STMT_EXEC
+                ? php_pdo_stmt_fetch_object(obj)->dbh
+                : php_pdo_dbh_fetch_inner(obj);
             if (dbh && dbh->driver) {
                 const char *name = dbh->driver->driver_name;
                 if (strcmp(name, "sqlite") == 0) return "sqlite";
@@ -2741,11 +2750,11 @@ static void zt_update_statement(zend_execute_data *ex, zval *retval, zt_sql_kind
         return;
     }
     if (kind == ZT_SQL_MYSQLI_STMT_PREP_METHOD) {
-        zval *stmt = zt_sql_receiver(ex);
+        zend_object *stmt = zt_sql_receiver(ex);
         if (stmt && retval && Z_TYPE_P(retval) == IS_TRUE && ZEND_CALL_NUM_ARGS(ex) >= 1) {
             zval *arg = ZEND_CALL_ARG(ex, 1);
             if (Z_TYPE_P(arg) == IS_STRING && Z_STRLEN_P(arg) > 0) {
-                zt_handle_map_put(&ZTG(stmt_map), Z_OBJ_HANDLE_P(stmt), Z_STRVAL_P(arg), Z_STRLEN_P(arg), ZT_MAX_SQL_LEN);
+                zt_handle_map_put(&ZTG(stmt_map), stmt->handle, Z_STRVAL_P(arg), Z_STRLEN_P(arg), ZT_MAX_SQL_LEN);
             }
         }
         return;
@@ -2770,9 +2779,9 @@ static void zt_update_statement(zend_execute_data *ex, zval *retval, zt_sql_kind
         return;
     }
     if (kind == ZT_SQL_MYSQLI_STMT_CLOSE_METHOD) {
-        zval *stmt = zt_sql_receiver(ex);
+        zend_object *stmt = zt_sql_receiver(ex);
         if (stmt) {
-            zt_handle_map_del(&ZTG(stmt_map), Z_OBJ_HANDLE_P(stmt));
+            zt_handle_map_del(&ZTG(stmt_map), stmt->handle);
         }
         return;
     }
@@ -2852,9 +2861,8 @@ static void zt_handle_sql(
         sql_str = Z_STRVAL_P(query);
         sql_len = Z_STRLEN_P(query);
     } else if (kind == ZT_SQL_STMT_EXEC) {
-        zval *stmt = zt_sql_receiver(ex);
-        if (stmt) {
-            zend_object *obj = Z_OBJ_P(stmt);
+        zend_object *obj = zt_sql_receiver(ex);
+        if (obj) {
             zval *prop = zend_read_property(obj->ce, obj, "queryString", sizeof("queryString") - 1, 1, &rv);
             if (prop && Z_TYPE_P(prop) == IS_STRING) {
                 sql_str = Z_STRVAL_P(prop);
@@ -2862,9 +2870,9 @@ static void zt_handle_sql(
             }
         }
     } else if (kind == ZT_SQL_MYSQLI_STMT_EXEC_METHOD) {
-        zval *stmt = zt_sql_receiver(ex);
+        zend_object *stmt = zt_sql_receiver(ex);
         if (stmt) {
-            zt_handle_map_get(&ZTG(stmt_map), Z_OBJ_HANDLE_P(stmt), &sql_str, &sql_len);
+            zt_handle_map_get(&ZTG(stmt_map), stmt->handle, &sql_str, &sql_len);
         }
     } else if (kind == ZT_SQL_MYSQLI_STMT_EXEC_FUNC) {
         if (ZEND_CALL_NUM_ARGS(ex) >= 1) {
