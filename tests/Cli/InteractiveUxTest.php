@@ -15,7 +15,7 @@ use ZendTop\Tui\ChoiceOption;
 
 final class InteractiveUxTest extends TestCase
 {
-    public function testChoiceMenuHotkeysNavigationWrapAndStrictLayout(): void
+    public function testChoiceMenuHotkeysNavigationWrapAndInlineLayout(): void
     {
         $options = [
             new ChoiceOption('A', 'Standard check', 'Fail on SQL N+1 or HTTP loops', 'std'),
@@ -60,19 +60,20 @@ final class InteractiveUxTest extends TestCase
             $this->assertNull($cancel['option']);
         }
 
-        // Strict fit across standard 80x22 and compact 50x12 viewports
+        // Inline rounded box fits cleanly within terminal width on both 80x22 and 50x12
         foreach ([[80, 22], [50, 12]] as [$cols, $rows]) {
             $frame = $menu->renderFrame($cols, $rows, 1);
             $lines = explode("\r\n", $frame);
-            $this->assertCount($rows, $lines);
+            $this->assertSame(\count($options) + 3, \count($lines));
             foreach ($lines as $line) {
-                $this->assertSame($cols, Format::strLen(Ansi::strip($line)));
+                $this->assertTrue(Format::strLen(Ansi::strip($line)) <= $cols);
             }
             $plain = Ansi::strip($frame);
+            $this->assertStringContainsString('╭', $plain);
+            $this->assertStringContainsString('╰', $plain);
             $this->assertStringContainsString('[A]', $plain);
             $this->assertStringContainsString('[B]', $plain);
             $this->assertStringContainsString('[C]', $plain);
-            $this->assertStringContainsString('A-C select', $plain);
         }
 
         // Direct hotkey J/Q takes precedence over j/q navigation/cancel aliases
@@ -84,40 +85,78 @@ final class InteractiveUxTest extends TestCase
         $this->assertSame('quick', $jqMenu->handleKey('q', 0)['option']?->value);
     }
 
-    public function testChoiceMenuPickLifecycleHandlesResizeAndAlwaysLeavesTerminal(): void
+    public function testInlineMultiselectAndTextInputWithDidYouMeanCompletion(): void
     {
-        $driver = new class(['resize', 'down', 'b']) implements TerminalDriver {
-            public int $entered = 0;
-            public int $left = 0;
-            public int $writes = 0;
-            private int $idx = 0;
+        $scripted = static function (array $keys): TerminalDriver {
+            return new class($keys) implements TerminalDriver {
+                public bool $enteredInline = false;
+                public int $left = 0;
+                public string $output = '';
+                private int $idx = 0;
 
-            /** @param list<string> $keys */
-            public function __construct(private readonly array $keys) {}
+                /** @param list<string> $keys */
+                public function __construct(private readonly array $keys) {}
 
-            public function backendName(): string { return 'scripted'; }
-            public function enter(): void { $this->entered++; }
-            public function leave(): void { $this->left++; }
-            public function size(): array { return ['cols' => 80, 'rows' => 22]; }
-            public function supportsTrueColor(): bool { return true; }
-            public function write(string $data): void { $this->writes++; }
-            public function setTitle(string $title): void {}
-            public function readKey(float $timeoutSec = 0.05): ?string
-            {
-                return $this->keys[$this->idx++] ?? 'escape';
-            }
+                public function backendName(): string { return 'scripted'; }
+                public function enter(bool $inline = false): void { $this->enteredInline = $inline; }
+                public function leave(): void { $this->left++; }
+                public function size(): array { return ['cols' => 80, 'rows' => 22]; }
+                public function supportsTrueColor(): bool { return true; }
+                public function write(string $data): void { $this->output .= $data; }
+                public function setTitle(string $title): void {}
+                public function readKey(float $timeoutSec = 0.05): ?string
+                {
+                    return $this->keys[$this->idx++] ?? 'escape';
+                }
+            };
         };
 
+        // 1. Inline select uses inline mode and collapses to a receipt
+        $drv1 = $scripted(['resize', 'down', 'b']);
         $menu = new ChoiceMenu('Title', 'Pick one', [
             new ChoiceOption('A', 'First', 'Option A', 'first'),
             new ChoiceOption('B', 'Second', 'Option B', 'second'),
         ]);
-
-        $picked = $menu->pick($driver);
+        $picked = $menu->pick($drv1);
         $this->assertSame('second', $picked?->value);
-        $this->assertSame(1, $driver->entered);
-        $this->assertSame(1, $driver->left);
-        $this->assertGreaterThanOrEqual(3, $driver->writes);
+        $this->assertTrue($drv1->enteredInline);
+        $this->assertSame(1, $drv1->left);
+        $this->assertStringContainsString('✓ Pick one', Ansi::strip($drv1->output));
+
+        // 2. Inline multi-select checkboxes toggle with Space & letter hotkeys and confirm with Enter
+        $drv2 = $scripted(['c', 'down', ' ', 'enter']);
+        $multi = new ChoiceMenu('pr.ztp', 'Which checks?', [
+            new ChoiceOption('A', 'N+1', '', 'n1'),
+            new ChoiceOption('B', 'HTTP loops', '', 'http'),
+            new ChoiceOption('C', 'Max SQL', '', 'sql'),
+        ]);
+        $chosen = $multi->pickMany($drv2, [0, 1]);
+        $this->assertNotNull($chosen);
+        // Starts with [0,1], 'c' toggles [2] on (cursor=2), 'down' wraps to 0, ' ' toggles [0] off -> [1, 2]
+        $this->assertSame(['http', 'sql'], array_map(static fn (ChoiceOption $o): string => (string) $o->value, $chosen));
+        $this->assertTrue($drv2->enteredInline);
+        $this->assertSame(1, $drv2->left);
+        $this->assertStringContainsString('[✓]', Ansi::strip($drv2->output));
+
+        // 3. Inline text input supports typing, backspace, cursor editing, and "Did you mean?" Tab completion
+        $this->assertSame('report.php', ChoiceMenu::findSuggestion('rep', ['artisan', 'report.php']));
+        $this->assertSame('report.php', ChoiceMenu::findSuggestion('reprot.php', ['artisan', 'report.php']));
+        $this->assertNull(ChoiceMenu::findSuggestion('report.php', ['report.php']));
+
+        $drv3 = $scripted(['r', 'e', 'p', 'x', 'backspace', 'tab', 'enter']);
+        $typed = ChoiceMenu::text($drv3, 'Which PHP script?', 'report.php', '', ['artisan', 'report.php']);
+        $this->assertSame('report.php', $typed);
+        $this->assertTrue($drv3->enteredInline);
+        $this->assertSame(1, $drv3->left);
+        $plain3 = Ansi::strip($drv3->output);
+        $this->assertStringContainsString('Did you mean: report.php', $plain3);
+        $this->assertStringContainsString('✓ Which PHP script?', $plain3);
+
+        // Command typo suggestions
+        $this->assertSame('check', Application::suggestCommand('chek'));
+        $this->assertSame('serve', Application::suggestCommand('serv'));
+        $this->assertSame('doctor', Application::suggestCommand('doctr'));
+        $this->assertNull(Application::suggestCommand('completely-unrelated'));
     }
 
     public function testConfigLoaderAllowsZeroFlagCheckAndRejectsInvalidConfigs(): void
@@ -144,7 +183,6 @@ final class InteractiveUxTest extends TestCase
             'sql' => $n1Rows,
         ], \JSON_THROW_ON_ERROR));
 
-        // Write starter zendtop.json and run `zendtop check` with ZERO flags!
         $cfgPath = $dir.'/zendtop.json';
         ConfigLoader::writeStarter(
             $cfgPath,
@@ -152,7 +190,6 @@ final class InteractiveUxTest extends TestCase
             ['no_new_n1' => true, 'max_sql_delta' => '0'],
         );
 
-        // Preserves existing check section if writeStarter is called again
         ConfigLoader::writeStarter($cfgPath, ['no_n1' => false], ['no_new_n1' => true]);
         $reloaded = ConfigLoader::loadRulesFromCwd(false, $dir);
         $this->assertSame(10, $reloaded['max_sql'] ?? null);
@@ -161,7 +198,6 @@ final class InteractiveUxTest extends TestCase
         try {
             chdir($dir);
 
-            // Single-profile check with ZERO flags passes on clean profile, fails on N+1 profile
             [$rcOk, $outOk] = self::runShell([PHP_BINARY, self::binPath(), 'check', 'ok.ztp']);
             $this->assertSame(0, $rcOk, $outOk);
             $this->assertStringContainsString('[PASS] SQL N+1', $outOk);
@@ -170,23 +206,19 @@ final class InteractiveUxTest extends TestCase
             $this->assertSame(1, $rcFail, $outFail);
             $this->assertStringContainsString('[FAIL] SQL N+1', $outFail);
 
-            // Two-profile compare check with ZERO flags catches regression
             [$rcCmp, $outCmp] = self::runShell([PHP_BINARY, self::binPath(), 'check', 'ok.ztp', 'n1.ztp']);
             $this->assertSame(1, $rcCmp, $outCmp);
             $this->assertStringContainsString('[FAIL] SQL N+1 delta', $outCmp);
             $this->assertStringContainsString('[FAIL] SQL queries delta', $outCmp);
 
-            // Explicit CLI flag overrides zendtop.json
             [$rcOverride, $outOverride] = self::runShell([PHP_BINARY, self::binPath(), 'check', 'n1.ztp', '--max-sql=10']);
             $this->assertSame(0, $rcOverride, $outOverride);
 
-            // Invalid/unknown rule key exits 2 with clear message
             file_put_contents($cfgPath, '{"check":{"unknown_rule":true}}');
             [$rcBad, , $errBad] = self::runShell([PHP_BINARY, self::binPath(), 'check', 'ok.ztp']);
             $this->assertSame(2, $rcBad);
             $this->assertStringContainsString('Unknown rule', $errBad);
 
-            // Compare section without baseline rule exits 2
             file_put_contents($cfgPath, '{"compare":{"no_n1":true}}');
             [$rcNoBase, , $errNoBase] = self::runShell([PHP_BINARY, self::binPath(), 'check', 'ok.ztp', 'n1.ztp']);
             $this->assertSame(2, $rcNoBase);
@@ -222,7 +254,7 @@ final class InteractiveUxTest extends TestCase
         );
     }
 
-    public function testInteractivePtyLauncherAndCheckPresetMenu(): void
+    public function testInteractivePtyInlinePromptsMultiselectTextCompletionAndDidYouMean(): void
     {
         if ('Windows' === \PHP_OS_FAMILY) {
             $this->markTestSkipped('POSIX PTY test');
@@ -240,21 +272,24 @@ final class InteractiveUxTest extends TestCase
             'meta' => ['script' => 'clean.php', 'wall_ns' => 5_000_000, 'peak_mem_bytes' => 1_000_000, 'total_sql' => 1],
             'sql' => [['sql' => 'SELECT 1', 'ns' => 1000, 'caller' => 'run', 'file' => 'clean.php', 'line' => 3]],
         ], \JSON_THROW_ON_ERROR));
+        file_put_contents($dir.'/report.php', '<?php echo "REPORT_OK\n";');
 
         $py = <<<'PY'
-import os, pty, select, subprocess, sys, time
+import json, os, pty, select, subprocess, sys, time
 
-cmd = sys.argv[2:]
-send_key = sys.argv[1].encode()
+steps = json.loads(sys.argv[1])
+cwd = sys.argv[2]
+cmd = sys.argv[3:]
 master, slave = pty.openpty()
 env = os.environ.copy()
 env['TERM'] = 'xterm-256color'
-proc = subprocess.Popen(cmd, stdin=slave, stdout=slave, stderr=slave, env=env, close_fds=True)
+proc = subprocess.Popen(cmd, stdin=slave, stdout=slave, stderr=slave, cwd=cwd, env=env, close_fds=True)
 os.close(slave)
 
 buf = bytearray()
-sent = False
-deadline = time.time() + 8.0
+step_idx = 0
+cursor_pos = 0
+deadline = time.time() + 10.0
 while time.time() < deadline:
     r, _, _ = select.select([master], [], [], 0.1)
     if r:
@@ -265,11 +300,14 @@ while time.time() < deadline:
         if not chunk:
             break
         buf.extend(chunk)
-        if not sent and (b'[A]' in buf):
-            os.write(master, send_key)
-            sent = True
+        if step_idx < len(steps):
+            wait_str, send_str = steps[step_idx]
+            if wait_str.encode() in buf[cursor_pos:]:
+                cursor_pos = len(buf)
+                time.sleep(0.04)
+                os.write(master, send_str.encode())
+                step_idx += 1
     if proc.poll() is not None:
-        # drain remaining output
         while True:
             r2, _, _ = select.select([master], [], [], 0.05)
             if not r2:
@@ -289,26 +327,53 @@ sys.stdout.buffer.write(buf)
 sys.exit(rc)
 PY;
 
-        // 1. Bare `zendtop` in a real PTY renders the A/B menu and pressing 'h' prints full help
+        // 1. Bare `zendtop` opens inline (no alternate screen wipe), pressing 'h' collapses to receipt and prints full help
         [$rcHome, $outHome] = self::runShell([
-            'python3', '-c', $py, 'h',
+            'python3', '-c', $py, json_encode([['[A]', 'h']]), $dir,
             PHP_BINARY, '-d', 'extension="'.self::extPath().'"', self::binPath(),
         ]);
         $this->assertSame(0, $rcHome, Ansi::strip($outHome));
+        $this->assertStringNotContainsString("\e[?1049h", $outHome);
         $plainHome = Ansi::strip($outHome);
         $this->assertStringContainsString('What do you want to do?', $plainHome);
-        $this->assertStringContainsString('Profile a local web app', $plainHome);
+        $this->assertStringContainsString('✓ What do you want to do?', $plainHome);
         $this->assertStringContainsString('zendtop doctor', $plainHome);
 
-        // 2. `zendtop check clean.ztp` (no flags) in a real PTY shows A/B preset menu; pressing 'a' runs Standard check and passes
+        // 2. `zendtop check clean.ztp` opens inline multiselect checkboxes; 'c' toggles Max 30 SQL, Enter runs check
         [$rcCheck, $outCheck] = self::runShell([
-            'python3', '-c', $py, 'a',
+            'python3', '-c', $py, json_encode([['Max 30 SQL', "c\r"]]), $dir,
             PHP_BINARY, '-d', 'extension="'.self::extPath().'"', self::binPath(), 'check', $prof,
         ]);
         $this->assertSame(0, $rcCheck, Ansi::strip($outCheck));
         $plainCheck = Ansi::strip($outCheck);
-        $this->assertStringContainsString('Standard check', $plainCheck);
-        $this->assertStringContainsString('[PASS] SQL N+1', $plainCheck);
-        $this->assertStringContainsString('CLI equivalent:', $plainCheck);
+        $this->assertStringContainsString('[✓] Fail on SQL N+1 queries', $plainCheck);
+        $this->assertStringContainsString('[PASS] SQL queries', $plainCheck);
+        $this->assertStringContainsString('--max-sql=30', $plainCheck);
+
+        // 3. Typo `zendtop chek clean.ztp --no-n1` asks "Did you mean check?", pressing 'y' runs it
+        [$rcTypo, $outTypo] = self::runShell([
+            'python3', '-c', $py, json_encode([['Did you mean "check"?', 'y']]), $dir,
+            PHP_BINARY, '-d', 'extension="'.self::extPath().'"', self::binPath(), 'chek', $prof, '--no-n1',
+        ]);
+        $this->assertSame(0, $rcTypo, Ansi::strip($outTypo));
+        $this->assertStringContainsString('[PASS] SQL N+1', Ansi::strip($outTypo));
+
+        // 4. Guided Laravel-style `zendtop run`: press 't' (type script), type 'rep' + Tab (completes report.php) + Enter, 'b' (save), Enter (default report.ztp)
+        [$rcRun, $outRun] = self::runShell([
+            'python3', '-c', $py,
+            json_encode([
+                ['Type a script', 't'],
+                ['report.php or php artisan test', "rep\t\r"],
+                ['Summary + save', 'b'],
+                ['Save profile as', "\r"],
+            ]),
+            $dir,
+            PHP_BINARY, self::binPath(), 'run',
+        ]);
+        $this->assertSame(0, $rcRun, Ansi::strip($outRun));
+        $plainRun = Ansi::strip($outRun);
+        $this->assertStringContainsString('Did you mean: report.php', $plainRun);
+        $this->assertStringContainsString('zendtop summary', $plainRun);
+        $this->assertFileExists($dir.'/report.ztp');
     }
 }

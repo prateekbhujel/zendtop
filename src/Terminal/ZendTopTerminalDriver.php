@@ -26,10 +26,15 @@ final class ZendTopTerminalDriver implements TerminalDriver
         return 'Windows' === \PHP_OS_FAMILY ? 'zendtop-win32' : 'zendtop-tty';
     }
 
-    public function enter(): void
+    private bool $altScreen = true;
+
+    public function enter(bool $inline = false): void
     {
-        if (!\zendtop_tty_enter()) {
-            fwrite(\STDOUT, "\e[?1049h\e[?25l\e[2J\e[H");
+        $this->altScreen = !$inline;
+        $supportsInline = (new \ReflectionFunction('zendtop_tty_enter'))->getNumberOfParameters() >= 1;
+        $ok = $supportsInline ? \zendtop_tty_enter($inline) : \zendtop_tty_enter();
+        if (!$ok) {
+            fwrite(\STDOUT, $inline ? "\e[?25l" : "\e[?1049h\e[?25l\e[2J\e[H");
             fflush(\STDOUT);
         }
     }
@@ -37,6 +42,10 @@ final class ZendTopTerminalDriver implements TerminalDriver
     public function leave(): void
     {
         \zendtop_tty_leave();
+        if (!$this->altScreen) {
+            fwrite(\STDOUT, "\e[0m\e[?25h");
+            fflush(\STDOUT);
+        }
     }
 
     public function size(): array

@@ -20,8 +20,11 @@ final class PosixTerminalDriver implements TerminalDriver
         return 'posix-tty';
     }
 
-    public function enter(): void
+    private bool $altScreen = true;
+
+    public function enter(bool $inline = false): void
     {
+        $this->altScreen = !$inline;
         $saved = @shell_exec('stty -g <&0 2>/dev/null');
         if (\is_string($saved) && '' !== trim($saved)) {
             $this->sttyTarget = '<&0';
@@ -38,13 +41,13 @@ final class PosixTerminalDriver implements TerminalDriver
             @shell_exec('stty -icanon -echo -isig min 0 time 0 '.$this->sttyTarget.' 2>/dev/null');
         }
         stream_set_blocking(\STDIN, false);
-        fwrite(\STDOUT, "\e[?1049h\e[?25l\e[2J\e[H");
+        fwrite(\STDOUT, $inline ? "\e[?25l" : "\e[?1049h\e[?25l\e[2J\e[H");
         fflush(\STDOUT);
     }
 
     public function leave(): void
     {
-        fwrite(\STDOUT, "\e[0m\e[?25h\e[?1049l");
+        fwrite(\STDOUT, $this->altScreen ? "\e[0m\e[?25h\e[?1049l" : "\e[0m\e[?25h");
         fflush(\STDOUT);
         if (null !== $this->savedStty) {
             @shell_exec('stty '.escapeshellarg($this->savedStty).' '.$this->sttyTarget.' 2>/dev/null');

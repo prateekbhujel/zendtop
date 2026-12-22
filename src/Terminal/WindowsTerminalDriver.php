@@ -46,8 +46,11 @@ final class WindowsTerminalDriver implements TerminalDriver
         return null !== $this->msvcrt ? 'windows-con (ffi)' : 'windows-con';
     }
 
-    public function enter(): void
+    private bool $altScreen = true;
+
+    public function enter(bool $inline = false): void
     {
+        $this->altScreen = !$inline;
         if (\function_exists('sapi_windows_vt100_support')) {
             @sapi_windows_vt100_support(\STDOUT, true);
         }
@@ -58,13 +61,21 @@ final class WindowsTerminalDriver implements TerminalDriver
             } catch (\Throwable) {
             }
         }
-        fwrite(\STDOUT, "\e[?1049h\e[?25l\e[2J\e[H");
+        fwrite(\STDOUT, $inline ? "\e[?25l" : "\e[?1049h\e[?25l\e[2J\e[H");
         fflush(\STDOUT);
     }
 
     public function leave(): void
     {
-        fwrite(\STDOUT, "\e[0m\e[?25h\e[?1049l");
+        if (null === $this->msvcrt) {
+            while ((stream_get_meta_data(\STDIN)['unread_bytes'] ?? 0) > 0) {
+                $next = @fgetc(\STDIN);
+                if (false === $next || ("\r" !== $next && "\n" !== $next)) {
+                    break;
+                }
+            }
+        }
+        fwrite(\STDOUT, $this->altScreen ? "\e[0m\e[?25h\e[?1049l" : "\e[0m\e[?25h");
         fflush(\STDOUT);
         if (null !== $this->kernel32 && $this->origOutCp > 0) {
             try {
@@ -199,6 +210,9 @@ final class WindowsTerminalDriver implements TerminalDriver
             usleep((int) ($timeoutSec * 1_000_000));
 
             return null;
+        }
+        if ("\r" === $ch && (stream_get_meta_data(\STDIN)['unread_bytes'] ?? 0) > 0) {
+            @fgetc(\STDIN);
         }
 
         return match ($ch) {

@@ -29,19 +29,22 @@ final class NativeTerminalDriver implements TerminalDriver
         return 'ext-terminal';
     }
 
-    public function enter(): void
+    private bool $altScreen = true;
+
+    public function enter(bool $inline = false): void
     {
+        $this->altScreen = !$inline;
         $this->term->enableAnsi();
         $mode = $this->term->enableRawMode();
         if ($mode instanceof ModeToken) {
             $this->mode = $mode;
         }
-        $this->term->write("\e[?1049h\e[?25l\e[2J\e[H");
+        $this->term->write($inline ? "\e[?25l" : "\e[?1049h\e[?25l\e[2J\e[H");
     }
 
     public function leave(): void
     {
-        $this->term->write("\e[0m\e[?25h\e[?1049l");
+        $this->term->write($this->altScreen ? "\e[0m\e[?25h\e[?1049l" : "\e[0m\e[?25h");
         if (null !== $this->mode) {
             $this->term->restoreMode($this->mode);
             $this->mode = null;
