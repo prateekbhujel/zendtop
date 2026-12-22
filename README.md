@@ -19,7 +19,7 @@ composer require --dev prateekbhujel/zendtop
 
 Open [127.0.0.1:8000](http://127.0.0.1:8000). Press `Enter` on a request, `2` for the flamegraph or `3` for SQL and HTTP. Press `q` to go back.
 
-For a script, use `./vendor/bin/zendtop run report.php`.
+For a script, use `./vendor/bin/zendtop run report.php`, or run bare `./vendor/bin/zendtop` in a terminal to pick from an interactive A/B menu without typing flags.
 
 [Windows and standalone install](docs/getting-started.md) · [Keyboard shortcuts](docs/workflows.md#keys) · [PHP-FPM](docs/production.md) · [CI/CD](docs/ci.md)
 

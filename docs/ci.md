@@ -31,6 +31,33 @@ Available flags:
 
 Passing two profile files requires at least one baseline flag, and you can combine absolute budgets with baseline rules (for example `--no-n1 --max-sql-delta=0`). To check multiple profiles independently, run `zendtop check` on each file.
 
+## Zero-flag config (`zendtop.json`)
+
+To avoid repeating flags in CI or locally, commit a `zendtop.json` in your project root (or press `C`/`D` in `zendtop check` when running in a terminal to generate one):
+
+```json
+{
+  "check": {
+    "no_n1": true,
+    "no_http_loops": true,
+    "max_sql": 30,
+    "max_mem": "64M"
+  },
+  "compare": {
+    "no_new_n1": true,
+    "no_new_http_loops": true,
+    "max_sql_delta": "0"
+  }
+}
+```
+
+Then CI runs without budget flags (explicit CLI flags override `zendtop.json`):
+
+```sh
+zendtop check pr.ztp
+zendtop check main.ztp pr.ztp --markdown
+```
+
 ## GitHub Actions
 
 ```yaml

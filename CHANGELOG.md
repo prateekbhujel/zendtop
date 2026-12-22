@@ -14,6 +14,7 @@ All notable changes to `zendtop` are documented in this file.
 - Tracked PDO transactions (`PDO::beginTransaction`, `commit`, `rollBack`) to flag external HTTP calls inside open transactions (`TX`) and added changed SQL writes (`INSERT`/`UPDATE`/`DELETE`) plus transaction-HTTP counts to `zendtop diff` (TUI, Markdown, and HTML).
 - Added `zendtop.redact_sql` (`PHP_INI_SYSTEM`) to strip SQL literals and comments at capture time and stripped query strings/fragments from captured `http_uri` values.
 - Hardened CLI and TUI UX: exit `2` on unknown commands, preserve explicit `/path/to/php` executables, verify extension loadability in `zendtop doctor`, fail `zendtop bench` on non-zero child exits, discard `/favicon.ico` noise in `zendtop serve`, preserve selection and distinguish same-second requests in `WatchApp`, and export diff reports to distinct timestamped HTML files.
+- Added interactive A/B terminal menus for bare `zendtop`, `zendtop check` without flags, and missing file prompts on `run`/`view`/`diff`, plus optional `zendtop.json` config so `zendtop check` runs with zero flags locally and in CI.
 
 ## [0.2.4] - 2026-12-20
 

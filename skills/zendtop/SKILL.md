@@ -35,7 +35,7 @@ On a fresh install, run `$ZT run --summary -- php -r "echo PHP_VERSION, PHP_EOL;
 | User wants to browse their own web app interactively | Tell the user to run `zendtop serve` in their terminal |
 | Saved `.ztp` file from a server or teammate | `$ZT view --summary <file.ztp>` |
 | Verify a fix with exact numbers | Capture `/tmp/zt-after.ztp`, then run `$ZT diff --markdown /tmp/zt-before.ztp /tmp/zt-after.ztp` |
-| Gate CI builds on N+1s or SQL/HTTP/RAM budgets | `$ZT check [base.ztp] pr.ztp --no-n1 --max-sql=30 --max-mem=64M --markdown` |
+| Gate CI builds on N+1s or SQL/HTTP/RAM budgets | `$ZT check [base.ztp] pr.ztp` (reads `zendtop.json`) or `--no-n1 --max-sql=30 --max-mem=64M --markdown` |
 | Production VPS / PHP-FPM request | Configure `zendtop.output_dir` with `zendtop.trigger=<secret>` (or bounded `sample_rate`/`min_wall_ms`/`max_nodes`/`max_files`) and inspect via `$ZT view --summary` or `zendtop watch` (see Section 5) |
 
 ## 3. Standard fix-and-verify loop (low token budget)

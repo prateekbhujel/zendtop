@@ -21,6 +21,8 @@ use ZendTop\Terminal\WindowsTerminalDriver;
 use ZendTop\Terminal\ZendTopTerminalDriver;
 use ZendTop\Tui\App;
 use ZendTop\Tui\AppState;
+use ZendTop\Tui\ChoiceMenu;
+use ZendTop\Tui\ChoiceOption;
 use ZendTop\Tui\WatchApp;
 
 final class Application
@@ -37,7 +39,8 @@ final class Application
     /** @param list<string> $argv */
     public function run(array $argv): int
     {
-        $cmd = $argv[1] ?? 'help';
+        $hasCmd = isset($argv[1]);
+        $cmd = $argv[1] ?? '';
         $args = \array_slice($argv, 2);
 
         if ($this->shouldReexecForNativeTty($cmd, $args)) {
@@ -62,6 +65,7 @@ final class Application
         }
 
         return match ($cmd) {
+            '' => $this->isInteractiveTty() ? $this->cmdInteractiveHome() : $this->cmdHelp(false),
             'run' => $this->cmdRun($args),
             'serve' => $this->cmdServe($args),
             'watch' => $this->cmdWatch($args),
@@ -73,7 +77,7 @@ final class Application
             'build' => $this->cmdBuild(),
             'doctor' => $this->cmdDoctor(),
             '-v', '--version', 'version' => $this->cmdVersion(),
-            'help', '-h', '--help' => $this->cmdHelp(isset($argv[1])),
+            'help', '-h', '--help' => $this->cmdHelp($hasCmd),
             default => $this->cmdUnknown($cmd),
         };
     }
@@ -154,6 +158,15 @@ final class Application
         }
 
         $internalsSpec = implode(',', $extraInternals);
+
+        if ([] === $cmdTokens && null === $outPath && null === $htmlPath && $this->isInteractiveTty()) {
+            $picked = $this->pickInteractiveRunArgs();
+            if (null === $picked) {
+                return 0;
+            }
+
+            return $this->cmdRun($picked);
+        }
 
         if ([] === $cmdTokens || '' === $outPath || '' === $htmlPath) {
             fwrite(\STDERR, "Usage: zendtop run [--out=file.ztp] [--summary] [--html=flame.html] -- php <script.php> [args...]\n");
@@ -575,9 +588,16 @@ final class Application
         }
 
         if (null === $path) {
-            fwrite(\STDERR, "Usage: zendtop view <profile.ztp> [--tab=overview|flame|sql] [--summary]\n");
+            if ($this->isInteractiveTty()) {
+                $path = $this->pickInteractiveZtpFile('Open a profile');
+                if (null === $path) {
+                    return 0;
+                }
+            } else {
+                fwrite(\STDERR, "Usage: zendtop view <profile.ztp> [--tab=overview|flame|sql] [--summary]\n");
 
-            return 2;
+                return 2;
+            }
         }
 
         $profile = ProfileLoader::loadFile($path);
@@ -607,9 +627,24 @@ final class Application
         }
 
         if (\count($files) < 2) {
-            fwrite(\STDERR, "Usage: zendtop diff <before.ztp> <after.ztp> [--markdown]\n");
+            if ($this->isInteractiveTty()) {
+                if (0 === \count($files)) {
+                    $first = $this->pickInteractiveZtpFile('Compare profiles (1/2: pick before)');
+                    if (null === $first) {
+                        return 0;
+                    }
+                    $files[] = $first;
+                }
+                $second = $this->pickInteractiveZtpFile('Compare profiles (2/2: pick after)', $files[0]);
+                if (null === $second) {
+                    return 0;
+                }
+                $files[] = $second;
+            } else {
+                fwrite(\STDERR, "Usage: zendtop diff <before.ztp> <after.ztp> [--markdown]\n");
 
-            return 2;
+                return 2;
+            }
         }
 
         $before = ProfileLoader::loadFile($files[0]);
@@ -803,15 +838,73 @@ TEXT;
             $files[] = $a;
         }
 
+        if (0 === \count($files) && [] === $rules && $this->isInteractiveTty()) {
+            $modeMenu = new ChoiceMenu(
+                'Check profile',
+                'Choose check mode',
+                [
+                    new ChoiceOption('A', 'Check one profile', 'Catch SQL N+1, HTTP loops, or budget limits', 'single'),
+                    new ChoiceOption('B', 'Compare two profiles', 'Catch regressions between before.ztp and after.ztp', 'compare'),
+                ],
+            );
+            $modeChoice = $modeMenu->pick($this->createDriver());
+            if (null === $modeChoice) {
+                return 0;
+            }
+            if ('compare' === $modeChoice->value) {
+                $first = $this->pickInteractiveZtpFile('Check regression (1/2: pick baseline)');
+                if (null === $first) {
+                    return 0;
+                }
+                $second = $this->pickInteractiveZtpFile('Check regression (2/2: pick target)', $first);
+                if (null === $second) {
+                    return 0;
+                }
+                $files = [$first, $second];
+            } else {
+                $targetFile = $this->pickInteractiveZtpFile('Check profile');
+                if (null === $targetFile) {
+                    return 0;
+                }
+                $files = [$targetFile];
+            }
+        }
+
         if (0 === \count($files) || \count($files) > 2) {
             fwrite(\STDERR, $usage);
 
             return 2;
         }
-        if ([] === $rules) {
-            fwrite(\STDERR, "Specify at least one check flag (for example --no-n1 or --max-sql=30).\n{$usage}");
 
-            return 2;
+        $cliHint = null;
+        if ([] === $rules) {
+            try {
+                $fromConfig = ConfigLoader::loadRulesFromCwd(2 === \count($files));
+            } catch (\RuntimeException $e) {
+                fwrite(\STDERR, 'zendtop: '.$e->getMessage()."\n");
+
+                return 2;
+            }
+
+            if (null !== $fromConfig && [] !== $fromConfig) {
+                $rules = $fromConfig;
+                $usesBaselineRule = 2 === \count($files);
+            } elseif ($this->isInteractiveTty()) {
+                $picked = $this->pickInteractiveCheckPreset($files);
+                if (null === $picked) {
+                    return 0;
+                }
+                $rules = $picked['rules'];
+                $usesBaselineRule = 2 === \count($files);
+                if ($picked['markdown']) {
+                    $markdown = true;
+                }
+                $cliHint = $picked['hint'];
+            } else {
+                fwrite(\STDERR, "Specify at least one check flag (for example --no-n1 or --max-sql=30) or add zendtop.json.\n{$usage}");
+
+                return 2;
+            }
         }
         if ($usesBaselineRule && 2 !== \count($files)) {
             fwrite(\STDERR, "Baseline delta checks require two profile files: zendtop check <before.ztp> <after.ztp> ...\n");
@@ -838,6 +931,9 @@ TEXT;
             ? ProfileChecker::formatMarkdown($target, $result, $baseline)
             : ProfileChecker::formatText($target, $result, $baseline);
         fwrite(\STDOUT, $output);
+        if (null !== $cliHint && !$markdown) {
+            fwrite(\STDOUT, "\nCLI equivalent: {$cliHint}\n");
+        }
 
         return $result['passed'] ? 0 : 1;
     }
@@ -1101,6 +1197,9 @@ TEXT);
   html       -o report.html
   bench      --runs=5
 
+  Run bare `zendtop` in a terminal for the interactive A/B menu.
+  Add `zendtop.json` in your project root to run `zendtop check` with no flags.
+
 TEXT);
 
         return 0;
@@ -1275,6 +1374,15 @@ TEXT);
         return \extension_loaded('zendtop') && '1' !== getenv('ZENDTOP_TUI_REEXEC');
     }
 
+    private function isInteractiveTty(): bool
+    {
+        if ('1' === getenv('ZENDTOP_NON_INTERACTIVE')) {
+            return false;
+        }
+
+        return stream_isatty(\STDIN) && stream_isatty(\STDOUT);
+    }
+
     /** @param list<string> $args */
     private function shouldReexecForNativeTty(string $cmd, array $args): bool
     {
@@ -1284,6 +1392,31 @@ TEXT);
         if (NativeTerminalDriver::isAvailable() || ZendTopTerminalDriver::isAvailable()) {
             return false;
         }
+        if (!$this->isInteractiveTty()) {
+            return false;
+        }
+        if ('' === $cmd) {
+            return true;
+        }
+        if ('check' === $cmd) {
+            foreach ($args as $a) {
+                if (str_starts_with($a, '-')) {
+                    return false;
+                }
+            }
+            $filesCount = \count($args);
+            if ($filesCount >= 1 && $filesCount <= 2) {
+                try {
+                    if (null !== ConfigLoader::loadRulesFromCwd(2 === $filesCount)) {
+                        return false;
+                    }
+                } catch (\RuntimeException) {
+                    return false;
+                }
+            }
+
+            return true;
+        }
         if (!\in_array($cmd, ['run', 'serve', 'watch', 'view', 'diff'], true)) {
             return false;
         }
@@ -1291,7 +1424,414 @@ TEXT);
             return false;
         }
 
-        return stream_isatty(\STDIN) && stream_isatty(\STDOUT);
+        return true;
+    }
+
+    private function cmdInteractiveHome(): int
+    {
+        $cwd = getcwd() ?: '.';
+        $docrootHint = is_dir($cwd.'/public') ? 'public/' : basename($cwd);
+        $menu = new ChoiceMenu(
+            'v'.self::VERSION,
+            'What do you want to do?',
+            [
+                new ChoiceOption('A', 'Profile a local web app', "Start live server ({$docrootHint}) and watch requests", 'serve'),
+                new ChoiceOption('B', 'Profile a PHP script', 'Pick a .php file or run any PHP command', 'run'),
+                new ChoiceOption('C', 'Compare two profiles', 'See what got faster, slower, or disappeared', 'diff'),
+                new ChoiceOption('D', 'Check a profile', 'Catch SQL N+1, HTTP loops, or CI budget regressions', 'check'),
+                new ChoiceOption('E', 'Watch a profile folder', 'Stream live profiles from PHP-FPM or workers', 'watch'),
+                new ChoiceOption('H', 'Show all commands', 'Print the full CLI reference', 'help'),
+            ],
+            'Tip: press A-E directly, or run any subcommand with flags in CI.',
+        );
+
+        $choice = $menu->pick($this->createDriver());
+        if (null === $choice) {
+            return 0;
+        }
+
+        return match ($choice->value) {
+            'serve' => $this->cmdInteractiveServe(),
+            'run' => $this->cmdRun([]),
+            'diff' => $this->cmdDiff([]),
+            'check' => $this->cmdCheck([]),
+            'watch' => $this->cmdInteractiveWatch(),
+            'help' => $this->cmdHelp(true),
+            default => 0,
+        };
+    }
+
+    private function cmdInteractiveServe(): int
+    {
+        $cwd = getcwd() ?: '.';
+        $defaultDoc = is_dir($cwd.'/public') ? 'public' : '.';
+        $menu = new ChoiceMenu(
+            'Profile web app',
+            'Choose how to start the local server',
+            [
+                new ChoiceOption('A', 'Start on 127.0.0.1:8000', "Serve {$defaultDoc} with live profiler UI", 'default'),
+                new ChoiceOption('B', 'Custom port or folder', 'Pick a different port or document root', 'custom'),
+            ],
+        );
+        $choice = $menu->pick($this->createDriver());
+        if (null === $choice) {
+            return 0;
+        }
+        if ('default' === $choice->value) {
+            return $this->cmdServe([]);
+        }
+
+        $port = ChoiceMenu::promptLine('Port', '8000');
+        if (null === $port) {
+            return 0;
+        }
+        $doc = ChoiceMenu::promptLine('Document root', $defaultDoc);
+        if (null === $doc) {
+            return 0;
+        }
+
+        return $this->cmdServe(['--port='.$port, '--docroot='.$doc]);
+    }
+
+    private function cmdInteractiveWatch(): int
+    {
+        $defaultDir = sys_get_temp_dir().\DIRECTORY_SEPARATOR.'zendtop-watch';
+        $menu = new ChoiceMenu(
+            'Watch profiles',
+            'Choose directory to watch',
+            [
+                new ChoiceOption('A', 'Default watch folder', $defaultDir, 'default'),
+                new ChoiceOption('B', 'Custom directory', 'Enter a PHP-FPM or worker output_dir path', 'custom'),
+            ],
+        );
+        $choice = $menu->pick($this->createDriver());
+        if (null === $choice) {
+            return 0;
+        }
+        if ('default' === $choice->value) {
+            return $this->cmdWatch([]);
+        }
+
+        $dir = ChoiceMenu::promptLine('Directory path', $defaultDir);
+        if (null === $dir || '' === $dir) {
+            return 0;
+        }
+
+        return $this->cmdWatch([$dir]);
+    }
+
+    /** @return list<string>|null */
+    private function pickInteractiveRunArgs(): ?array
+    {
+        $scripts = self::discoverPhpScripts(getcwd() ?: '.');
+        $options = [];
+        $letters = ['A', 'B', 'C', 'D', 'E', 'F'];
+        foreach ($scripts as $idx => $script) {
+            $options[] = new ChoiceOption($letters[$idx], $script, 'Run with PHP and profile', ['script', $script]);
+        }
+        $options[] = new ChoiceOption('T', 'Type a script or command', 'Example: artisan queue:work --once', ['custom', '']);
+
+        $menu = new ChoiceMenu(
+            'Profile a PHP script',
+            [] !== $scripts ? 'Pick a script in this folder' : 'No PHP scripts found in this folder',
+            $options,
+        );
+        $choice = $menu->pick($this->createDriver());
+        if (null === $choice) {
+            return null;
+        }
+
+        /** @var array{0: string, 1: string} $val */
+        $val = $choice->value;
+        if ('custom' === $val[0]) {
+            $typed = ChoiceMenu::promptLine('PHP script or command (e.g. report.php or php artisan test)');
+            if (null === $typed || '' === $typed) {
+                return null;
+            }
+            $cmdTokens = self::splitCommandLine($typed);
+            if ([] === $cmdTokens) {
+                return null;
+            }
+        } else {
+            $cmdTokens = [$val[1]];
+        }
+
+        $outMenu = new ChoiceMenu(
+            'Output mode',
+            'How do you want to view the profile?',
+            [
+                new ChoiceOption('A', 'Interactive TUI', 'Flamegraph, SQL, HTTP, and source lines', 'tui'),
+                new ChoiceOption('B', 'Summary + save profile', 'Print summary and save a .ztp file for diff/check', 'save'),
+            ],
+        );
+        $outChoice = $outMenu->pick($this->createDriver());
+        if (null === $outChoice) {
+            return null;
+        }
+
+        if ('save' === $outChoice->value) {
+            $base = preg_replace('/[^a-zA-Z0-9_-]+/', '-', pathinfo($cmdTokens[0], \PATHINFO_FILENAME)) ?: 'profile';
+            $defaultOut = trim($base, '-').'.ztp';
+            $savePath = ChoiceMenu::promptLine('Save profile as', $defaultOut);
+            if (null === $savePath || '' === $savePath) {
+                return null;
+            }
+
+            return ['--summary', '-o', $savePath, '--', ...$cmdTokens];
+        }
+
+        return ['--', ...$cmdTokens];
+    }
+
+    private function pickInteractiveZtpFile(string $title, ?string $exclude = null): ?string
+    {
+        $files = self::discoverZtpFiles(getcwd() ?: '.', $exclude);
+        $options = [];
+        $letters = ['A', 'B', 'C', 'D', 'E', 'F', 'G'];
+        foreach ($files as $idx => $file) {
+            $meta = is_file($file) ? Format::bytes((int) filesize($file)) : '';
+            $options[] = new ChoiceOption($letters[$idx], $file, $meta, ['file', $file]);
+        }
+        $options[] = new ChoiceOption('T', 'Type a .ztp path', 'Enter a path to any saved profile', ['custom', '']);
+
+        $menu = new ChoiceMenu(
+            $title,
+            [] !== $files ? 'Pick a saved .ztp profile' : 'No .ztp files found here',
+            $options,
+        );
+        $choice = $menu->pick($this->createDriver());
+        if (null === $choice) {
+            return null;
+        }
+
+        /** @var array{0: string, 1: string} $val */
+        $val = $choice->value;
+        if ('custom' === $val[0]) {
+            $typed = ChoiceMenu::promptLine('Profile path (.ztp)');
+
+            return null !== $typed && '' !== $typed ? $typed : null;
+        }
+
+        return $val[1];
+    }
+
+    /**
+     * @param list<string> $files
+     * @return array{rules: array<string, mixed>, markdown: bool, hint: string}|null
+     */
+    private function pickInteractiveCheckPreset(array $files): ?array
+    {
+        $isCompare = 2 === \count($files);
+        $starterCheck = ['no_n1' => true, 'no_http_loops' => true];
+        $starterCompare = ['no_new_n1' => true, 'no_new_http_loops' => true, 'max_sql_delta' => '0'];
+
+        if (!$isCompare) {
+            $menu = new ChoiceMenu(
+                'Check '.$files[0],
+                'Choose a check preset (no flags needed)',
+                [
+                    new ChoiceOption('A', 'Standard check', 'Fail on SQL N+1 queries or HTTP loops', 'std'),
+                    new ChoiceOption('B', 'Strict API budget', 'Standard + max 30 SQL, 64 MB RAM, 200 ms wall', 'strict'),
+                    new ChoiceOption('C', 'Save zendtop.json & run', 'Create zendtop.json so CI runs `zendtop check` with no flags', 'save'),
+                ],
+            );
+            $choice = $menu->pick($this->createDriver());
+            if (null === $choice) {
+                return null;
+            }
+            if ('strict' === $choice->value) {
+                return [
+                    'rules' => [
+                        'no_n1' => true,
+                        'no_http_loops' => true,
+                        'max_sql' => 30,
+                        'max_mem_bytes' => 64 * 1024 * 1024,
+                        'max_wall_ns' => 200_000_000,
+                    ],
+                    'markdown' => false,
+                    'hint' => "zendtop check {$files[0]} --no-n1 --no-http-loops --max-sql=30 --max-mem=64M --max-wall=200ms",
+                ];
+            }
+            if ('save' === $choice->value) {
+                $cfgPath = (getcwd() ?: '.').\DIRECTORY_SEPARATOR.ConfigLoader::FILENAME;
+                ConfigLoader::writeStarter($cfgPath, $starterCheck, $starterCompare);
+                fwrite(\STDOUT, "Saved {$cfgPath}\n");
+
+                return [
+                    'rules' => ['no_n1' => true, 'no_http_loops' => true],
+                    'markdown' => false,
+                    'hint' => "zendtop check {$files[0]} (reads zendtop.json)",
+                ];
+            }
+
+            return [
+                'rules' => ['no_n1' => true, 'no_http_loops' => true],
+                'markdown' => false,
+                'hint' => "zendtop check {$files[0]} --no-n1 --no-http-loops",
+            ];
+        }
+
+        $menu = new ChoiceMenu(
+            'Compare '.$files[0].' -> '.$files[1],
+            'Choose a regression gate (no flags needed)',
+            [
+                new ChoiceOption('A', 'No new loops', 'Fail on new SQL N+1 or new HTTP loops', 'std'),
+                new ChoiceOption('B', 'Strict PR gate', 'No new loops + zero SQL or HTTP count growth', 'strict'),
+                new ChoiceOption('C', 'Strict PR gate (Markdown)', 'Same as B, formatted as a GitHub/GitLab PR table', 'md'),
+                new ChoiceOption('D', 'Save zendtop.json & run', 'Create zendtop.json so CI runs `zendtop check` with no flags', 'save'),
+            ],
+        );
+        $choice = $menu->pick($this->createDriver());
+        if (null === $choice) {
+            return null;
+        }
+        if ('strict' === $choice->value || 'md' === $choice->value) {
+            $md = 'md' === $choice->value;
+
+            return [
+                'rules' => [
+                    'no_new_n1' => true,
+                    'no_new_http_loops' => true,
+                    'max_sql_delta' => ['mode' => 'abs', 'value' => 0],
+                    'max_http_delta' => ['mode' => 'abs', 'value' => 0],
+                ],
+                'markdown' => $md,
+                'hint' => "zendtop check {$files[0]} {$files[1]} --no-new-n1 --no-new-http-loops --max-sql-delta=0 --max-http-delta=0".($md ? ' --markdown' : ''),
+            ];
+        }
+        if ('save' === $choice->value) {
+            $cfgPath = (getcwd() ?: '.').\DIRECTORY_SEPARATOR.ConfigLoader::FILENAME;
+            ConfigLoader::writeStarter($cfgPath, $starterCheck, $starterCompare);
+            fwrite(\STDOUT, "Saved {$cfgPath}\n");
+
+            return [
+                'rules' => [
+                    'no_new_n1' => true,
+                    'no_new_http_loops' => true,
+                    'max_sql_delta' => ['mode' => 'abs', 'value' => 0],
+                ],
+                'markdown' => false,
+                'hint' => "zendtop check {$files[0]} {$files[1]} (reads zendtop.json)",
+            ];
+        }
+
+        return [
+            'rules' => ['no_new_n1' => true, 'no_new_http_loops' => true],
+            'markdown' => false,
+            'hint' => "zendtop check {$files[0]} {$files[1]} --no-new-n1 --no-new-http-loops",
+        ];
+    }
+
+    /** @return list<string> */
+    public static function discoverPhpScripts(string $dir, int $limit = 6): array
+    {
+        $found = [];
+        $priority = ['artisan', 'bin/console', 'index.php', 'public/index.php'];
+        foreach ($priority as $rel) {
+            $full = $dir.\DIRECTORY_SEPARATOR.str_replace('/', \DIRECTORY_SEPARATOR, $rel);
+            if (is_file($full)) {
+                $found[] = $rel;
+            }
+        }
+
+        $entries = @scandir($dir) ?: [];
+        sort($entries);
+        foreach ($entries as $entry) {
+            if ('.' === $entry || '..' === $entry || str_starts_with($entry, '.')) {
+                continue;
+            }
+            if (!str_ends_with(strtolower($entry), '.php')) {
+                continue;
+            }
+            if (!is_file($dir.\DIRECTORY_SEPARATOR.$entry) || \in_array($entry, $found, true)) {
+                continue;
+            }
+            $found[] = $entry;
+        }
+
+        return \array_slice($found, 0, $limit);
+    }
+
+    /** @return list<string> */
+    public static function discoverZtpFiles(string $dir, ?string $exclude = null, int $limit = 7): array
+    {
+        $excludeReal = null !== $exclude && is_file($exclude) ? realpath($exclude) : null;
+        $candidates = [];
+
+        $scanDir = static function (string $subRel) use ($dir, $exclude, $excludeReal, &$candidates): void {
+            $fullDir = '' === $subRel ? $dir : $dir.\DIRECTORY_SEPARATOR.$subRel;
+            foreach (@scandir($fullDir) ?: [] as $entry) {
+                if ('.' === $entry || '..' === $entry || str_starts_with($entry, '.')) {
+                    continue;
+                }
+                if (!str_ends_with(strtolower($entry), '.ztp')) {
+                    continue;
+                }
+                $full = $fullDir.\DIRECTORY_SEPARATOR.$entry;
+                if (!is_file($full)) {
+                    continue;
+                }
+                $rel = '' === $subRel ? $entry : $subRel.'/'.$entry;
+                if ($rel === $exclude || (null !== $excludeReal && false !== $excludeReal && realpath($full) === $excludeReal)) {
+                    continue;
+                }
+                $candidates[$rel] = (int) (@filemtime($full) ?: 0);
+            }
+        };
+
+        $scanDir('');
+        foreach (@scandir($dir) ?: [] as $entry) {
+            if ('.' === $entry || '..' === $entry || str_starts_with($entry, '.') || 'vendor' === $entry || 'node_modules' === $entry) {
+                continue;
+            }
+            if (is_dir($dir.\DIRECTORY_SEPARATOR.$entry)) {
+                $scanDir($entry);
+            }
+        }
+
+        arsort($candidates);
+
+        return \array_slice(array_keys($candidates), 0, $limit);
+    }
+
+    /** @return list<string> */
+    public static function splitCommandLine(string $input): array
+    {
+        $tokens = [];
+        $buf = '';
+        $quote = null;
+        $len = \strlen($input);
+
+        for ($i = 0; $i < $len; $i++) {
+            $ch = $input[$i];
+            if (null !== $quote) {
+                if ($ch === $quote) {
+                    $quote = null;
+                } elseif ('"' === $quote && '\\' === $ch && $i + 1 < $len && ('"' === $input[$i + 1] || '\\' === $input[$i + 1])) {
+                    $buf .= $input[++$i];
+                } else {
+                    $buf .= $ch;
+                }
+                continue;
+            }
+            if ('"' === $ch || "'" === $ch) {
+                $quote = $ch;
+                continue;
+            }
+            if (' ' === $ch || "\t" === $ch) {
+                if ('' !== $buf) {
+                    $tokens[] = $buf;
+                    $buf = '';
+                }
+                continue;
+            }
+            $buf .= $ch;
+        }
+        if ('' !== $buf) {
+            $tokens[] = $buf;
+        }
+
+        return $tokens;
     }
 
     public function resolveExtensionPath(): ?string
