@@ -8,13 +8,14 @@
 
 Suppose a page shows 300 orders. One query loads the list and another runs for every order. That pattern is called **N+1**. Loading the related rows in one query can save hundreds of round trips.
 
-- **N+1** marks five or more queries with the same shape at one call site. Prepared statements can repeat with different values. Check the loop before changing it.
+- **N+1** marks five or more queries with the same shape from one call site within one process. Prepared statements are flagged as suspected N+1 because bound values are not inspected; check the loop before changing it.
 - **DUP** marks repeated queries, including identical SQL. Check whether one result could be reused.
-- **LOOP** marks at least three calls to the same HTTP endpoint from one line. Numeric IDs in the path are grouped together.
-- **SEQ** marks back-to-back outgoing HTTP calls on one request that could run in parallel, with the estimated wall-time savings.
+- **TX** marks outgoing HTTP calls that ran while a PDO transaction was open. Holding a transaction open across network I/O can block concurrent writers on the same rows.
+- **LOOP** marks at least three calls to the same HTTP endpoint from one line within one process. Numeric IDs in the path are grouped together.
+- **SEQ** marks back-to-back outgoing HTTP calls on one request, showing total sequential time and the longest single call. Parallelizing only helps if the requests are independent.
 - **SESS** points to the slowest `session_start()`. If two requests share a session, the second may wait for the first to finish. Slow storage can look the same.
 
-The SQL view covers PDO, mysqli, SQLite3 and PostgreSQL query functions. Blade and Twig queries can point back to the template. HTTP capture covers `curl_exec`, `curl_multi_*` and HTTP streams opened with `file_get_contents`.
+The SQL view covers PDO (including first-class callables), mysqli, SQLite3 and PostgreSQL (`pg_query`, `pg_prepare`/`pg_execute`, and async `pg_send_*` dispatch timing). Queries are grouped per database driver so identical SQL on different databases never merges. Blade and Twig queries can point back to the template. HTTP capture covers `curl_exec`, `curl_multi_*` and HTTP streams opened with `file_get_contents`.
 
 Three parallel 100 ms calls can take about 100 ms together. The HTTP summary counts overlapping time once. The waterfall shows each call separately.
 
@@ -80,7 +81,7 @@ zendtop html before.ztp -o before.html
 
 Open the file locally. Click a frame to zoom or an entry in the waterfall to see when a query or HTTP call started. The waterfall shows the first 250 timed events. Earlier profiles without timestamps still show grouped queries.
 
-Review reports before sharing. A `.ztp` file contains raw SQL. HTML uses normalized SQL, but identifiers, paths and incoming URLs can still contain private data. Outgoing URLs omit credentials, query strings and fragments.
+Review reports before sharing. A `.ztp` file contains raw SQL unless `zendtop.redact_sql=1` is set. Incoming `REQUEST_URI` query strings and outgoing URL credentials/query strings are stripped at capture time. HTML exports use normalized SQL and include before/after comparison tables when exported from the Diff tab.
 
 ## Keys
 
@@ -96,7 +97,7 @@ Review reports before sharing. A `.ztp` file contains raw SQL. HTML uses normali
 | `/` | Filter by name |
 | `b` `d` `c` | Mark baseline, diff, or clear list in `serve`/`watch` |
 | `a` | Cycle app filter in `watch` when multiple apps are present |
-| `e` | Export standalone HTML flamegraph |
+| `e` | Export standalone HTML report (unique timestamped file; includes comparison on Diff tab) |
 | `q` | Back or quit |
 
 ## Measure overhead

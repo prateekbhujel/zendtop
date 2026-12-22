@@ -17,7 +17,7 @@ zendtop run --summary -- php -r "echo PHP_VERSION, PHP_EOL;"
 zendtop doctor
 ```
 
-Replace `/path/to/zendtop.so` with that path. Keep the output directory outside the web root. Profiles contain paths, request URLs and raw SQL.
+Replace `/path/to/zendtop.so` with that path. Keep the output directory outside the web root. Incoming `REQUEST_URI` query strings and outgoing URL credentials/query parameters are stripped at capture time. Set `zendtop.redact_sql=1` to strip SQL string literals, numbers, and comments before writing `.ztp` files (table/column names and file paths still remain).
 
 ```sh
 sudo install -m 755 /path/to/zendtop.so /usr/local/lib/zendtop.so
@@ -32,6 +32,7 @@ Generate a token with `openssl rand -hex 16`. Replace the placeholder below with
 extension=/usr/local/lib/zendtop.so
 zendtop.output_dir=/var/lib/zendtop
 zendtop.trigger=PASTE_YOUR_RANDOM_TOKEN_HERE
+zendtop.redact_sql=1
 ```
 
 Reload PHP-FPM with `sudo systemctl reload php8.4-fpm`.
@@ -104,6 +105,25 @@ try {
 For a queue job, use the job name as the label. Keep private values out of labels. `zendtop_start()` respects `sample_rate`. Worker mode ignores the HTTP trigger. `zendtop_stop()` returns the file path or `null` if no file was written.
 
 Only one profile can run per PHP thread. Overlapping coroutines share it. Worker peak memory is sampled at call boundaries, so short spikes can be missed.
+
+## Overhead and limitations
+
+Measured externally over FastCGI against local PHP-FPM 8.4 (2 static workers, 200 requests after warmup, 200 user calls and 211 SQLite queries per request, ~44 KB JSON `.ztp` file written per recorded request):
+
+| Mode | p50 latency | p95 latency | Throughput | Worker RSS |
+| :--- | ---: | ---: | ---: | ---: |
+| Extension absent | 0.200 ms | 0.224 ms | 4,859 req/s | 7.1 MB |
+| Loaded, idle (trigger set) | 0.202 ms | 0.252 ms | 4,762 req/s | 7.3 MB |
+| Recording every request | 0.764 ms | 0.855 ms | 1,291 req/s | 8.0 MB |
+| Recording + `redact_sql=1` | 0.780 ms | 0.890 ms | 1,273 req/s | 7.8 MB |
+
+Active recording includes synchronous JSON serialization and file write during request shutdown, so always pair it with `zendtop.trigger`, `zendtop.sample_rate`, or `zendtop.min_wall_ms` in production rather than recording 100% of traffic.
+
+Current capture limitations:
+
+- Asynchronous `pg_send_query`, `pg_send_query_params`, and `pg_send_execute` record dispatch calls (`async: true`) rather than database completion time.
+- Transaction overlap (`[TX  ]`) tracks `PDO::beginTransaction`, `commit`, and `rollBack` per connection. Raw `BEGIN`/`COMMIT` SQL, `mysqli` transactions, and `ext-pgsql` transactions are not tracked yet, and HTTP overlap inside a transaction does not by itself prove database lock contention.
+- Redis (`phpredis`/`Predis`) and cross-request destructor attribution are not instrumented yet.
 
 ## Shared hosting
 

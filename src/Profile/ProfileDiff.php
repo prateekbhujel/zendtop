@@ -8,6 +8,9 @@ final readonly class ProfileDiff
 {
     public ?string $tracingNote;
 
+    /** @var list<array{label: string, before: int, after: int}> */
+    public array $workChanges;
+
     /**
      * @param list<FunctionDiff> $functions
      */
@@ -19,6 +22,67 @@ final readonly class ProfileDiff
         $changed = $before->internalsMode !== $after->internalsMode
             || ('custom' === $before->internalsMode && self::patterns($before) !== self::patterns($after));
         $this->tracingNote = $changed ? 'Tracing settings differ. Call counts and self time may shift.' : null;
+        $this->workChanges = self::workChanges($before, $after);
+    }
+
+    /** @return list<array{label: string, before: int, after: int}> */
+    private static function workChanges(Profile $before, Profile $after): array
+    {
+        foreach ([$before, $after] as $profile) {
+            if ($profile->sqlDropped || $profile->httpDropped || $profile->nodesDropped
+                || $profile->totalSql !== \count($profile->sqlEvents) || $profile->totalHttp !== \count($profile->httpEvents)) {
+                return [];
+            }
+        }
+
+        $old = self::writeCounts($before);
+        $new = self::writeCounts($after);
+        $changes = [];
+        foreach ($old + $new as $label => $_) {
+            $b = $old[$label] ?? 0;
+            $a = $new[$label] ?? 0;
+            if ($a !== $b) {
+                $changes[] = ['label' => $label, 'before' => $b, 'after' => $a];
+            }
+        }
+        // A write that appeared or vanished deserves a look even if it only ran once.
+        usort($changes, static function (array $x, array $y): int {
+            $xOnly = 0 === min($x['before'], $x['after']);
+            $yOnly = 0 === min($y['before'], $y['after']);
+
+            return ($yOnly <=> $xOnly)
+                ?: (abs($y['after'] - $y['before']) <=> abs($x['after'] - $x['before']))
+                ?: strcmp($x['label'], $y['label']);
+        });
+
+        if ($before->pdoTransactions && $after->pdoTransactions) {
+            $b = \count($before->transactionHttpEvents());
+            $a = \count($after->transactionHttpEvents());
+            if ($a !== $b) {
+                array_unshift($changes, ['label' => 'HTTP in PDO transaction', 'before' => $b, 'after' => $a]);
+            }
+        }
+
+        return $changes;
+    }
+
+    /** @return array<string, int> Observed calls by verb and table, irrespective of values or batch size. */
+    private static function writeCounts(Profile $profile): array
+    {
+        $name = '(?:[a-z_][a-z0-9_]*|"[a-z_][a-z0-9_]*"|`[a-z_][a-z0-9_]*`)';
+        $pattern = '~^(INSERT(?: OR (?:IGNORE|REPLACE|ABORT|FAIL|ROLLBACK)| IGNORE)? INTO|REPLACE INTO|UPDATE|DELETE FROM) ('.$name.'(?:\.'.$name.')?)'
+            .'(?=\(|;|\z| (?:SET|SELECT|WHERE|LIMIT|VALUES|RETURNING|DEFAULT)\b| \()~i';
+        $counts = [];
+        foreach ($profile->sqlGroups() as $group) {
+            if (1 !== preg_match($pattern, $group->normalizedSql, $match)) {
+                continue;
+            }
+            $verb = strtoupper(explode(' ', $match[1])[0]);
+            $label = $verb.' '.str_replace(['"', '`'], '', $match[2]);
+            $counts[$label] = ($counts[$label] ?? 0) + $group->count;
+        }
+
+        return $counts;
     }
 
     /** @return list<string> */

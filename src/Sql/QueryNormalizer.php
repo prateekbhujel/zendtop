@@ -67,13 +67,13 @@ final class QueryNormalizer
      */
     public static function analyze(array $events, int $nPlusOneThreshold = 5, int $slowQueryNs = 10_000_000): array
     {
-        /** @var array<string, array{normalized: string, sample: string, caller: string, file: string, line: int, count: int, totalNs: int, maxNs: int, totalAlloc: int, identical: bool}> $buckets */
+        /** @var array<string, array{normalized: string, sample: string, caller: string, file: string, line: int, driver: string, async: bool, count: int, totalNs: int, maxNs: int, totalAlloc: int, identical: bool, perProc: array<int, int>, nodeNs: array<int, int>}> $buckets */
         $buckets = [];
 
         foreach ($events as $ev) {
             $norm = self::normalize($ev->sql);
             $rawCollapsed = trim(preg_replace('~(?:'.self::QUOTED.')(*SKIP)(*F)|\s+~', ' ', $ev->sql) ?? $ev->sql);
-            $key = $norm."\0".$ev->caller."\0".$ev->file."\0".$ev->line;
+            $key = $ev->driver."\0".($ev->async ? '1' : '0')."\0".$norm."\0".$ev->caller."\0".$ev->file."\0".$ev->line;
 
             if (!isset($buckets[$key])) {
                 $buckets[$key] = [
@@ -82,16 +82,25 @@ final class QueryNormalizer
                     'caller' => $ev->caller,
                     'file' => $ev->file,
                     'line' => $ev->line,
+                    'driver' => $ev->driver,
+                    'async' => $ev->async,
                     'count' => 0,
                     'totalNs' => 0,
                     'maxNs' => 0,
                     'totalAlloc' => 0,
                     'identical' => !self::hasPlaceholders($ev->sql),
+                    'perProc' => [],
+                    'nodeNs' => [],
                 ];
             } elseif ($buckets[$key]['sample'] !== $rawCollapsed) {
                 $buckets[$key]['identical'] = false;
             }
 
+            $proc = $ev->process ?? 0;
+            $buckets[$key]['perProc'][$proc] = ($buckets[$key]['perProc'][$proc] ?? 0) + 1;
+            if ($ev->nodeId >= 0) {
+                $buckets[$key]['nodeNs'][$ev->nodeId] = ($buckets[$key]['nodeNs'][$ev->nodeId] ?? 0) + max(1, $ev->ns);
+            }
             $buckets[$key]['count']++;
             $buckets[$key]['totalNs'] += $ev->ns;
             if ($ev->ns > $buckets[$key]['maxNs']) {
@@ -103,18 +112,25 @@ final class QueryNormalizer
         $groups = [];
         foreach ($buckets as $b) {
             $isControl = self::isControlStatement($b['normalized']);
+            $maxPerProc = [] !== $b['perProc'] ? max($b['perProc']) : $b['count'];
             $identicalRaw = !$isControl
-                && $b['count'] >= 2
+                && $maxPerProc >= 2
                 && $b['identical'];
 
-            if (!$isControl && $b['count'] >= $nPlusOneThreshold) {
+            if (!$isControl && $maxPerProc >= $nPlusOneThreshold) {
                 $severity = SqlGroup::SEVERITY_N_PLUS_ONE;
-            } elseif ($b['maxNs'] >= $slowQueryNs) {
+            } elseif (!$b['async'] && $b['maxNs'] >= $slowQueryNs) {
                 $severity = SqlGroup::SEVERITY_SLOW;
-            } elseif (!$isControl && $b['count'] >= 2) {
+            } elseif (!$isControl && $maxPerProc >= 2) {
                 $severity = SqlGroup::SEVERITY_DUP;
             } else {
                 $severity = SqlGroup::SEVERITY_OK;
+            }
+
+            $nodeId = -1;
+            if ([] !== $b['nodeNs']) {
+                arsort($b['nodeNs'], \SORT_NUMERIC);
+                $nodeId = (int) array_key_first($b['nodeNs']);
             }
 
             $groups[] = new SqlGroup(
@@ -129,6 +145,9 @@ final class QueryNormalizer
                 totalAlloc: $b['totalAlloc'],
                 severity: $severity,
                 identicalRaw: $identicalRaw,
+                driver: $b['driver'],
+                async: $b['async'],
+                nodeId: $nodeId,
             );
         }
 

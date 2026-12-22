@@ -57,6 +57,17 @@ final class MarkdownDiffExporter
             $lines[] = sprintf('| Compiled Files | %d (%s) | %d (%s) | **%s** |', $b->compileCount, Format::ns($b->compileNs), $a->compileCount, Format::ns($a->compileNs), Format::deltaPct($b->compileNs, $a->compileNs));
         }
         $lines[] = '';
+        if ([] !== $diff->workChanges) {
+            $lines[] = '#### Observed calls';
+            $lines[] = '';
+            foreach (\array_slice($diff->workChanges, 0, 12) as $change) {
+                $lines[] = sprintf('- %s %s -> %s', self::inlineCode($change['label']), Format::count($change['before']), Format::count($change['after']));
+            }
+            if (\count($diff->workChanges) > 12) {
+                $lines[] = sprintf('- %d more changes', \count($diff->workChanges) - 12);
+            }
+            $lines[] = '';
+        }
         $lines[] = '#### Top Function Self-Time Deltas';
         $lines[] = '';
         $lines[] = '| Function | Calls (Before -> After) | Self Time (Before -> After) | Delta |';

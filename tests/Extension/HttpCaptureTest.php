@@ -241,10 +241,10 @@ PHP,
         )->diagnostics();
         $whole = $findings($loop);
         $this->assertCount(1, $whole);
-        $this->assertSame('5.00ms (save ~10.00ms)', $whole[0]->metrics['Parallel est']);
+        $this->assertSame('15.00ms (longest 5.00ms)', $whole[0]->metrics['Sequential']);
 
         $partial = $findings([...$loop, ['start_ns' => 35_000_000] + $event]);
-        $this->assertFalse(isset($partial[0]->metrics['Parallel est']));
+        $this->assertFalse(isset($partial[0]->metrics['Sequential']));
         $this->assertSame(Diagnostic::KIND_HTTP_SEQ, $partial[1]->kind);
 
         // Both the loop and the chain have three calls, but only two are shared.
@@ -252,7 +252,7 @@ PHP,
             $split = $findings([
                 $loop[0], $loop[1], ['start_ns' => 10_000_000] + $change + $event, ['start_ns' => 35_000_000] + $event,
             ]);
-            $this->assertFalse(isset($split[0]->metrics['Parallel est']));
+            $this->assertFalse(isset($split[0]->metrics['Sequential']));
             $this->assertSame(Diagnostic::KIND_HTTP_SEQ, $split[1]->kind);
         }
     }
@@ -296,7 +296,7 @@ PHP);
             ]);
             $this->assertSame(0, $code);
             $this->assertStringContainsString('[SEQ ]', $summary);
-            $this->assertStringContainsString('parallel ~', $summary);
+            $this->assertStringContainsString('longest ', $summary);
 
             $prof = ProfileLoader::loadFile($out);
             $chains = $prof->httpChains();

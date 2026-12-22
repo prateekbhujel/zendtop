@@ -210,4 +210,229 @@ PHP);
         $this->assertSame(9, $prof->totalSql);
         $this->assertSame(1, $prof->nPlusOneCount());
     }
+
+    public function testFirstClassCallableClosureDriverAttributionAndCallPath(): void
+    {
+        $script = $this->tmpDir().'/fcc_callpath.php';
+        $out = $this->tmpDir().'/fcc_callpath.ztp';
+        file_put_contents($script, <<<'PHP'
+<?php
+$pdo = new PDO('sqlite::memory:');
+$pdo->exec('CREATE TABLE orders (id INT, status TEXT)');
+$ins = $pdo->prepare('INSERT INTO orders VALUES (?, ?)');
+$fcc = $ins->execute(...);
+$fcc([1, 'new']);
+$cfc = Closure::fromCallable([$ins, 'execute']);
+$cfc([2, 'paid']);
+
+function sharedHelper(PDO $pdo, bool $query): void {
+    if ($query) {
+        $st = $pdo->prepare('SELECT * FROM orders WHERE id = ?');
+        for ($i = 1; $i <= 6; $i++) {
+            $st->execute([$i]);
+        }
+    } else {
+        usleep(12_000);
+    }
+}
+function cacheOnly(PDO $pdo): void { sharedHelper($pdo, false); }
+function loadOrders(PDO $pdo): void { sharedHelper($pdo, true); }
+
+cacheOnly($pdo);
+loadOrders($pdo);
+PHP);
+
+        [$code, , $err] = self::runShell([
+            PHP_BINARY, '-d', 'extension="'.self::extPath().'"', '-d', 'zendtop.output="'.$out.'"', $script,
+        ]);
+        $this->assertSame(0, $code, $err);
+
+        $prof = ProfileLoader::loadFile($out);
+        $this->assertSame(9, $prof->totalSql);
+        foreach ($prof->sqlEvents as $ev) {
+            $this->assertSame('sqlite', $ev->driver);
+            $this->assertGreaterThanOrEqual(0, $ev->nodeId);
+        }
+
+        // Real call path must trace to loadOrders, never the hotter cacheOnly sibling
+        $n1Diag = null;
+        foreach ($prof->diagnostics() as $d) {
+            if (\ZendTop\Profile\Diagnostic::KIND_N_PLUS_ONE === $d->kind) {
+                $n1Diag = $d;
+                break;
+            }
+        }
+        $this->assertNotNull($n1Diag);
+        $this->assertContains('loadOrders', $n1Diag->callPath);
+        $this->assertNotContains('cacheOnly', $n1Diag->callPath);
+        $this->assertStringContainsString('suspected N+1 (prepared)', $n1Diag->summary);
+    }
+
+    public function testIdenticalSqlAcrossDriversDoesNotCollapseIntoFalseNPlusOne(): void
+    {
+        $events = [];
+        for ($i = 1; $i <= 3; $i++) {
+            $events[] = new \ZendTop\Profile\SqlEvent('SELECT * FROM users WHERE id = ?', 1000, 0, 'load', 'repo.php', 20, null, 'mysql');
+            $events[] = new \ZendTop\Profile\SqlEvent('SELECT * FROM users WHERE id = ?', 1000, 0, 'load', 'repo.php', 20, null, 'pgsql');
+        }
+        $groups = \ZendTop\Sql\QueryNormalizer::analyze($events);
+        $this->assertCount(2, $groups);
+        foreach ($groups as $g) {
+            $this->assertSame(3, $g->count);
+            $this->assertNotSame(\ZendTop\Profile\SqlGroup::SEVERITY_N_PLUS_ONE, $g->severity);
+        }
+    }
+
+    public function testMaxNodesStillCapturesSqlAndFailsIncompleteBudget(): void
+    {
+        $script = $this->tmpDir().'/max_nodes_sql.php';
+        $out = $this->tmpDir().'/max_nodes_sql.ztp';
+        file_put_contents($script, <<<'PHP'
+<?php
+$pdo = new PDO('sqlite::memory:');
+$pdo->exec('CREATE TABLE items (id INT)');
+for ($i = 1; $i <= 6; $i++) {
+    $pdo->exec("INSERT INTO items VALUES ({$i})");
+}
+PHP);
+
+        [$code, , $err] = self::runShell([
+            PHP_BINARY, '-d', 'extension="'.self::extPath().'"', '-d', 'zendtop.output="'.$out.'"', '-d', 'zendtop.max_nodes=1', $script,
+        ]);
+        $this->assertSame(0, $code, $err);
+
+        $prof = ProfileLoader::loadFile($out);
+        $this->assertCount(1, $prof->nodes);
+        $this->assertGreaterThan(0, $prof->nodesDropped);
+        $this->assertSame(7, $prof->totalSql);
+
+        [$checkCode, $checkOut] = self::runShell([PHP_BINARY, self::binPath(), 'check', $out, '--max-sql=0', '--no-n1']);
+        $this->assertSame(1, $checkCode, $checkOut);
+    }
+
+    public function testRedactSqlAndStripRequestUriQueryAtCaptureTime(): void
+    {
+        $doc = $this->tmpDir().'/redact-doc';
+        $outDir = $this->tmpDir().'/redact-out';
+        mkdir($doc, 0777, true);
+        mkdir($outDir, 0700, true);
+        file_put_contents($doc.'/index.php', <<<'PHP'
+<?php
+$pdo = new PDO('sqlite::memory:');
+$pdo->exec('CREATE TABLE users (id INT, email TEXT)');
+$pdo->exec("INSERT INTO users VALUES (42, 'alice@secret.test') /* pii-comment */ -- line-pii");
+echo 'OK';
+PHP);
+
+        $port = self::allocateFreePort();
+        $nullDev = self::nullDevice();
+        $proc = proc_open(
+            [
+                PHP_BINARY, '-d', 'extension="'.self::extPath().'"',
+                '-d', 'zendtop.output_dir="'.$outDir.'"', '-d', 'zendtop.redact_sql=1',
+                '-S', "127.0.0.1:{$port}", '-t', $doc, $doc.'/index.php',
+            ],
+            [0 => ['file', $nullDev, 'r'], 1 => ['file', $nullDev, 'w'], 2 => ['file', $nullDev, 'w']],
+            $pipes,
+            $doc,
+        );
+        try {
+            $this->assertTrue(self::waitForPort($port));
+            $body = @file_get_contents("http://127.0.0.1:{$port}/checkout?token=topsecret999&email=bob@secret.test");
+            $this->assertSame('OK', $body);
+            usleep(120_000);
+        } finally {
+            self::terminateProcess($proc);
+        }
+
+        $files = glob($outDir.'/*.ztp') ?: [];
+        $this->assertCount(1, $files);
+        $raw = (string) file_get_contents($files[0]);
+        $this->assertStringNotContainsString('alice@secret.test', $raw);
+        $this->assertStringNotContainsString('pii-comment', $raw);
+        $this->assertStringNotContainsString('line-pii', $raw);
+        $this->assertStringNotContainsString('topsecret999', $raw);
+        $this->assertStringNotContainsString('bob@secret.test', $raw);
+
+        $prof = ProfileLoader::loadFile($files[0]);
+        $this->assertTrue($prof->sqlRedacted);
+        $this->assertSame('/checkout', $prof->httpUri);
+        $this->assertSame(2, $prof->totalSql);
+    }
+
+    public function testPdoTransactionHttpOverlapAndObservedWriteChangesInDiffAndHtml(): void
+    {
+        $srvFile = $this->tmpDir().'/tx_srv.php';
+        file_put_contents($srvFile, '<?php usleep(5000); echo "OK";');
+        $port = self::allocateFreePort();
+        $nullDev = self::nullDevice();
+        $srv = proc_open(
+            [PHP_BINARY, '-S', "127.0.0.1:{$port}", $srvFile],
+            [0 => ['file', $nullDev, 'r'], 1 => ['file', $nullDev, 'w'], 2 => ['file', $nullDev, 'w']],
+            $pipes,
+        );
+
+        try {
+            $this->assertTrue(self::waitForPort($port));
+
+            $beforeScript = $this->tmpDir().'/tx_before.php';
+            $afterScript = $this->tmpDir().'/tx_after.php';
+            $beforeZtp = $this->tmpDir().'/tx_before.ztp';
+            $afterZtp = $this->tmpDir().'/tx_after.ztp';
+
+            file_put_contents($beforeScript, <<<PHP
+<?php
+\$pdo = new PDO('sqlite::memory:');
+\$pdo->exec('CREATE TABLE orders (id INT, status TEXT)');
+\$pdo->exec('CREATE TABLE audit_log (order_id INT)');
+\$pdo->beginTransaction();
+for (\$i = 1; \$i <= 5; \$i++) {
+    \$pdo->exec("UPDATE orders SET status = 'paid' WHERE id = {\$i}");
+    \$pdo->exec("INSERT INTO audit_log VALUES ({\$i})");
+}
+\$pdo->commit();
+file_get_contents('http://127.0.0.1:{$port}/notify');
+PHP);
+            file_put_contents($afterScript, <<<PHP
+<?php
+\$pdo = new PDO('sqlite::memory:');
+\$pdo->exec('CREATE TABLE orders (id INT, status TEXT)');
+\$pdo->exec('CREATE TABLE audit_log (order_id INT)');
+\$pdo->beginTransaction();
+\$pdo->exec("UPDATE orders SET status = 'paid'");
+file_get_contents('http://127.0.0.1:{$port}/notify');
+\$pdo->commit();
+PHP);
+
+            [$rc1, $sum1] = self::runShell([PHP_BINARY, self::binPath(), 'run', '--summary', '-o', $beforeZtp, '--', PHP_BINARY, $beforeScript]);
+            [$rc2, $sum2] = self::runShell([PHP_BINARY, self::binPath(), 'run', '--summary', '-o', $afterZtp, '--', PHP_BINARY, $afterScript]);
+            $this->assertSame(0, $rc1);
+            $this->assertSame(0, $rc2);
+            $this->assertStringNotContainsString('[TX  ]', $sum1);
+            $this->assertStringContainsString('[TX  ]', $sum2);
+
+            $before = ProfileLoader::loadFile($beforeZtp);
+            $after = ProfileLoader::loadFile($afterZtp);
+            $this->assertTrue($before->pdoTransactions);
+            $this->assertTrue($after->pdoTransactions);
+            $this->assertCount(0, $before->transactionHttpEvents());
+            $this->assertCount(1, $after->transactionHttpEvents());
+
+            $diff = \ZendTop\Profile\ProfileDiff::compare($before, $after);
+            $labels = array_column($diff->workChanges, 'label');
+            $this->assertContains('HTTP in PDO transaction', $labels);
+            $this->assertContains('INSERT audit_log', $labels);
+
+            $md = \ZendTop\Export\MarkdownDiffExporter::export($diff);
+            $this->assertStringContainsString('`HTTP in PDO transaction` 0 -> 1', $md);
+            $this->assertStringContainsString('`INSERT audit_log` 5 -> 0', $md);
+
+            $html = HtmlFlamegraphExporter::export($after, $diff);
+            $this->assertStringContainsString('HTTP in PDO transaction', $html);
+            $this->assertStringContainsString('INSERT audit_log', $html);
+            $this->assertStringContainsString('Comparison:', $html);
+        } finally {
+            self::terminateProcess($srv);
+        }
+    }
 }

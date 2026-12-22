@@ -23,6 +23,10 @@ final class WatchApp
     /** @var list<string> */
     private readonly array $watchDirs;
 
+    /** @var array<string, int> Monotonic sequence numbers by profile path. */
+    private array $seqByPath = [];
+    private int $nextSeq = 0;
+
     public int $cursor = 0;
     public int $scroll = 0;
     public ?WatchEntry $baseline = null;
@@ -163,6 +167,7 @@ final class WatchApp
             $unseen = \array_slice($unseen, $skipCount);
         }
 
+        $selectedPath = ($this->visibleProfiles()[$this->cursor] ?? null)?->sourcePath;
         $added = 0;
         foreach ($unseen as $file) {
             $this->seenFiles[$file] = true;
@@ -172,9 +177,7 @@ final class WatchApp
                 unset($profile);
 
                 array_unshift($this->profiles, $entry);
-                if ($this->cursor > 0) {
-                    $this->cursor++;
-                }
+                $this->seqByPath[$entry->sourcePath] = ++$this->nextSeq;
                 $added++;
             } catch (\Throwable) {
                 // A profile copied into a watched directory can still be in transit.
@@ -189,6 +192,15 @@ final class WatchApp
 
         if (\count($this->profiles) > self::MAX_ENTRIES) {
             $this->profiles = \array_slice($this->profiles, 0, self::MAX_ENTRIES);
+        }
+
+        if (null !== $selectedPath && $added > 0) {
+            foreach ($this->visibleProfiles() as $idx => $item) {
+                if ($item->sourcePath === $selectedPath) {
+                    $this->cursor = $idx;
+                    break;
+                }
+            }
         }
 
         return $added;
@@ -267,6 +279,8 @@ final class WatchApp
             }
         } elseif ('c' === $key) {
             $this->profiles = [];
+            $this->seqByPath = [];
+            $this->nextSeq = 0;
             $this->cursor = 0;
             $this->scroll = 0;
             $this->baseline = null;
@@ -468,6 +482,12 @@ final class WatchApp
                 $lines[] = $emptyLines[$i] ?? '';
             }
         } else {
+            $dupCounts = [];
+            foreach ($visible as $vp) {
+                $ep = '' !== $vp->label ? $vp->label : ($vp->isHttp() ? $vp->httpUri : $vp->displayScript());
+                $k = $vp->startedAt."\0".$ep;
+                $dupCounts[$k] = ($dupCounts[$k] ?? 0) + 1;
+            }
             for ($i = 0; $i < $listH; $i++) {
                 $idx = $this->scroll + $i;
                 if (!isset($visible[$idx])) {
@@ -490,10 +510,16 @@ final class WatchApp
                 };
                 $method = $p->isHttp() ? $p->httpMethod : 'CLI';
                 $endpoint = '' !== $p->label ? $p->label : ($p->isHttp() ? $p->httpUri : $p->displayScript());
+                $seq = $this->seqByPath[$p->sourcePath] ?? null;
+                if (null !== $seq && ($dupCounts[$p->startedAt."\0".$endpoint] ?? 0) > 1) {
+                    $endpoint = '#'.$seq.' '.$endpoint;
+                }
 
                 $loops = $p->nPlusOneCount + $p->httpLoops;
                 if ($loops > 0) {
                     $issueCell = Ansi::style(Theme::RED, $rowBg, true).Ansi::pad(sprintf($p->httpLoops > 0 ? 'Loop(%d)' : 'N+1(%d)', $loops), $issW);
+                } elseif ($p->txHttpCount > 0) {
+                    $issueCell = Ansi::style(Theme::RED, $rowBg, true).Ansi::pad('TX('.$p->txHttpCount.')', $issW);
                 } elseif ($p->hasSessionFinding) {
                     $issueCell = Ansi::style(Theme::AMBER, $rowBg, true).Ansi::pad('SESS', $issW);
                 } elseif ($p->gcNs >= 5_000_000) {
@@ -524,7 +550,11 @@ final class WatchApp
 
         // Compact selected request preview
         $selProfile = $visible[$this->cursor] ?? null;
-        $lines[] = UiBox::sectionHeader('Selected Request', $cols, null !== $selProfile ? Format::ns($selProfile->wallNs) : null);
+        $selSeq = null !== $selProfile ? ($this->seqByPath[$selProfile->sourcePath] ?? null) : null;
+        $selRight = null !== $selProfile
+            ? (null !== $selSeq ? '#'.$selSeq.' · ' : '').Format::ns($selProfile->wallNs)
+            : null;
+        $lines[] = UiBox::sectionHeader('Selected Request', $cols, $selRight);
 
         if (null !== $selProfile) {
             $extras = [

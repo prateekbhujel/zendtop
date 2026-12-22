@@ -82,6 +82,7 @@ final class ProfileLoader
             }
         }
 
+        $processes = max(1, (int) ($meta['processes'] ?? 1));
         $sqlEvents = [];
         foreach ($data['sql'] ?? [] as $s) {
             $sqlEvents[] = new SqlEvent(
@@ -92,10 +93,13 @@ final class ProfileLoader
                 file: Format::sanitizeText((string) ($s['file'] ?? '')),
                 line: (int) ($s['line'] ?? 0),
                 startNs: isset($s['start_ns']) ? (int) $s['start_ns'] : null,
+                driver: Format::sanitizeText((string) ($s['driver'] ?? '')),
+                async: (bool) ($s['async'] ?? false),
+                nodeId: isset($s['node']) ? (int) $s['node'] : -1,
+                process: isset($s['process']) ? (int) $s['process'] : ($processes > 1 ? null : 0),
             );
         }
 
-        $processes = max(1, (int) ($meta['processes'] ?? 1));
         $httpEvents = [];
         foreach ($data['http'] ?? [] as $h) {
             $httpEvents[] = new HttpEvent(
@@ -107,6 +111,8 @@ final class ProfileLoader
                 line: (int) ($h['line'] ?? 0),
                 startNs: isset($h['start_ns']) ? (int) $h['start_ns'] : null,
                 process: isset($h['process']) ? (int) $h['process'] : ($processes > 1 ? null : 0),
+                nodeId: isset($h['node']) ? (int) $h['node'] : -1,
+                inPdoTx: (bool) ($h['in_pdo_tx'] ?? false),
             );
         }
 
@@ -163,6 +169,9 @@ final class ProfileLoader
             sessionFile: Format::sanitizeText((string) ($meta['session_file'] ?? '')),
             sessionLine: (int) ($meta['session_line'] ?? 0),
             label: Format::sanitizeText((string) ($meta['label'] ?? '')),
+            peakMemMode: Format::sanitizeText((string) ($meta['peak_mem_mode'] ?? 'exact')),
+            sqlRedacted: (bool) ($meta['sql_redacted'] ?? false),
+            pdoTransactions: (bool) ($meta['pdo_transactions'] ?? false),
         );
     }
 
@@ -208,6 +217,9 @@ final class ProfileLoader
         $sessionLine = 0;
         $nodesDropped = 0;
         $procCount = 0;
+        $allPdoTx = true;
+        $allSqlRedacted = true;
+        $anySampledMem = false;
 
         foreach ($paths as $path) {
             if (!is_file($path) || !is_readable($path)) {
@@ -238,13 +250,18 @@ final class ProfileLoader
             }
 
             $batchSize = max(1, (int) ($meta['processes'] ?? 1));
+            $allPdoTx = $allPdoTx && !empty($meta['pdo_transactions']);
+            $allSqlRedacted = $allSqlRedacted && !empty($meta['sql_redacted']);
+            if ('sampled' === ($meta['peak_mem_mode'] ?? '')) {
+                $anySampledMem = true;
+            }
             $maxWallNs = max($maxWallNs, $duration);
             $totalCpuNs += (int) ($meta['cpu_ns'] ?? 0);
             $maxPeakMem = max($maxPeakMem, (int) ($meta['peak_mem_bytes'] ?? 0));
             $totalCalls += (int) ($meta['total_calls'] ?? 0);
             $sql = $data['sql'] ?? [];
             $http = $data['http'] ?? [];
-            $eventBatches[] = [$start, $sql, $http, $procCount, $batchSize];
+            $batchProcBase = $procCount;
             $procCount += $batchSize;
             $totalSql += (int) ($meta['total_sql'] ?? \count($sql));
             $sqlDropped += (int) ($meta['sql_dropped'] ?? 0);
@@ -262,8 +279,8 @@ final class ProfileLoader
 
             /** @var array<int, int> $localToGlobalFunc */
             $localToGlobalFunc = [];
-            foreach ($data['funcs'] ?? [] as $f) {
-                $oldId = (int) $f['id'];
+            foreach ($data['funcs'] ?? [] as $idx => $f) {
+                $oldId = (int) ($f['id'] ?? $idx);
                 $name = (string) ($f['name'] ?? '{unknown}');
                 $file = (string) ($f['file'] ?? '');
                 $line = (int) ($f['line'] ?? 0);
@@ -338,6 +355,7 @@ final class ProfileLoader
                     'incl_net_alloc' => (int) ($n['incl_net_alloc'] ?? 0),
                 ];
             }
+            $eventBatches[] = [$start, $sql, $http, $batchProcBase, $batchSize, $localToGlobalNode];
         }
 
         if (0 === $procCount) {
@@ -347,9 +365,20 @@ final class ProfileLoader
         // All child clocks share the same monotonic origin. File order can differ from startup order.
         $mergedSql = [];
         $mergedHttp = [];
-        foreach ($eventBatches as [$start, $sql, $http, $base, $batchSize]) {
+        foreach ($eventBatches as [$start, $sql, $http, $base, $batchSize, $nodeMap]) {
             $offset = null === $start ? 0 : $start - $firstStart;
             foreach ($sql as $event) {
+                if ($procCount > 1 && (1 === $batchSize || isset($event['process']))) {
+                    $event['process'] = $base + (int) ($event['process'] ?? 0);
+                }
+                if (isset($event['node'])) {
+                    $mapped = $nodeMap[(int) $event['node']] ?? -1;
+                    if ($mapped >= 0) {
+                        $event['node'] = $mapped;
+                    } else {
+                        unset($event['node']);
+                    }
+                }
                 if ($offset && isset($event['start_ns'])) {
                     $event['start_ns'] += $offset;
                 }
@@ -359,6 +388,14 @@ final class ProfileLoader
                 // Anatomy uses aggregate process time. Collapse overlap only within each process.
                 if ($procCount > 1 && (1 === $batchSize || isset($event['process']))) {
                     $event['process'] = $base + (int) ($event['process'] ?? 0);
+                }
+                if (isset($event['node'])) {
+                    $mapped = $nodeMap[(int) $event['node']] ?? -1;
+                    if ($mapped >= 0) {
+                        $event['node'] = $mapped;
+                    } else {
+                        unset($event['node']);
+                    }
                 }
                 if ($offset && isset($event['start_ns'])) {
                     $event['start_ns'] += $offset;
@@ -419,6 +456,15 @@ final class ProfileLoader
         }
         if ($nodesDropped > 0) {
             $outMeta['nodes_dropped'] = $nodesDropped;
+        }
+        if ($anySampledMem) {
+            $outMeta['peak_mem_mode'] = 'sampled';
+        }
+        if ($allSqlRedacted) {
+            $outMeta['sql_redacted'] = true;
+        }
+        if ($allPdoTx) {
+            $outMeta['pdo_transactions'] = true;
         }
         if (!empty($primaryMeta['http_method'])) {
             $outMeta['http_method'] = (string) $primaryMeta['http_method'];

@@ -11,6 +11,7 @@ final readonly class Diagnostic
     public const KIND_SQL_SLOW = 'sql_slow';
     public const KIND_HTTP = 'http';
     public const KIND_HTTP_SEQ = 'http_seq';
+    public const KIND_TX_HTTP = 'tx_http';
     public const KIND_SESSION = 'session';
     public const KIND_GC = 'gc';
     public const KIND_COMPILE = 'compile';

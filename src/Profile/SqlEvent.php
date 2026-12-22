@@ -14,6 +14,10 @@ final readonly class SqlEvent
         public string $file,
         public int $line,
         public ?int $startNs = null,
+        public string $driver = '',
+        public bool $async = false,
+        public int $nodeId = -1,
+        public ?int $process = 0,
     ) {}
 
     public function shortCallsite(): string

@@ -350,33 +350,93 @@ final class TuiTest extends TestCase
         $this->assertStringContainsString('Loop(1)', Ansi::strip($watch->renderFrame(80, 22)));
     }
 
-    public function testHtmlExportReportsBothFallbackAndFailure(): void
+    public function testHtmlExportWritesDistinctFilesAndIncludesDiffComparison(): void
     {
-        $state = new AppState(ProfileLoader::fromJson('{"version":1}'));
+        $before = ProfileLoader::fromJson(json_encode([
+            'version' => 1,
+            'meta' => ['script' => 'before.php', 'wall_ns' => 20_000_000, 'peak_mem_bytes' => 2_000_000, 'total_sql' => 2],
+            'sql' => [
+                ['sql' => 'INSERT INTO audit_log VALUES (1)', 'ns' => 1000, 'caller' => 'save', 'file' => 'app.php', 'line' => 5],
+                ['sql' => 'UPDATE orders SET status = 1', 'ns' => 1000, 'caller' => 'save', 'file' => 'app.php', 'line' => 6],
+            ],
+        ], \JSON_THROW_ON_ERROR));
+        $after = ProfileLoader::fromJson(json_encode([
+            'version' => 1,
+            'meta' => ['script' => 'after.php', 'wall_ns' => 5_000_000, 'peak_mem_bytes' => 1_000_000, 'total_sql' => 1],
+            'sql' => [
+                ['sql' => 'UPDATE orders SET status = 1', 'ns' => 1000, 'caller' => 'save', 'file' => 'app.php', 'line' => 6],
+            ],
+        ], \JSON_THROW_ON_ERROR));
+        $diff = ProfileDiff::compare($before, $after);
+        $state = new AppState($after, $diff, 'test', AppState::TAB_DIFF);
         $app = new App(self::dummyDriver());
+        $exportDir = $this->tmpDir().'/exports';
+        mkdir($exportDir, 0777, true);
         $cwd = getcwd();
-        $fallback = sys_get_temp_dir().\DIRECTORY_SEPARATOR.'zendtop-flamegraph-'.getmypid().'.html';
-        $this->assertFalse(file_exists($fallback));
         try {
-            chdir($this->tmpDir());
-            mkdir('zendtop-flamegraph.html');
+            chdir($exportDir);
             $app->handleKey($state, 'e', 80, 22);
-            $this->assertFileExists($fallback);
-            $this->assertStringContainsString($fallback, $state->flashMessage);
-            unlink($fallback);
-            mkdir($fallback);
+            $firstMsg = (string) $state->flashMessage;
             $app->handleKey($state, 'e', 80, 22);
-            $frame = Ansi::strip(DashboardRenderer::renderFrame($state, 80, 22));
-            $this->assertStringContainsString('Cannot write HTML', $frame);
-            $this->assertStringNotContainsString('✓', $frame);
+            $secondMsg = (string) $state->flashMessage;
+
+            $files = glob($exportDir.'/zendtop-diff-*.html') ?: [];
+            $this->assertCount(2, $files);
+            $this->assertNotSame($firstMsg, $secondMsg);
+            $html = (string) file_get_contents($files[0]);
+            $this->assertStringContainsString('Comparison:', $html);
+            $this->assertStringContainsString('INSERT audit_log', $html);
         } finally {
             chdir($cwd);
-            if (is_dir($fallback)) {
-                rmdir($fallback);
-            } elseif (is_file($fallback)) {
-                unlink($fallback);
+        }
+
+        if ('Windows' !== \PHP_OS_FAMILY && (!\function_exists('posix_geteuid') || 0 !== posix_geteuid())) {
+            $roDir = $this->tmpDir().'/ro-exports';
+            mkdir($roDir, 0555, true);
+            $fallback = null;
+            try {
+                chdir($roDir);
+                $app->handleKey($state, 'e', 80, 22);
+                $this->assertStringStartsWith('Exported HTML -> ', (string) $state->flashMessage);
+                $fallback = substr((string) $state->flashMessage, 17);
+                $this->assertFileExists($fallback);
+            } finally {
+                chdir($cwd);
+                chmod($roDir, 0755);
+                if (null !== $fallback) {
+                    @unlink($fallback);
+                }
             }
         }
+    }
+
+    public function testWatchAppPreservesSelectionAndDisambiguatesSameSecondRequests(): void
+    {
+        $dir = $this->tmpDir().'/watch-sel';
+        mkdir($dir, 0777, true);
+        $ts = 1766000000;
+        $write = static function (string $file, string $uri, int $wallNs) use ($ts): void {
+            file_put_contents($file, json_encode([
+                'version' => 1,
+                'meta' => ['http_method' => 'GET', 'http_uri' => $uri, 'http_status' => 200, 'started_at' => $ts, 'wall_ns' => $wallNs],
+            ], \JSON_THROW_ON_ERROR));
+        };
+
+        $watch = new WatchApp(self::dummyDriver(), $dir, 'serve', 'http://127.0.0.1:8000', '');
+        $write($dir.'/1001-orders.ztp', '/orders', 15_000_000);
+        $this->assertSame(1, $watch->pollDirectory());
+        $this->assertSame(0, $watch->cursor);
+        $this->assertSame('/orders', $watch->profiles[$watch->cursor]->httpUri);
+
+        // Two identical same-second /api/health requests arrive: cursor stays on /orders, duplicates get #2/#3
+        $write($dir.'/1002-health.ztp', '/api/health', 200_000);
+        $write($dir.'/1003-health.ztp', '/api/health', 250_000);
+        $this->assertSame(2, $watch->pollDirectory());
+        $this->assertSame('/orders', $watch->profiles[$watch->cursor]->httpUri);
+
+        $frame = Ansi::strip($watch->renderFrame(120, 26));
+        $this->assertStringContainsString('#2 /api/health', $frame);
+        $this->assertStringContainsString('#3 /api/health', $frame);
     }
 
     public function testWatchRetriesIncompleteCopiesWhenTheyChange(): void

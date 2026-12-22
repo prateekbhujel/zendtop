@@ -5,10 +5,15 @@ All notable changes to `zendtop` are documented in this file.
 ## [Unreleased]
 
 - Fixed HTTP estimates and source links when several lines call the same endpoint or one request runs inside another.
-- Capture parallel `curl_multi_*` calls and count overlapping HTTP time once per process.
+- Capture parallel `curl_multi_*` calls (including handles added before `zendtop_start()` in worker mode) and count overlapping HTTP time once per process.
 - Show the slowest `session_start()` call and its source line under `SESS`.
 - Profile one job at a time with `zendtop.worker=1`, `zendtop_start()` and `zendtop_stop()`. ([#7](https://github.com/prateekbhujel/zendtop/issues/7))
-- Added `zendtop check` for CI/CD budgets and baseline regression gates (`--no-n1`, `--no-http-loops`, `--max-sql`, `--max-http`, `--max-mem`, `--max-wall`, delta flags, and `--markdown`) with GitHub Actions, GitLab CI, and Gitea Actions examples.
+- Added `zendtop check` for CI/CD budgets and baseline regression gates (`--no-n1`, `--no-http-loops`, `--max-sql`, `--max-http`, `--max-mem`, `--max-wall`, delta flags, and `--markdown`) with identity-based loop matching, incomplete-capture guards, sampled-memory detection, and high-precision failure reporting.
+- Captured SQL database driver identity (`sqlite`, `mysql`, `pgsql`, `pdo`), PDOStatement first-class callables / `Closure::fromCallable`, PostgreSQL `pg_prepare`/`pg_execute` and async `pg_send_*` dispatches, and checked `mysqli_stmt::prepare` return values before updating statement metadata.
+- Recorded originating call nodes (`node`) and process boundaries on SQL and HTTP events so diagnostics trace the actual caller path and separate processes do not merge into false N+1 loops; kept recording SQL, HTTP, session, and transaction hooks even when `zendtop.max_nodes` is hit.
+- Tracked PDO transactions (`PDO::beginTransaction`, `commit`, `rollBack`) to flag external HTTP calls inside open transactions (`TX`) and added changed SQL writes (`INSERT`/`UPDATE`/`DELETE`) plus transaction-HTTP counts to `zendtop diff` (TUI, Markdown, and HTML).
+- Added `zendtop.redact_sql` (`PHP_INI_SYSTEM`) to strip SQL literals and comments at capture time and stripped query strings/fragments from captured `http_uri` values.
+- Hardened CLI and TUI UX: exit `2` on unknown commands, preserve explicit `/path/to/php` executables, verify extension loadability in `zendtop doctor`, fail `zendtop bench` on non-zero child exits, discard `/favicon.ico` noise in `zendtop serve`, preserve selection and distinguish same-second requests in `WatchApp`, and export diff reports to distinct timestamped HTML files.
 
 ## [0.2.4] - 2026-12-20
 

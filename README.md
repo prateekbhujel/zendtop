@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/prateekbhujel/zendtop/actions/workflows/ci.yml/badge.svg)](https://github.com/prateekbhujel/zendtop/actions/workflows/ci.yml)
 
-A PHP profiler for your terminal. Find the function, query or HTTP call that slowed down a request.
+Find out why a PHP request is slow. `zendtop` records function calls, SQL queries and outgoing HTTP requests. Inspect them locally or check for regressions in CI.
 
 [Try the interactive report](https://prateekbhujel.github.io/zendtop/demo/flamegraph.html) · [Docs](https://prateekbhujel.github.io/zendtop/) · [Releases](https://github.com/prateekbhujel/zendtop/releases/latest) · [Packagist](https://packagist.org/packages/prateekbhujel/zendtop)
 
@@ -25,8 +25,8 @@ For a script, use `./vendor/bin/zendtop run report.php`.
 
 ## Compare two requests
 
-Press `b` on the first request, then `d` on the second. In the [orders demo](examples/demo_slow.php), [batching two lookups](examples/demo_fast.php) cuts 607 queries to 9. Both versions return the same 300 orders.
+Press `b` on the first request, then `d` on the second. `zendtop diff` compares wall time, memory, function calls, database writes and HTTP calls inside PDO transactions. In the [orders demo](examples/demo_slow.php), [batching two lookups](examples/demo_fast.php) cuts 607 queries to 9. Both versions return the same 300 orders.
 
-Profiles can include raw SQL and request URLs. Review exports before sharing.
+Profiles can include raw SQL unless `zendtop.redact_sql=1` is enabled. Review exports before sharing.
 
 [Build from source](CONTRIBUTING.md) · [Changelog](CHANGELOG.md) · [Security](SECURITY.md) · [MIT license](LICENSE)

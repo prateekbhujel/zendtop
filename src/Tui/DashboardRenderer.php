@@ -890,6 +890,8 @@ final class DashboardRenderer
         foreach ($p->sqlGroups() as $g) {
             if ('' !== $query
                 && !str_contains(strtolower($g->normalizedSql), $query)
+                && !str_contains(strtolower($g->driver), $query)
+                && !($g->async && str_contains('async send', $query))
                 && !str_contains(strtolower($g->caller), $query)
                 && !str_contains(strtolower($g->displayCaller()), $query)
                 && !str_contains(strtolower($g->tableLocation()), $query)
@@ -1007,7 +1009,7 @@ final class DashboardRenderer
                     $totNs = $g->totalNs;
                     $avgNs = $g->avgNs();
                     $locStr = $g->tableLocation();
-                    $stmtStr = $g->normalizedSql;
+                    $stmtStr = ($g->async ? 'async ' : '').$g->normalizedSql;
                 } else {
                     /** @var HttpGroup $hg */
                     $hg = $entry['group'];
@@ -1067,14 +1069,18 @@ final class DashboardRenderer
                 default => 'ok',
             };
 
+            $title = '' !== $g->driver ? 'SQL · '.$g->driver : 'SQL Details';
+            if ($g->async) {
+                $title .= ' · async send';
+            }
             $detailRows = [
-                UiBox::sectionHeader('SQL Details', $leftW, $locTag, Theme::TEXT_BRIGHT),
+                UiBox::sectionHeader($title, $leftW, Format::truncate($locTag, max(8, $leftW - Format::strLen($title) - 4)), Theme::TEXT_BRIGHT),
             ];
             $detailRows = array_merge($detailRows, self::renderMetricGrid([
-                ['Executions', Format::count($g->count).'x'],
-                ['Total SQL', Format::ns($g->totalNs).' ('.Format::pct($g->totalNs, $duration).')'],
-                ['Avg Query', Format::ns($g->avgNs())],
-                ['Max Query', Format::ns($g->maxNs)],
+                [$g->async ? 'Sends' : 'Executions', Format::count($g->count).'x'],
+                [$g->async ? 'Total send' : 'Total SQL', Format::ns($g->totalNs).' ('.Format::pct($g->totalNs, $duration).')'],
+                [$g->async ? 'Avg send' : 'Avg Query', Format::ns($g->avgNs())],
+                [$g->async ? 'Max send' : 'Max Query', Format::ns($g->maxNs)],
             ], $leftW, $compactBottom));
             $detailRows[] = Ansi::style(Theme::MUTED, Theme::BG).'Caller   '
                 .Ansi::style(Theme::TEAL, Theme::BG, true).Format::truncate($g->displayCaller(), max(10, $leftW - 9));
@@ -1241,12 +1247,28 @@ final class DashboardRenderer
 
         $lines[] = UiBox::rule($cols);
 
+        $query = strtolower($state->searchQuery);
+        $changes = $diff->workChanges;
+        if ('' !== $query) {
+            $changes = array_values(array_filter($changes, static fn (array $change): bool => str_contains(strtolower($change['label']), $query)));
+        }
+        $visible = min(3, \count($changes), max(0, $height - \count($lines) - 4));
+        for ($i = 0; $i < $visible; $i++) {
+            $change = $changes[$i];
+            $more = $i === $visible - 1 && \count($changes) > $visible ? '  +'.(\count($changes) - $visible).' more' : '';
+            $calls = Format::count($change['before']).' → '.Format::count($change['after']);
+            $labelW = min(36, $cols - 15 - Format::strLen($calls.$more));
+            $lines[] = Ansi::style(Theme::MUTED, Theme::BG).Ansi::pad(0 === $i ? 'Changed calls' : '', 15)
+                .Ansi::style(Theme::TEXT_BRIGHT, Theme::BG).Ansi::pad(Format::truncate($change['label'], $labelW - 1), $labelW)
+                .Ansi::style(Theme::BRAND, Theme::BG, true).$calls
+                .Ansi::style(Theme::MUTED, Theme::BG).$more;
+        }
+
         // Function deltas table
         $tableH = max(4, $height - \count($lines));
         $listH = max(2, $tableH - 2);
 
         $fns = $diff->functions;
-        $query = strtolower($state->searchQuery);
         if ('' !== $query) {
             $fns = array_values(array_filter(
                 $fns,
@@ -1573,7 +1595,7 @@ final class DashboardRenderer
     private static function diagColor(string $kind): array
     {
         return match ($kind) {
-            Diagnostic::KIND_N_PLUS_ONE, Diagnostic::KIND_SQL_DUP => Theme::RED,
+            Diagnostic::KIND_N_PLUS_ONE, Diagnostic::KIND_SQL_DUP, Diagnostic::KIND_TX_HTTP => Theme::RED,
             Diagnostic::KIND_SQL_SLOW => Theme::TEAL,
             Diagnostic::KIND_HTTP, Diagnostic::KIND_HTTP_SEQ => Theme::HTTP,
             Diagnostic::KIND_SESSION, Diagnostic::KIND_COMPILE => Theme::AMBER,

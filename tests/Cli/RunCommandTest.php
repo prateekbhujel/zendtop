@@ -243,4 +243,54 @@ PHP;
         $this->assertStringContainsString('#define PHP_ZENDTOP_VERSION "'.$ver.'"', $hdr);
         $this->assertStringContainsString('VERSION="${ZENDTOP_VERSION:-v'.$ver.'}"', $inst);
     }
+
+    public function testUnknownCommandDoctorInvalidExtAndBenchChildFailure(): void
+    {
+        // Unknown command must exit 2, never 0
+        [$rcUnknown, , $errUnknown] = self::runShell([PHP_BINARY, self::binPath(), 'chek']);
+        $this->assertSame(2, $rcUnknown);
+        $this->assertStringContainsString('Unknown command: chek', $errUnknown);
+
+        // doctor must reject a non-library file in ZENDTOP_EXTENSION
+        $readme = self::rootDir().'/README.md';
+        [$rcDoc, $outDoc] = self::runShell(
+            [PHP_BINARY, self::binPath(), 'doctor'],
+            ['ZENDTOP_EXTENSION' => $readme],
+        );
+        $this->assertSame(1, $rcDoc, $outDoc);
+        $this->assertStringContainsString('invalid ZENDTOP_EXTENSION', $outDoc);
+
+        // Corrupt shared library must fail the real extension load probe
+        $fakeSo = $this->tmpDir().'/fake.so';
+        file_put_contents($fakeSo, "\x7fELF".str_repeat("\0", 64));
+        [$rcFake, $outFake] = self::runShell(
+            [PHP_BINARY, self::binPath(), 'doctor'],
+            ['ZENDTOP_EXTENSION' => $fakeSo],
+        );
+        $this->assertSame(1, $rcFake, $outFake);
+        $this->assertStringContainsString('failed to load', $outFake);
+
+        // bench must fail if the benchmarked command exits non-zero
+        [$rcBench, , $errBench] = self::runShell([
+            PHP_BINARY, self::binPath(), 'bench', '--runs=1', '--', PHP_BINARY, '-r', 'exit(3);',
+        ]);
+        $this->assertSame(1, $rcBench);
+        $this->assertStringContainsString('exited with status 3', $errBench);
+
+        // Explicit /path/to/php executable must not be replaced by PHP_BINARY
+        if ('Windows' !== \PHP_OS_FAMILY) {
+            $wrapperDir = $this->tmpDir().'/custom-bin';
+            mkdir($wrapperDir, 0700, true);
+            $marker = $this->tmpDir().'/custom-php-used.txt';
+            $wrapper = $wrapperDir.'/php';
+            file_put_contents($wrapper, "#!/bin/sh\necho used > ".escapeshellarg($marker)."\nexec ".escapeshellarg(PHP_BINARY)." \"\$@\"\n");
+            chmod($wrapper, 0755);
+
+            [$rcCustom, , $errCustom] = self::runShell([
+                PHP_BINARY, self::binPath(), 'run', '--summary', '--', $wrapper, '-r', 'echo 1;',
+            ]);
+            $this->assertSame(0, $rcCustom, $errCustom);
+            $this->assertFileExists($marker);
+        }
+    }
 }

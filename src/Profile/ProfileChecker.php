@@ -40,55 +40,68 @@ final class ProfileChecker
         $offenders = [];
         $notes = [];
 
-        $dropped = $target->sqlDropped + $target->httpDropped + $target->nodesDropped;
-        if ($dropped > 0) {
-            $notes[] = sprintf(
-                'Partial capture on target profile: dropped %d SQL, %d HTTP, and %d call nodes.',
-                $target->sqlDropped,
-                $target->httpDropped,
-                $target->nodesDropped,
-            );
-        }
-        if (null !== $baseline) {
-            $baseDropped = $baseline->sqlDropped + $baseline->httpDropped + $baseline->nodesDropped;
-            if ($baseDropped > 0) {
+        foreach (['target' => $target, 'baseline' => $baseline] as $side => $profile) {
+            if (null === $profile) {
+                continue;
+            }
+            if ($profile->wallNs <= 0 && $profile->peakMemBytes <= 0 && !$profile->nodes && !$profile->sqlEvents && !$profile->httpEvents) {
+                throw new \RuntimeException(sprintf('Empty %s profile "%s".', $side, $profile->sourcePath));
+            }
+            if ($profile->sqlDropped || $profile->httpDropped || $profile->nodesDropped) {
                 $notes[] = sprintf(
-                    'Partial capture on baseline profile: dropped %d SQL, %d HTTP, and %d call nodes.',
-                    $baseline->sqlDropped,
-                    $baseline->httpDropped,
-                    $baseline->nodesDropped,
+                    'Partial capture on %s profile: dropped %d SQL, %d HTTP, and %d call nodes.',
+                    $side,
+                    $profile->sqlDropped,
+                    $profile->httpDropped,
+                    $profile->nodesDropped,
+                );
+            }
+            if ('sampled' === $profile->peakMemMode && (isset($rules['max_mem_bytes']) || isset($rules['max_mem_delta']))) {
+                $notes[] = sprintf(
+                    'Peak memory on %s profile was sampled at call boundaries (worker mode); short allocations can be missed.',
+                    $side,
                 );
             }
         }
 
-        if (!empty($rules['no_n1'])) {
-            $n1 = $target->nPlusOneCount();
-            $ok = 0 === $n1;
-            $checks[] = [
-                'name' => 'SQL N+1',
-                'passed' => $ok,
-                'actual' => (string) $n1,
-                'limit' => '0',
-            ];
-            if (!$ok) {
-                $offenders = array_merge($offenders, self::describeSqlN1($target));
+        foreach (['no_n1' => 'no_new_n1', 'no_http_loops' => 'no_new_http_loops'] as $absolute => $delta) {
+            $compare = null !== $baseline && !empty($rules[$delta]);
+            if (empty($rules[$absolute]) && !$compare) {
+                continue;
+            }
+
+            $sql = 'no_n1' === $absolute;
+            $name = $sql ? 'SQL N+1' : 'HTTP loops';
+            $groups = self::loops($target, $sql);
+            $partial = self::incomplete($target, $sql);
+            if (!empty($rules[$absolute])) {
+                $checks[] = self::loopCheck($name, \count($groups), $partial);
+            }
+            if ($compare) {
+                $new = self::newLoops($groups, self::loops($baseline, $sql));
+                $checks[] = self::loopCheck($name.' delta', \count($new), $partial || self::incomplete($baseline, $sql), true);
+                if (empty($rules[$absolute])) {
+                    $groups = $new;
+                }
+            }
+            foreach (\array_slice($groups, 0, 5) as $group) {
+                $node = $target->resolveEventNode($group->nodeId, $group->caller);
+                $path = $target->callPathForNode($node);
+                $via = \count($path) > 1 ? ' ('.implode(' -> ', \array_slice($path, -3)).')' : '';
+                $offenders[] = sprintf(
+                    '[%s] %dx (%s) at %s%s: %s',
+                    $sql ? 'N+1' : 'HTTP LOOP',
+                    $group->count,
+                    Format::ns($group instanceof SqlGroup ? $group->totalNs : $group->wallNs()),
+                    $group->tableLocation(),
+                    $via,
+                    Format::truncate($group instanceof SqlGroup ? $group->normalizedSql : $group->normalizedUrl, 80),
+                );
             }
         }
 
-        if (!empty($rules['no_http_loops'])) {
-            $loops = $target->httpNPlusOneCount();
-            $ok = 0 === $loops;
-            $checks[] = [
-                'name' => 'HTTP loops',
-                'passed' => $ok,
-                'actual' => (string) $loops,
-                'limit' => '0',
-            ];
-            if (!$ok) {
-                $offenders = array_merge($offenders, self::describeHttpLoops($target));
-            }
-        }
-
+        // A dropped node can skip the driver hook entirely, even if no event drops were counted.
+        $missingNodes = $target->nodesDropped > 0;
         $targetSql = $target->totalSql + $target->sqlDropped;
         $targetHttp = $target->totalHttp + $target->httpDropped;
 
@@ -96,8 +109,8 @@ final class ProfileChecker
             $ok = $targetSql <= $rules['max_sql'];
             $checks[] = [
                 'name' => 'SQL queries',
-                'passed' => $ok,
-                'actual' => Format::count($targetSql),
+                'passed' => !$missingNodes && $ok,
+                'actual' => $missingNodes ? 'incomplete' : Format::count($targetSql),
                 'limit' => '<= '.Format::count($rules['max_sql']),
             ];
         }
@@ -106,67 +119,48 @@ final class ProfileChecker
             $ok = $targetHttp <= $rules['max_http'];
             $checks[] = [
                 'name' => 'HTTP calls',
-                'passed' => $ok,
-                'actual' => Format::count($targetHttp),
+                'passed' => !$missingNodes && $ok,
+                'actual' => $missingNodes ? 'incomplete' : Format::count($targetHttp),
                 'limit' => '<= '.Format::count($rules['max_http']),
             ];
         }
 
         if (isset($rules['max_mem_bytes'])) {
-            $ok = $target->peakMemBytes <= $rules['max_mem_bytes'];
+            $sampled = 'sampled' === $target->peakMemMode;
+            $ok = !$sampled && $target->peakMemBytes <= $rules['max_mem_bytes'];
+            $actual = Format::bytes($target->peakMemBytes);
+            $limit = Format::bytes($rules['max_mem_bytes']);
+            if ($sampled) {
+                $actual .= ' (sampled)';
+            } elseif (!$ok && $actual === $limit) {
+                $actual .= sprintf(' (+%s)', Format::bytes($target->peakMemBytes - $rules['max_mem_bytes']));
+            }
             $checks[] = [
                 'name' => 'Peak memory',
                 'passed' => $ok,
-                'actual' => Format::bytes($target->peakMemBytes),
-                'limit' => '<= '.Format::bytes($rules['max_mem_bytes']),
+                'actual' => $actual,
+                'limit' => '<= '.$limit,
             ];
         }
 
         if (isset($rules['max_wall_ns'])) {
             $ok = $target->wallNs <= $rules['max_wall_ns'];
+            $actual = Format::ns($target->wallNs);
+            $limit = Format::ns($rules['max_wall_ns']);
+            if (!$ok && $actual === $limit) {
+                $actual .= sprintf(' (+%s)', Format::ns($target->wallNs - $rules['max_wall_ns']));
+            }
             $checks[] = [
                 'name' => 'Wall time',
                 'passed' => $ok,
-                'actual' => Format::ns($target->wallNs),
-                'limit' => '<= '.Format::ns($rules['max_wall_ns']),
+                'actual' => $actual,
+                'limit' => '<= '.$limit,
             ];
         }
 
         if (null !== $baseline) {
             $baseSql = $baseline->totalSql + $baseline->sqlDropped;
             $baseHttp = $baseline->totalHttp + $baseline->httpDropped;
-
-            if (!empty($rules['no_new_n1'])) {
-                $b = $baseline->nPlusOneCount();
-                $a = $target->nPlusOneCount();
-                $d = $a - $b;
-                $ok = $a <= $b;
-                $checks[] = [
-                    'name' => 'SQL N+1 delta',
-                    'passed' => $ok,
-                    'actual' => sprintf('%d -> %d (%s)', $b, $a, ($d > 0 ? '+' : '').$d),
-                    'limit' => '<= +0',
-                ];
-                if (!$ok && empty($rules['no_n1'])) {
-                    $offenders = array_merge($offenders, self::describeSqlN1($target, $baseline));
-                }
-            }
-
-            if (!empty($rules['no_new_http_loops'])) {
-                $b = $baseline->httpNPlusOneCount();
-                $a = $target->httpNPlusOneCount();
-                $d = $a - $b;
-                $ok = $a <= $b;
-                $checks[] = [
-                    'name' => 'HTTP loops delta',
-                    'passed' => $ok,
-                    'actual' => sprintf('%d -> %d (%s)', $b, $a, ($d > 0 ? '+' : '').$d),
-                    'limit' => '<= +0',
-                ];
-                if (!$ok && empty($rules['no_http_loops'])) {
-                    $offenders = array_merge($offenders, self::describeHttpLoops($target, $baseline));
-                }
-            }
 
             if (isset($rules['max_sql_delta'])) {
                 $checks[] = self::evalDelta(
@@ -176,6 +170,7 @@ final class ProfileChecker
                     $rules['max_sql_delta'],
                     static fn (int $v): string => Format::count($v),
                     static fn (int $d): string => ($d > 0 ? '+' : '').Format::count($d),
+                    $missingNodes || $baseline->nodesDropped > 0,
                 );
             }
 
@@ -187,6 +182,7 @@ final class ProfileChecker
                     $rules['max_http_delta'],
                     static fn (int $v): string => Format::count($v),
                     static fn (int $d): string => ($d > 0 ? '+' : '').Format::count($d),
+                    $missingNodes || $baseline->nodesDropped > 0,
                 );
             }
 
@@ -198,6 +194,8 @@ final class ProfileChecker
                     $rules['max_mem_delta'],
                     static fn (int $v): string => Format::bytes($v),
                     static fn (int $d): string => Format::signedBytes($d),
+                    'sampled' === $target->peakMemMode || 'sampled' === $baseline->peakMemMode,
+                    'sampled',
                 );
             }
 
@@ -404,6 +402,8 @@ final class ProfileChecker
         array $spec,
         callable $fmtVal,
         callable $fmtDelta,
+        bool $incomplete = false,
+        string $incompleteLabel = 'incomplete',
     ): array {
         $delta = $after - $before;
         if ('pct' === $spec['kind']) {
@@ -415,137 +415,88 @@ final class ProfileChecker
             $max = $spec['value'];
             $ok = $delta <= $max;
             $limit = '<= +'.$fmtVal($max);
-            $actual = sprintf('%s -> %s (%s)', $fmtVal($before), $fmtVal($after), $fmtDelta($delta));
+            $fmtD = $fmtDelta($delta);
+            if (!$ok && $fmtD === '+'.$fmtVal($max)) {
+                $fmtD .= sprintf(' (+%s over)', $fmtVal($delta - $max));
+            }
+            $actual = sprintf('%s -> %s (%s)', $fmtVal($before), $fmtVal($after), $fmtD);
         }
 
         return [
             'name' => $name,
-            'passed' => $ok,
-            'actual' => $actual,
+            'passed' => !$incomplete && $ok,
+            'actual' => $incomplete ? $incompleteLabel : $actual,
             'limit' => $limit,
         ];
     }
 
-    /** @return list<string> */
-    private static function describeSqlN1(Profile $p, ?Profile $baseline = null): array
+    private static function incomplete(Profile $p, bool $sql): bool
     {
-        $baseItems = [];
-        if (null !== $baseline) {
-            foreach ($baseline->sqlGroups() as $bg) {
-                if (SqlGroup::SEVERITY_N_PLUS_ONE === $bg->severity && !$bg->identicalRaw) {
-                    $baseItems[] = [$bg->normalizedSql, $bg->tableLocation()];
-                }
-            }
-        }
-
-        $targetItems = [];
-        foreach ($p->sqlGroups() as $g) {
-            if (SqlGroup::SEVERITY_N_PLUS_ONE === $g->severity && !$g->identicalRaw) {
-                $targetItems[] = [
-                    $g->normalizedSql,
-                    $g->tableLocation(),
-                    sprintf(
-                        '[N+1] %dx (%s) at %s: %s',
-                        $g->count,
-                        Format::ns($g->totalNs),
-                        $g->tableLocation(),
-                        Format::truncate($g->normalizedSql, 80),
-                    ),
-                ];
-            }
-        }
-
-        return self::filterNewOffenders($targetItems, $baseItems, null !== $baseline);
+        return $p->nodesDropped > 0 || ($sql
+            ? $p->sqlDropped > 0 || $p->totalSql !== \count($p->sqlEvents)
+            : $p->httpDropped > 0 || $p->totalHttp !== \count($p->httpEvents));
     }
 
-    /** @return list<string> */
-    private static function describeHttpLoops(Profile $p, ?Profile $baseline = null): array
+    /** @return array{name: string, passed: bool, actual: string, limit: string} */
+    private static function loopCheck(string $name, int $count, bool $partial, bool $new = false): array
     {
-        $baseItems = [];
-        if (null !== $baseline) {
-            foreach ($baseline->httpGroups() as $bg) {
-                if (HttpGroup::SEVERITY_N_PLUS_ONE === $bg->severity) {
-                    $baseItems[] = [$bg->normalizedUrl, $bg->tableLocation()];
-                }
-            }
-        }
+        return [
+            'name' => $name,
+            'passed' => !$partial && 0 === $count,
+            'actual' => $partial ? 'incomplete' : $count.($new ? ' new' : ''),
+            'limit' => '0',
+        ];
+    }
 
-        $targetItems = [];
-        foreach ($p->httpGroups() as $hg) {
-            if (HttpGroup::SEVERITY_N_PLUS_ONE === $hg->severity) {
-                $targetItems[] = [
-                    $hg->normalizedUrl,
-                    $hg->tableLocation(),
-                    sprintf(
-                        '[HTTP LOOP] %dx (%s) at %s: %s',
-                        $hg->count,
-                        Format::ns($hg->wallNs()),
-                        $hg->tableLocation(),
-                        Format::truncate($hg->normalizedUrl, 80),
-                    ),
-                ];
-            }
-        }
-
-        return self::filterNewOffenders($targetItems, $baseItems, null !== $baseline);
+    /** @return array<int, SqlGroup|HttpGroup> */
+    private static function loops(Profile $profile, bool $sql): array
+    {
+        return $sql
+            ? array_filter($profile->sqlGroups(), static fn (SqlGroup $g) => SqlGroup::SEVERITY_N_PLUS_ONE === $g->severity && !$g->identicalRaw)
+            : array_filter($profile->httpGroups(), static fn (HttpGroup $g) => HttpGroup::SEVERITY_N_PLUS_ONE === $g->severity);
     }
 
     /**
-     * @param list<array{0: string, 1: string, 2: string}> $targets
-     * @param list<array{0: string, 1: string}>            $baselines
-     * @return list<string>
+     * @param array<int, SqlGroup|HttpGroup> $target
+     * @param array<int, SqlGroup|HttpGroup> $baseline
+     * @return array<int, SqlGroup|HttpGroup>
      */
-    private static function filterNewOffenders(array $targets, array $baselines, bool $hasBaseline): array
+    private static function newLoops(array $target, array $baseline): array
     {
-        $all = array_slice(array_column($targets, 2), 0, 5);
-        if (!$hasBaseline) {
-            return $all;
+        // Match exact lines first. Each remaining baseline site can explain one line move.
+        $lines = $remaining = [];
+        foreach ($baseline as $group) {
+            $key = self::origin($group);
+            $lines[$key][$group->line] = ($lines[$key][$group->line] ?? 0) + 1;
+            $remaining[$key] = ($remaining[$key] ?? 0) + 1;
         }
-
-        /** @var array<string, int> $exactPool */
-        $exactPool = [];
-        /** @var array<string, int> $originPool */
-        $originPool = [];
-        foreach ($baselines as [$sig, $loc]) {
-            $ek = $sig."\0".$loc;
-            $exactPool[$ek] = ($exactPool[$ek] ?? 0) + 1;
-            $ok = $sig."\0".self::stripLocationLine($loc);
-            $originPool[$ok] = ($originPool[$ok] ?? 0) + 1;
-        }
-
-        $unmatched = [];
-        foreach ($targets as $item) {
-            [$sig, $loc] = $item;
-            $ek = $sig."\0".$loc;
-            if (($exactPool[$ek] ?? 0) > 0) {
-                $exactPool[$ek]--;
-                $ok = $sig."\0".self::stripLocationLine($loc);
-                if (($originPool[$ok] ?? 0) > 0) {
-                    $originPool[$ok]--;
-                }
-                continue;
+        foreach ($target as $i => $group) {
+            $key = self::origin($group);
+            if (($lines[$key][$group->line] ?? 0) > 0) {
+                --$lines[$key][$group->line];
+                --$remaining[$key];
+                unset($target[$i]);
             }
-            $unmatched[] = $item;
         }
-
-        $onlyNew = [];
-        foreach ($unmatched as [$sig, $loc, $line]) {
-            $ok = $sig."\0".self::stripLocationLine($loc);
-            if (($originPool[$ok] ?? 0) > 0) {
-                $originPool[$ok]--;
-                continue;
-            }
-            $onlyNew[] = $line;
-            if (\count($onlyNew) >= 5) {
-                break;
+        foreach ($target as $i => $group) {
+            $key = self::origin($group);
+            if (($remaining[$key] ?? 0) > 0) {
+                --$remaining[$key];
+                unset($target[$i]);
             }
         }
 
-        return [] !== $onlyNew ? $onlyNew : $all;
+        return $target;
     }
 
-    private static function stripLocationLine(string $loc): string
+    private static function origin(SqlGroup|HttpGroup $group): string
     {
-        return preg_replace('/:\d+$/', '', $loc) ?? $loc;
+        $pattern = $group instanceof SqlGroup ? $group->driver."\0".$group->normalizedSql : $group->normalizedUrl;
+        $caller = $group->displayCaller();
+        // PHP 8.4+ embeds the declaration line in a closure name.
+        $caller = preg_replace('/:\d+(?=\})/', '', $caller) ?? $caller;
+        $file = basename(str_replace('\\', '/', $group->file));
+
+        return $pattern."\0".$caller."\0".$file;
     }
 }

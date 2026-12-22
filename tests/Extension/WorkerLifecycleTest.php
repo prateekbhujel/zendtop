@@ -240,6 +240,11 @@ PHP);
         $this->assertSame('App\\Jobs\\SendInvoice', $p1->label);
         $this->assertSame('App\\Jobs\\SendInvoice', $p1->displayScript());
         $this->assertSame(0, $p1->totalSql);
+        $this->assertSame('sampled', $p0->peakMemMode);
+        // Sampled worker peak memory must not falsely pass --max-mem budgets
+        [$memRc, $memOut] = self::runShell([PHP_BINARY, self::binPath(), 'check', $res2['written'][0], '--max-mem=64M']);
+        $this->assertSame(1, $memRc, $memOut);
+        $this->assertStringContainsString('(sampled)', $memOut);
         // Iteration 0's temporary 3MB spike must not poison Iteration 1's peak_mem_bytes.
         $this->assertGreaterThan($p1->peakMemBytes + 1_500_000, $p0->peakMemBytes);
 
@@ -367,5 +372,79 @@ PHP);
         $this->assertSame(0, $rcMin);
         $this->assertSame('null', trim($outMin));
         $this->assertFileDoesNotExist($fastOut);
+    }
+
+    public function testWorkerCapturesPreAddedCurlMultiHandlesAcrossJobs(): void
+    {
+        if (!\function_exists('curl_multi_init')) {
+            $this->markTestSkipped('ext-curl not loaded');
+        }
+
+        $srvFile = $this->tmpDir().'/worker_http_srv.php';
+        file_put_contents($srvFile, '<?php usleep(3000); echo "OK";');
+        $port = self::allocateFreePort();
+        $nullDev = self::nullDevice();
+        $srv = proc_open(
+            [PHP_BINARY, '-S', "127.0.0.1:{$port}", $srvFile],
+            [0 => ['file', $nullDev, 'r'], 1 => ['file', $nullDev, 'w'], 2 => ['file', $nullDev, 'w']],
+            $pipes,
+        );
+
+        try {
+            $this->assertTrue(self::waitForPort($port));
+
+            $out1 = $this->tmpDir().'/multi_job1.ztp';
+            $out2 = $this->tmpDir().'/multi_job2.ztp';
+            $out1Export = var_export($out1, true);
+            $out2Export = var_export($out2, true);
+            $script = $this->tmpDir().'/worker_multi_http.php';
+            file_put_contents($script, <<<PHP
+<?php
+\$mh = curl_multi_init();
+\$ch = curl_init('http://127.0.0.1:{$port}/preadded');
+curl_setopt(\$ch, CURLOPT_RETURNTRANSFER, true);
+curl_multi_add_handle(\$mh, \$ch);
+
+function runBatch(CurlMultiHandle \$mh): void {
+    do {
+        \$status = curl_multi_exec(\$mh, \$active);
+        if (\$active) {
+            curl_multi_select(\$mh, 0.05);
+        }
+    } while (\$active && \$status === CURLM_OK);
+}
+
+zendtop_start('job-1', {$out1Export});
+runBatch(\$mh);
+zendtop_stop();
+
+curl_multi_remove_handle(\$mh, \$ch);
+curl_setopt(\$ch, CURLOPT_URL, 'http://127.0.0.1:{$port}/job2');
+curl_multi_add_handle(\$mh, \$ch);
+
+zendtop_start('job-2', {$out2Export});
+runBatch(\$mh);
+zendtop_stop();
+
+curl_multi_remove_handle(\$mh, \$ch);
+curl_multi_close(\$mh);
+PHP);
+
+            [$code, , $err] = self::runShell([
+                PHP_BINARY, '-d', 'extension="'.self::extPath().'"', '-d', 'zendtop.worker=1', $script,
+            ]);
+            $this->assertSame(0, $code, $err);
+
+            $p1 = ProfileLoader::loadFile($out1);
+            $p2 = ProfileLoader::loadFile($out2);
+            $this->assertSame(1, $p1->totalHttp);
+            $this->assertSame(0, $p1->httpDropped);
+            $this->assertStringContainsString('/preadded', $p1->httpEvents[0]->url);
+            $this->assertSame(1, $p2->totalHttp);
+            $this->assertSame(0, $p2->httpDropped);
+            $this->assertStringContainsString('/job2', $p2->httpEvents[0]->url);
+        } finally {
+            self::terminateProcess($srv);
+        }
     }
 }
