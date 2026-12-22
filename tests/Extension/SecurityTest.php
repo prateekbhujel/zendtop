@@ -182,7 +182,7 @@ final class SecurityTest extends TestCase
             'nodes' => [],
         ], \JSON_THROW_ON_ERROR));
         $mdUri = MarkdownDiffExporter::export(ProfileDiff::compare($uriOnly, $uriOnly));
-        $this->assertStringContainsString("`GETRED /orders'![x](https://evil.test) ## Fake`", $mdUri);
+        $this->assertStringContainsString("`GETRED /orders'![x](https://evil.test)`", $mdUri);
 
         $badPathProf = ProfileLoader::fromJson(json_encode([
             'version' => 1,

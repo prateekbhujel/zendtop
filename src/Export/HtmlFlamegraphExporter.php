@@ -100,7 +100,7 @@ final class HtmlFlamegraphExporter
                 'inPdoTx' => $ev instanceof HttpEvent && $ev->inPdoTx,
                 'startNs' => max(0, $ev->startNs),
                 'ns' => max(0, $ev->ns),
-                'label' => $ev instanceof SqlEvent ? QueryNormalizer::normalize($ev->sql) : $ev->url,
+                'label' => $ev instanceof SqlEvent ? QueryNormalizer::normalize($ev->sql, $ev->driver) : $ev->url,
                 'loc' => '' !== $ev->file ? basename($ev->file).($ev->line > 0 ? ':'.$ev->line : '') : Format::cleanFuncName($ev->caller),
             ];
         }

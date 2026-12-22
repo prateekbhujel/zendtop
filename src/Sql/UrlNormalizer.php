@@ -76,8 +76,9 @@ final class UrlNormalizer
                 ];
             }
 
-            $proc = $ev->process ?? 0;
-            $buckets[$key]['perProc'][$proc] = ($buckets[$key]['perProc'][$proc] ?? 0) + 1;
+            if (null !== $ev->process) {
+                $buckets[$key]['perProc'][$ev->process] = ($buckets[$key]['perProc'][$ev->process] ?? 0) + 1;
+            }
             if ($ev->nodeId >= 0) {
                 $buckets[$key]['nodeNs'][$ev->nodeId] = ($buckets[$key]['nodeNs'][$ev->nodeId] ?? 0) + max(1, $ev->ns);
             }
@@ -95,7 +96,7 @@ final class UrlNormalizer
         $groups = [];
         foreach ($buckets as $b) {
             $count = \count($b['events']);
-            $maxPerProc = [] !== $b['perProc'] ? max($b['perProc']) : $count;
+            $maxPerProc = [] !== $b['perProc'] ? max($b['perProc']) : 0;
             if ($maxPerProc >= $loopThreshold) {
                 $severity = HttpGroup::SEVERITY_N_PLUS_ONE;
             } elseif ($b['maxNs'] >= $slowNs) {

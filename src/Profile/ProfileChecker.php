@@ -410,7 +410,11 @@ final class ProfileChecker
             $allowed = $before > 0 ? ($before * ($spec['value'] / 100.0)) : 0.0;
             $ok = $delta <= $allowed + 1e-9;
             $limit = sprintf('<= +%s%%', rtrim(rtrim(sprintf('%.2f', $spec['value']), '0'), '.'));
-            $actual = sprintf('%s -> %s (%s)', $fmtVal($before), $fmtVal($after), Format::deltaPct($before, $after));
+            $pct = Format::deltaPct($before, $after);
+            if (!$ok && $before > 0 && (float) $pct <= round($spec['value'], 2)) {
+                $pct .= sprintf(', +%s over', $fmtVal($delta - (int) floor($allowed + 1e-9)));
+            }
+            $actual = sprintf('%s -> %s (%s)', $fmtVal($before), $fmtVal($after), $pct);
         } else {
             $max = $spec['value'];
             $ok = $delta <= $max;
@@ -432,9 +436,12 @@ final class ProfileChecker
 
     private static function incomplete(Profile $p, bool $sql): bool
     {
-        return $p->nodesDropped > 0 || ($sql
-            ? $p->sqlDropped > 0 || $p->totalSql !== \count($p->sqlEvents)
-            : $p->httpDropped > 0 || $p->totalHttp !== \count($p->httpEvents));
+        $events = $sql ? $p->sqlEvents : $p->httpEvents;
+
+        return $p->nodesDropped > 0
+            || ($sql ? $p->sqlDropped : $p->httpDropped) > 0
+            || ($sql ? $p->totalSql : $p->totalHttp) !== \count($events)
+            || ($p->processes > 1 && \in_array(null, array_column($events, 'process'), true));
     }
 
     /** @return array{name: string, passed: bool, actual: string, limit: string} */

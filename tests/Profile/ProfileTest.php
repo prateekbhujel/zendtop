@@ -39,6 +39,45 @@ final class ProfileTest extends TestCase
         $this->assertStringNotContainsString('Tracing settings differ', MarkdownDiffExporter::export(ProfileDiff::compare($all, $all)));
     }
 
+    public function testLegacyRequestAndDialectLiteralsStayOutOfExports(): void
+    {
+        $p = ProfileLoader::fromJson(json_encode([
+            'version' => 1,
+            'meta' => ['http_method' => 'GET', 'http_uri' => '/orders?token=private.request#frag'],
+            'sql' => [
+                ['driver' => 'pgsql', 'sql' => 'SELECT $tag$private.pg$tag$, $$private.other$$ FROM "orders"', 'start_ns' => 0],
+                ['driver' => 'pgsql', 'sql' => 'SELECT $1, $x$private.clipped', 'start_ns' => 1],
+                ['driver' => 'mysql', 'sql' => 'SELECT "private.mysql\"quoted" # private.comment', 'start_ns' => 2],
+                ['driver' => 'sqlite', 'sql' => 'SELECT "private.sqlite" FROM "orders"', 'start_ns' => 3],
+                ['driver' => 'sqlite', 'sql' => "SELECT 'C:\\', 'private.path'", 'start_ns' => 4],
+                ['driver' => 'pgsql', 'sql' => "SELECT 'C:\\', 'private.path'", 'start_ns' => 5],
+                ['driver' => 'mysql', 'sql' => 'SELECT "C:\\", "private.path"', 'start_ns' => 6],
+            ],
+        ], \JSON_THROW_ON_ERROR));
+        $this->assertSame('GET /orders', $p->displayScript());
+        $sql = array_column($p->sqlGroups(), 'normalizedSql');
+        $this->assertContains('SELECT ?, ? FROM "orders"', $sql);
+        $this->assertContains('SELECT $1, ?', $sql);
+        $this->assertContains('SELECT ? FROM "orders"', $sql);
+        $this->assertContains('SELECT ?, ?', $sql);
+        $this->assertStringNotContainsString('private.', HtmlFlamegraphExporter::export($p));
+        $this->assertStringNotContainsString('private.', MarkdownDiffExporter::export(ProfileDiff::compare($p, $p)));
+    }
+
+    public function testWriteComparisonSeparatesKnownDriversForTheSameTable(): void
+    {
+        $capture = static fn (string $driver) => ProfileLoader::fromJson(json_encode([
+            'version' => 1, 'sql' => [['sql' => 'INSERT INTO audit_log VALUES (1)', 'driver' => $driver]],
+        ], \JSON_THROW_ON_ERROR));
+        $mysql = $capture('mysql');
+        $this->assertSame([
+            ['label' => '[mysql] INSERT audit_log', 'before' => 1, 'after' => 0],
+            ['label' => '[pgsql] INSERT audit_log', 'before' => 0, 'after' => 1],
+        ], ProfileDiff::compare($mysql, $capture('pgsql'))->workChanges);
+        $this->assertSame([], ProfileDiff::compare($capture(''), $mysql)->workChanges);
+        $this->assertSame([], ProfileDiff::compare($mysql, $capture(''))->workChanges);
+    }
+
     public function testLegacyProfilesKeepUntimedQueriesWithoutInventingAStart(): void
     {
         $p = ProfileLoader::fromJson('{"version":1,"meta":{"wall_ns":800},"sql":[{"sql":"SELECT 1","ns":25}]}');
@@ -94,6 +133,7 @@ final class ProfileTest extends TestCase
         $profile = [
             'version' => 1,
             'meta' => [
+                'http_method' => 'GET', 'http_uri' => '/a?token=private.request',
                 'script' => 'parent.php', 'request_start_ns' => 1000, 'wall_ns' => 300, 'cpu_ns' => 45,
                 'gc_runs' => 2, 'gc_collected' => 10, 'gc_freed_bytes' => 640, 'gc_ns' => 30,
                 'compile_count' => 3, 'compile_ns' => 20, 'sql_dropped' => 1, 'http_dropped' => 2,
@@ -114,6 +154,7 @@ final class ProfileTest extends TestCase
         $this->assertSame(2, ProfileLoader::mergeFilesToFile([$child, $parent], $out));
         $merged = ProfileLoader::loadFile($out);
         $this->assertSame('parent.php', $merged->script);
+        $this->assertStringNotContainsString('private.request', file_get_contents($out));
         $this->assertSame(400, $merged->wallNs);
         $this->assertSame(600, $merged->durationNs());
         $this->assertSame(90, $merged->cpuNs);

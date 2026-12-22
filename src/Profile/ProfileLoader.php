@@ -143,7 +143,7 @@ final class ProfileLoader
             roots: $roots,
             sqlEvents: $sqlEvents,
             httpMethod: Format::sanitizeText((string) ($meta['http_method'] ?? '')),
-            httpUri: Format::sanitizeText((string) ($meta['http_uri'] ?? '')),
+            httpUri: self::requestPath((string) ($meta['http_uri'] ?? '')),
             httpStatus: (int) ($meta['http_status'] ?? 0),
             processes: $processes,
             internalsMode: $internalsMode,
@@ -173,6 +173,12 @@ final class ProfileLoader
             sqlRedacted: (bool) ($meta['sql_redacted'] ?? false),
             pdoTransactions: (bool) ($meta['pdo_transactions'] ?? false),
         );
+    }
+
+    private static function requestPath(string $uri): string
+    {
+        // Older captures included the full request URI.
+        return trim(Format::sanitizeText(substr($uri, 0, strcspn($uri, '?#'))));
     }
 
     /**
@@ -468,7 +474,7 @@ final class ProfileLoader
         }
         if (!empty($primaryMeta['http_method'])) {
             $outMeta['http_method'] = (string) $primaryMeta['http_method'];
-            $outMeta['http_uri'] = (string) ($primaryMeta['http_uri'] ?? '');
+            $outMeta['http_uri'] = self::requestPath((string) ($primaryMeta['http_uri'] ?? ''));
             $outMeta['http_status'] = (int) ($primaryMeta['http_status'] ?? 200);
         }
 

@@ -39,10 +39,21 @@ final readonly class ProfileDiff
         $new = self::writeCounts($after);
         $changes = [];
         foreach ($old + $new as $label => $_) {
-            $b = $old[$label] ?? 0;
-            $a = $new[$label] ?? 0;
-            if ($a !== $b) {
-                $changes[] = ['label' => $label, 'before' => $b, 'after' => $a];
+            $b = $old[$label] ?? [];
+            $a = $new[$label] ?? [];
+            // Legacy captures cannot distinguish drivers. Avoid inventing a move.
+            if (isset($a['']) || isset($b['']) || 1 === \count($a + $b)) {
+                $b = ['' => array_sum($b)];
+                $a = ['' => array_sum($a)];
+            }
+            foreach ($a + $b as $driver => $_count) {
+                if (($a[$driver] ?? 0) !== ($b[$driver] ?? 0)) {
+                    $changes[] = [
+                        'label' => '' === $driver ? $label : "[{$driver}] {$label}",
+                        'before' => $b[$driver] ?? 0,
+                        'after' => $a[$driver] ?? 0,
+                    ];
+                }
             }
         }
         // A write that appeared or vanished deserves a look even if it only ran once.
@@ -66,7 +77,7 @@ final readonly class ProfileDiff
         return $changes;
     }
 
-    /** @return array<string, int> Observed calls by verb and table, irrespective of values or batch size. */
+    /** @return array<string, array<string, int>> Observed calls by verb, table and driver, irrespective of values or batch size. */
     private static function writeCounts(Profile $profile): array
     {
         $name = '(?:[a-z_][a-z0-9_]*|"[a-z_][a-z0-9_]*"|`[a-z_][a-z0-9_]*`)';
@@ -79,7 +90,7 @@ final readonly class ProfileDiff
             }
             $verb = strtoupper(explode(' ', $match[1])[0]);
             $label = $verb.' '.str_replace(['"', '`'], '', $match[2]);
-            $counts[$label] = ($counts[$label] ?? 0) + $group->count;
+            $counts[$label][$group->driver] = ($counts[$label][$group->driver] ?? 0) + $group->count;
         }
 
         return $counts;

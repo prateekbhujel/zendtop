@@ -362,6 +362,43 @@ final class CheckCommandTest extends TestCase
         $this->assertStringContainsString('1.00 MB (+128 B)', $outTight);
     }
 
+    public function testOnlyAProcessWithEnoughCallsAndVaryingValuesCountsAsAnN1(): void
+    {
+        $same = array_fill(0, 5, ['sql' => 'SELECT 1', 'process' => 0]);
+        $varying = array_map(static fn (int $i) => ['sql' => "SELECT {$i}", 'process' => 1], range(2, 6));
+        $short = $this->capture('short', [...$same, ...array_slice($varying, 0, 4)], [], ['processes' => 2]);
+        $full = $this->capture('full', [...$same, ...$varying], [], ['processes' => 2]);
+        $check = [PHP_BINARY, self::binPath(), 'check', '--no-n1'];
+        [$code, $text] = self::runShell([...$check, $short]);
+        $this->assertSame(0, $code, $text);
+        [$code, $text] = self::runShell([...$check, $full]);
+        $this->assertSame(1, $code, $text);
+        $this->assertStringContainsString('[N+1]', $text);
+    }
+
+    public function testLegacyMergedLoopsWithoutProcessIdsAreInconclusive(): void
+    {
+        $file = $this->capture('legacy',
+            array_fill(0, 5, ['sql' => 'SELECT ?']),
+            array_fill(0, 3, ['url' => 'https://example.test/']),
+            ['processes' => 5],
+        );
+        [$code, $text] = self::runShell([PHP_BINARY, self::binPath(), 'check', $file, '--no-n1', '--no-http-loops', '--max-sql=5']);
+        $this->assertSame(1, $code, $text);
+        $this->assertSame(2, substr_count($text, 'incomplete'));
+        $this->assertStringContainsString('[PASS] SQL queries', $text);
+        $this->assertStringNotContainsString('Offending callsites', $text);
+    }
+
+    public function testRoundedPercentFailureIncludesExcess(): void
+    {
+        $before = $this->capture('base', [], [], ['wall_ns' => 200_000_000]);
+        $after = $this->capture('after', [], [], ['wall_ns' => 210_000_001]);
+        [$code, $out] = self::runShell([PHP_BINARY, self::binPath(), 'check', $before, $after, '--max-wall-delta=5%']);
+        $this->assertSame(1, $code, $out);
+        $this->assertStringContainsString('+5.0%, +1ns over', $out);
+    }
+
     public function testMergedMultiProcessProfilesDoNotTriggerFalseLoops(): void
     {
         $files = [];
