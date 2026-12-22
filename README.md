@@ -6,7 +6,7 @@ Find out why a PHP request is slow. `zendtop` records function calls, SQL querie
 
 [Try the interactive report](https://prateekbhujel.github.io/zendtop/demo/flamegraph.html) · [Docs](https://prateekbhujel.github.io/zendtop/) · [Releases](https://github.com/prateekbhujel/zendtop/releases/latest) · [Packagist](https://packagist.org/packages/prateekbhujel/zendtop)
 
-![Inspecting two repeated queries and comparing the fix in zendtop](demo/zendtop-demo.gif)
+![Interactive menu, write and transaction diff, flamegraph, and CI check in zendtop v0.3.0](demo/zendtop-demo.gif)
 
 ## Try it
 
@@ -33,6 +33,19 @@ In `serve`, open [127.0.0.1:8000](http://127.0.0.1:8000), press `Enter` on a req
 Press `b` on the first request, then `d` on the second (or run `zendtop diff before.ztp after.ztp`). Diffs compare wall time, memory, function calls, SQL write counts (`INSERT`/`UPDATE`/`DELETE`) and HTTP calls inside open PDO transactions. In the [orders demo](examples/demo_slow.php), [batching two lookups](examples/demo_fast.php) cuts 607 queries to 9.
 
 To catch regressions in CI, run `zendtop check pr.ztp` in a terminal to pick checks and save `zendtop.json`, then run `zendtop check` with no flags on pull requests.
+
+<details>
+<summary>More screenshots (write and TX diff, TX source view, flamegraph, interactive CI)</summary>
+
+![Diff catching dropped audit_log inserts and an HTTP call inside a PDO transaction](demo/screen-5-tx-diff.png)
+
+![Overview highlighting an HTTP call inside a PDO transaction and its PHP source line](demo/screen-6-tx-overview.png)
+
+![Flamegraph with source preview](demo/screen-2-flamegraph.png)
+
+![Interactive zendtop check saving zendtop.json and inline launcher menu](demo/screen-7-check.png)
+
+</details>
 
 Profiles include raw SQL by default unless `zendtop.redact_sql=1` is set. Review exports before sharing.
 

@@ -701,8 +701,10 @@ foreach ($install as $label => [$language, $command]) {
 $views = [
     'Overview' => ['1-overview', 'Two queries ran 300 times each. Select a finding to see the line that called it.'],
     'Flamegraph' => ['2-flamegraph', 'The widest branch leads to the order items query.'],
-    'SQL' => ['3-sql', 'Both queries ran 300 times. Compare their total time.'],
+    'SQL' => ['3-sql', 'Both queries ran 300 times, tagged with their database driver and PHP line.'],
     'Diff' => ['4-diff', 'Same 300 orders. 607 queries before batching, 9 after.'],
+    'Writes & TX' => ['5-tx-diff', 'Cutting 50 queries to 1 still flags dropped audit_log inserts and an HTTP call inside a PDO transaction.'],
+    'Interactive CI' => ['7-check', 'Save zendtop.json from the checkbox menu, or launch any workflow from bare zendtop.'],
 ];
 $viewTabs = $viewPanels = '';
 foreach ($views as $label => [$file, $caption]) {
