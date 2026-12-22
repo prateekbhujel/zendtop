@@ -2033,15 +2033,17 @@ static zend_object *zt_sql_receiver(zend_execute_data *ex) {
     if (Z_TYPE_P(obj) != IS_OBJECT) {
         return NULL;
     }
-    if (Z_OBJCE_P(obj) == zend_ce_closure) {
-#if PHP_VERSION_ID >= 80600
-        return zend_get_closure_this_ptr(Z_OBJ_P(obj));
-#else
-        zval *bound = zend_get_closure_this_ptr(obj);
-        return bound && Z_TYPE_P(bound) == IS_OBJECT ? Z_OBJ_P(bound) : NULL;
-#endif
+    zend_object *zobj = Z_OBJ_P(obj);
+    if (zobj->ce == zend_ce_closure && zobj->handlers->get_closure) {
+        zend_class_entry *ce = NULL;
+        zend_function *fptr = NULL;
+        zend_object *bound = NULL;
+        if (zobj->handlers->get_closure(zobj, &ce, &fptr, &bound, true) == SUCCESS) {
+            return bound;
+        }
+        return NULL;
     }
-    return Z_OBJ_P(obj);
+    return zobj;
 }
 
 static bool zt_has_open_pdo_tx(void) {
