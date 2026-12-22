@@ -35,6 +35,8 @@ Passing two profile files requires at least one baseline flag, and you can combi
 
 Run `zendtop check pr.ztp`, pick your checks and press F, then Enter to save them. Pass two profiles to save comparison rules. Both sections can share one `zendtop.json` in the project root.
 
+![Interactive zendtop check saving zendtop.json and inline launcher menu](../demo/screen-7-check.png)
+
 ```json
 {
   "check": {

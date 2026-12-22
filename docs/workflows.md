@@ -25,6 +25,8 @@ zendtop groups SQL by database driver. It covers PDO (including first-class call
 
 For `curl_exec`, `curl_multi_*` and HTTP via `file_get_contents`, the summary counts overlapping time once per process. Three parallel 100 ms calls can take about 100 ms together.
 
+![Overview highlighting an HTTP call inside a PDO transaction with source line](../demo/screen-6-tx-overview.png)
+
 ## Compare two requests
 
 Press `q` for the request list. Mark the original request with `b`. Change the code, reload the same page with the same data, then press `d` on the new request.
@@ -38,6 +40,8 @@ zendtop diff before.ztp after.ztp
 ```
 
 In v0.3.0, check **Changed calls**. If `INSERT audit_log` dropped from 6 to 0, verify the audit records. The diff counts calls, so it cannot tell how many rows changed.
+
+![Diff showing dropped audit_log inserts and an HTTP call inside a PDO transaction](../demo/screen-5-tx-diff.png)
 
 Add `--markdown` for a pull request. See [CI checks](ci.md) to catch regressions automatically.
 
