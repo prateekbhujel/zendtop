@@ -60,6 +60,8 @@ zendtop check main.ztp pr.ztp --markdown
 
 ## GitHub Actions
 
+Commit `zendtop.json` with a `check` section. These examples use Composer and PHPUnit. Replace `tests/Feature/OrdersTest.php` with a test that exercises the code you care about.
+
 ```yaml
 name: Perf check
 on: [pull_request]
@@ -72,9 +74,10 @@ jobs:
       - uses: shivammathur/setup-php@v2
         with:
           php-version: '8.4'
+          tools: composer:v2
       - run: composer install --no-interaction --no-progress
-      - run: vendor/bin/zendtop run --summary -o pr.ztp --html=flamegraph.html -- vendor/bin/phpunit tests/Feature/OrdersTest.php
-      - run: vendor/bin/zendtop check pr.ztp --no-n1 --max-sql=25 --max-mem=64M --markdown >> "$GITHUB_STEP_SUMMARY"
+      - run: vendor/bin/zendtop run -o pr.ztp --html=flamegraph.html vendor/bin/phpunit tests/Feature/OrdersTest.php
+      - run: vendor/bin/zendtop check pr.ztp --markdown >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -82,15 +85,18 @@ jobs:
           path: flamegraph.html
 ```
 
+The job summary shows the failed check and any matching calls. The HTML artifact includes file paths and SQL identifiers. Skip the upload if these are private.
+
 ## GitLab CI
+
+Use a runner or project image with PHP, Composer and your app's PHP extensions installed.
 
 ```yaml
 perf_check:
-  image: php:8.4-cli
   script:
     - composer install --no-interaction --no-progress
-    - vendor/bin/zendtop run --summary -o pr.ztp --html=flamegraph.html -- vendor/bin/phpunit tests/Feature/OrdersTest.php
-    - vendor/bin/zendtop check pr.ztp --no-n1 --max-sql=25 --max-mem=64M
+    - vendor/bin/zendtop run -o pr.ztp --html=flamegraph.html vendor/bin/phpunit tests/Feature/OrdersTest.php
+    - vendor/bin/zendtop check pr.ztp
   artifacts:
     when: always
     paths:
@@ -98,6 +104,8 @@ perf_check:
 ```
 
 ## Gitea Actions
+
+Choose a runner with PHP and Composer. Set `runs-on` to its label.
 
 ```yaml
 name: Perf check
@@ -109,10 +117,19 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: composer install --no-interaction --no-progress
-      - run: vendor/bin/zendtop run --summary -o pr.ztp -- vendor/bin/phpunit tests/Feature/OrdersTest.php
-      - run: vendor/bin/zendtop check pr.ztp --no-n1 --max-sql=25 --max-mem=64M
+      - run: vendor/bin/zendtop run -o pr.ztp vendor/bin/phpunit tests/Feature/OrdersTest.php
+      - run: vendor/bin/zendtop check pr.ztp
 ```
 
 ## Offline or air-gapped runners
 
-On runners with internet access, `zendtop` downloads the matching prebuilt extension and checks its SHA-256 sum on first run. On air-gapped runners, preload `extension=/usr/local/lib/zendtop.so` in `php.ini`, point `ZENDTOP_EXTENSION=/usr/local/lib/zendtop.so` at a binary baked into your runner image, or compile locally with `vendor/bin/zendtop build`. No network calls are made when the extension is already present.
+On first use, zendtop looks for a local extension, then tries to download a matching build and verify its SHA-256 checksum.
+
+For an offline runner, include the extension in the image and point zendtop to it. Match the runner's PHP version, architecture and thread safety.
+
+```sh
+export ZENDTOP_EXTENSION=/usr/local/lib/zendtop.so
+vendor/bin/zendtop doctor
+```
+
+You can also load the extension in `php.ini` or run `vendor/bin/zendtop build` on Unix with [PHP development tools](getting-started.md).
