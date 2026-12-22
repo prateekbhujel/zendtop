@@ -33,7 +33,7 @@ Passing two profile files requires at least one baseline flag, and you can combi
 
 ## Zero-flag config (`zendtop.json`)
 
-To avoid repeating flags in CI or locally, commit a `zendtop.json` in your project root (or press `C`/`D` in `zendtop check` when running in a terminal to generate one):
+Run `zendtop check pr.ztp`, pick your checks and press F, then Enter to save them. Pass two profiles to save comparison rules. Both sections can share one `zendtop.json` in the project root.
 
 ```json
 {

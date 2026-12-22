@@ -57,7 +57,7 @@ final class ConfigLoader
             return null;
         }
 
-        return self::parseRuleMap($rawRules, $baselineMode, $path, $section);
+        return self::parseRuleMap($rawRules, $baselineMode, $path);
     }
 
     /**
@@ -66,21 +66,27 @@ final class ConfigLoader
      */
     public static function writeStarter(string $path, array $check, array $compare): void
     {
-        $existing = [];
+        $data = [];
         if (is_file($path)) {
             $raw = @file_get_contents($path);
-            if (\is_string($raw)) {
-                $decoded = json_decode($raw, true);
-                if (\is_array($decoded) && !array_is_list($decoded)) {
-                    $existing = $decoded;
-                }
+            $data = \is_string($raw) ? json_decode($raw, true, 16) : null;
+            if (!\is_array($data) || array_is_list($data) || array_diff(array_keys($data), ['check', 'compare'])) {
+                throw new \RuntimeException("Cannot update invalid {$path}.");
             }
         }
-
-        $data = [
-            'check' => isset($existing['check']) && \is_array($existing['check']) && [] !== $existing['check'] ? $existing['check'] : $check,
-            'compare' => isset($existing['compare']) && \is_array($existing['compare']) && [] !== $existing['compare'] ? $existing['compare'] : $compare,
-        ];
+        foreach (['check' => $check, 'compare' => $compare] as $section => $rules) {
+            if (\array_key_exists($section, $data)) {
+                if (!\is_array($data[$section])) {
+                    throw new \RuntimeException("Invalid {$section} section in {$path}.");
+                }
+                if ([] !== self::parseRuleMap($data[$section], 'compare' === $section, $path)) {
+                    continue;
+                }
+            }
+            if ([] !== $rules) {
+                $data[$section] = $rules;
+            }
+        }
 
         $payload = json_encode(
             $data,
@@ -96,8 +102,9 @@ final class ConfigLoader
      * @param array<string, mixed> $rawRules
      * @return array<string, mixed>
      */
-    private static function parseRuleMap(array $rawRules, bool $baselineMode, string $path, string $section): array
+    public static function parseRuleMap(array $rawRules, bool $baselineMode, string $path = self::FILENAME): array
     {
+        $section = $baselineMode ? 'compare' : 'check';
         $rules = [];
         $hasBaselineRule = false;
 

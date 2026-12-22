@@ -61,7 +61,7 @@ final class InteractiveUxTest extends TestCase
         }
 
         // Inline rounded box fits cleanly within terminal width on both 80x22 and 50x12
-        foreach ([[80, 22], [50, 12]] as [$cols, $rows]) {
+        foreach ([[80, 22], [50, 12], [36, 8]] as [$cols, $rows]) {
             $frame = $menu->renderFrame($cols, $rows, 1);
             $lines = explode("\r\n", $frame);
             $this->assertSame(\count($options) + 3, \count($lines));
@@ -74,6 +74,12 @@ final class InteractiveUxTest extends TestCase
             $this->assertStringContainsString('[A]', $plain);
             $this->assertStringContainsString('[B]', $plain);
             $this->assertStringContainsString('[C]', $plain);
+        }
+
+        foreach ([$menu->renderMultiFrame(34, 5, 2, [2 => true]), ChoiceMenu::renderTextFrame('File', 'p', 1, '', [str_repeat('p', 80)], 34)] as $frame) {
+            foreach (explode("\r\n", $frame) as $line) {
+                $this->assertTrue(Ansi::visibleLen($line) <= 34, Ansi::strip($line));
+            }
         }
 
         // Direct hotkey J/Q takes precedence over j/q navigation/cancel aliases
@@ -228,6 +234,28 @@ final class InteractiveUxTest extends TestCase
         }
     }
 
+    public function testSavingOnlySelectedChecksPreservesOtherRules(): void
+    {
+        $dir = $this->tmpDir();
+        $path = $dir.'/zendtop.json';
+        ConfigLoader::writeStarter($path, ['no_n1' => true], []);
+        $this->assertNull(ConfigLoader::loadRulesFromCwd(true, $dir));
+        file_put_contents($path, '{"check":{"no_n1":false},"compare":{"max_http_delta":"5%"}}');
+        ConfigLoader::writeStarter($path, ['max_sql' => 0], []);
+        $this->assertSame(['max_sql' => 0], ConfigLoader::loadRulesFromCwd(false, $dir));
+        $this->assertSame(['kind' => 'pct', 'value' => 5.0], ConfigLoader::loadRulesFromCwd(true, $dir)['max_http_delta']);
+
+        foreach (['{', '{"check":"bad"}', '{"compare":{"typo":true}}'] as $invalid) {
+            file_put_contents($path, $invalid);
+            try {
+                ConfigLoader::writeStarter($path, ['max_sql' => 1], []);
+                $this->fail('Invalid config was overwritten');
+            } catch (\RuntimeException) {
+                $this->assertSame($invalid, file_get_contents($path));
+            }
+        }
+    }
+
     public function testDiscoveryAndCommandLineSplitting(): void
     {
         $dir = $this->tmpDir().'/scan';
@@ -252,6 +280,13 @@ final class InteractiveUxTest extends TestCase
             ['php', 'my script.php', '--name=foo bar', "it's"],
             Application::splitCommandLine('php "my script.php" --name="foo bar" "it\'s"'),
         );
+        $this->assertSame(['task.php', '', '0'], Application::splitCommandLine('task.php "" 0'));
+        try {
+            Application::splitCommandLine('task.php "wrong path');
+            $this->fail('Unclosed quote should not run a partial command');
+        } catch (\RuntimeException $e) {
+            $this->assertStringContainsString('quote', $e->getMessage());
+        }
     }
 
     public function testInteractivePtyInlinePromptsMultiselectTextCompletionAndDidYouMean(): void
@@ -375,5 +410,34 @@ PY;
         $this->assertStringContainsString('Did you mean: report.php', $plainRun);
         $this->assertStringContainsString('zendtop summary', $plainRun);
         $this->assertFileExists($dir.'/report.ztp');
+
+        file_put_contents($dir.'/order list.php', '<?php echo "ORDER_OK\n";');
+        [$rc, $out] = self::runShell([
+            'python3', '-c', $py, json_encode([
+                ['Type a script', 't'], ['report.php or php artisan test', "ord\t\r"],
+                ['Summary + save', 'b'], ['Save profile as', "\r"],
+            ]), $dir, PHP_BINARY, self::binPath(), 'run',
+        ]);
+        $this->assertSame(0, $rc, Ansi::strip($out));
+        $this->assertFileExists($dir.'/order-list.ztp');
+
+        [$rc, $out] = self::runShell([
+            'python3', '-c', $py, json_encode([['Max 30 SQL', "abf\r"]]), $dir,
+            PHP_BINARY, self::binPath(), 'check', $prof,
+        ]);
+        $this->assertSame(2, $rc, Ansi::strip($out));
+        $this->assertStringContainsString('Select at least one check', $out);
+        $this->assertFalse(is_file($dir.'/zendtop.json'));
+
+        [$rc, $out] = self::runShell([
+            'python3', '-c', $py, json_encode([['Zero SQL', "cdf\r"]]), $dir,
+            PHP_BINARY, self::binPath(), 'check', 'clean.ztp', 'report.ztp',
+        ]);
+        $this->assertSame(0, $rc, Ansi::strip($out));
+        $this->assertStringNotContainsString('Warning:', $out);
+        $this->assertStringContainsString('[PASS] SQL queries delta', $out);
+        $this->assertStringContainsString('[PASS] HTTP calls delta', $out);
+        $this->assertSame(['kind' => 'abs', 'value' => 0], ConfigLoader::loadRulesFromCwd(true, $dir)['max_sql_delta']);
+        $this->assertNull(ConfigLoader::loadRulesFromCwd(false, $dir));
     }
 }

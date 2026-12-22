@@ -469,12 +469,12 @@ final class ChoiceMenu
 
     public function renderFrame(int $cols, int $rows, int $selected): string
     {
-        $boxW = min(76, max(44, $cols - 2));
+        $boxW = min(76, max(8, $cols - 2));
         $innerW = $boxW - 4;
         $count = \count($this->options);
         $selected = $count > 0 ? max(0, min($count - 1, $selected)) : 0;
 
-        $maxVisible = max(3, min($count, max(3, $rows - 5)));
+        $maxVisible = max(1, min($count, $rows - 4));
         $start = 0;
         if ($count > $maxVisible && $selected >= $maxVisible) {
             $start = min($count - $maxVisible, $selected - $maxVisible + 1);
@@ -512,7 +512,7 @@ final class ChoiceMenu
         $lines[] = self::bottomBorder($boxW);
 
         $keys = array_map(static fn (ChoiceOption $o): string => strtoupper($o->key), $this->options);
-        $keyHint = \count($keys) > 1 ? $keys[0].'-'.$keys[\count($keys) - 1] : ($keys[0] ?? '');
+        $keyHint = implode('/', $keys);
         $hint = '' !== $this->footer
             ? Format::sanitizeText($this->footer)
             : "↑/↓ move · {$keyHint} select · Enter confirm · Esc cancel";
@@ -526,12 +526,12 @@ final class ChoiceMenu
      */
     public function renderMultiFrame(int $cols, int $rows, int $selected, array $checked): string
     {
-        $boxW = min(76, max(44, $cols - 2));
+        $boxW = min(76, max(8, $cols - 2));
         $innerW = $boxW - 4;
         $count = \count($this->options);
         $selected = $count > 0 ? max(0, min($count - 1, $selected)) : 0;
 
-        $maxVisible = max(3, min($count, max(3, $rows - 5)));
+        $maxVisible = max(1, min($count, $rows - 4));
         $start = 0;
         if ($count > $maxVisible && $selected >= $maxVisible) {
             $start = min($count - $maxVisible, $selected - $maxVisible + 1);
@@ -553,6 +553,7 @@ final class ChoiceMenu
             $pointer = $active
                 ? Ansi::fgRgb(Theme::BRAND).Ansi::BOLD.'› '.Ansi::RESET
                 : '  ';
+            $keyLabel = Ansi::fgRgb(Theme::MUTED).strtoupper($opt->key).' '.Ansi::RESET;
             $box = $isChecked
                 ? Ansi::fgRgb(Theme::GREEN).Ansi::BOLD.'[✓]'.Ansi::RESET
                 : Ansi::fgRgb(Theme::SUBTLE).'[ ]'.Ansi::RESET;
@@ -560,13 +561,13 @@ final class ChoiceMenu
             $pad = str_repeat(' ', max(1, $labelColW - Format::strLen($labelText)));
             $label = ($active ? Ansi::fgRgb(Theme::TEXT_BRIGHT).Ansi::BOLD : Ansi::fgRgb(Theme::TEXT)).' '.$labelText.Ansi::RESET.$pad;
 
-            $detailBudget = max(0, $innerW - 6 - $labelColW);
+            $detailBudget = max(0, $innerW - 8 - $labelColW);
             $detail = '';
             if ($detailBudget >= 6 && '' !== $opt->detail) {
                 $detail = Ansi::fgRgb($active ? Theme::TEXT : Theme::MUTED).Format::truncate(Format::sanitizeText($opt->detail), $detailBudget).Ansi::RESET;
             }
 
-            $lines[] = self::boxRow($pointer.$box.$label.$detail, $boxW);
+            $lines[] = self::boxRow($pointer.$keyLabel.$box.$label.$detail, $boxW);
         }
 
         $lines[] = self::bottomBorder($boxW);
@@ -589,7 +590,7 @@ final class ChoiceMenu
         array $suggestions,
         int $cols,
     ): string {
-        $boxW = min(76, max(44, $cols - 2));
+        $boxW = min(76, max(8, $cols - 2));
         $innerW = $boxW - 4;
         $suggestion = self::findSuggestion($value, $suggestions);
 
@@ -601,7 +602,7 @@ final class ChoiceMenu
             $field = "\e[7m \e[27m".Ansi::fgRgb(Theme::SUBTLE).Format::truncate(Format::sanitizeText($placeholder), max(1, $innerW - 1)).Ansi::RESET;
         } else {
             $viewStart = 0;
-            $maxField = max(8, $innerW - 1);
+            $maxField = $innerW - 1;
             if ($cursor >= $maxField) {
                 $viewStart = $cursor - $maxField + 1;
             }
@@ -640,7 +641,9 @@ final class ChoiceMenu
         } else {
             $hint = '  '.Ansi::fgRgb(Theme::MUTED).'Type to edit · Enter confirm · Esc cancel'.Ansi::RESET;
         }
-        $lines[] = $hint;
+        $lines[] = Ansi::visibleLen($hint) > $boxW
+            ? Ansi::fgRgb(Theme::MUTED).Format::truncate(Ansi::strip($hint), $boxW).Ansi::RESET
+            : $hint;
 
         return implode("\r\n", $lines);
     }
@@ -664,7 +667,7 @@ final class ChoiceMenu
 
     private static function topBorder(string $question, string $badge, int $boxW): string
     {
-        $q = Format::truncate(Format::sanitizeText($question), max(10, $boxW - 14));
+        $q = Format::truncate(Format::sanitizeText($question), max(1, $boxW - 5));
         $tag = '' !== $badge ? Format::sanitizeText($badge) : '';
         $border = Ansi::fgRgb(Theme::BORDER_ACTIVE);
         $head = $border.'╭ '.Ansi::RESET.Ansi::fgRgb(Theme::BRAND).Ansi::BOLD.$q.Ansi::RESET;
