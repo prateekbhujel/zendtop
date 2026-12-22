@@ -27,7 +27,7 @@ use ZendTop\Tui\WatchApp;
 
 final class Application
 {
-    public const VERSION = '0.2.4';
+    public const VERSION = '0.3.0';
 
     // An explicit CLI capture should also work with a worker's php.ini.
     private const CAPTURE_SETTINGS = ['zendtop.worker=0', 'zendtop.sample_rate=1', 'zendtop.min_wall_ms=0'];

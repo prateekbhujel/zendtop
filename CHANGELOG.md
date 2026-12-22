@@ -4,17 +4,32 @@ All notable changes to `zendtop` are documented in this file.
 
 ## [Unreleased]
 
-- Fixed HTTP estimates and source links when several lines call the same endpoint or one request runs inside another.
-- Capture parallel `curl_multi_*` calls (including handles added before `zendtop_start()` in worker mode) and count overlapping HTTP time once per process.
-- Show the slowest `session_start()` call and its source line under `SESS`.
-- Profile one job at a time with `zendtop.worker=1`, `zendtop_start()` and `zendtop_stop()`. ([#7](https://github.com/prateekbhujel/zendtop/issues/7))
-- Added `zendtop check` for CI/CD budgets and baseline regression gates (`--no-n1`, `--no-http-loops`, `--max-sql`, `--max-http`, `--max-mem`, `--max-wall`, delta flags, and `--markdown`) with identity-based loop matching, incomplete-capture guards, sampled-memory detection, and high-precision failure reporting.
-- Captured SQL database driver identity (`sqlite`, `mysql`, `pgsql`, `pdo`), PDOStatement first-class callables / `Closure::fromCallable`, PostgreSQL `pg_prepare`/`pg_execute` and async `pg_send_*` dispatches, and checked `mysqli_stmt::prepare` return values before updating statement metadata.
-- Recorded originating call nodes (`node`) and process boundaries on SQL and HTTP events so diagnostics trace the actual caller path and separate processes do not merge into false N+1 loops; kept recording SQL, HTTP, session, and transaction hooks even when `zendtop.max_nodes` is hit.
-- Tracked PDO transactions (`PDO::beginTransaction`, `commit`, `rollBack`) to flag external HTTP calls inside open transactions (`TX`) and added changed SQL writes (`INSERT`/`UPDATE`/`DELETE`) plus transaction-HTTP counts to `zendtop diff` (TUI, Markdown, and HTML).
-- Added `zendtop.redact_sql` (`PHP_INI_SYSTEM`) to strip SQL literals and comments at capture time and stripped query strings/fragments from captured `http_uri` values.
-- Hardened CLI and TUI UX: exit `2` on unknown commands, preserve explicit `/path/to/php` executables, verify extension loadability in `zendtop doctor`, fail `zendtop bench` on non-zero child exits, discard `/favicon.ico` noise in `zendtop serve`, preserve selection and distinguish same-second requests in `WatchApp`, and export diff reports to distinct timestamped HTML files.
-- Added interactive A/B terminal menus for bare `zendtop`, `zendtop check` without flags, and missing file prompts on `run`/`view`/`diff`, plus optional `zendtop.json` config so `zendtop check` runs with zero flags locally and in CI.
+## [0.3.0] - 2026-12-22
+
+Adds CI/CD regression checks, inline interactive terminal prompts, worker-mode profiling, PDO transaction HTTP tracking, database driver attribution, and capture-time SQL redaction.
+
+### CI/CD and diff visibility
+
+- Added `zendtop check` for single-profile budgets (`--no-n1`, `--no-http-loops`, `--max-sql`, `--max-http`, `--max-mem`, `--max-wall`) and baseline regression gates (`--no-new-n1`, `--no-new-http-loops`, `--max-*-delta`, `--markdown`), plus optional `zendtop.json` in the project root so CI runs with zero budget flags.
+- Matched `--no-new-n1` and `--no-new-http-loops` by normalized finding identity (driver, SQL/URL pattern, caller, file) rather than total count, kept separate worker processes from merging into false loops, failed checks when required capture evidence was dropped or peak memory was sampled, and printed exact excess on rounded failures.
+- Tracked `PDO::beginTransaction`, `commit`, and `rollBack` per connection to mark HTTP calls that start inside an open PDO transaction (`TX`) across summary, TUI, diff, and HTML exports. Transaction overlap does not by itself prove database lock contention.
+- Added **Changed calls** to `zendtop diff` (TUI, Markdown, and HTML) showing counts of SQL writes (`INSERT`/`UPDATE`/`DELETE`) and HTTP calls inside PDO transactions before and after a change.
+
+### Capture accuracy, workers, and privacy
+
+- Profile one job or request at a time in long-lived workers with `zendtop.worker=1`, `zendtop_start()`, and `zendtop_stop()`. ([#7](https://github.com/prateekbhujel/zendtop/issues/7))
+- Captured `curl_multi_*` transfers (including handles pre-added before `zendtop_start()`), counted overlapping HTTP time once per process, and fixed sequential HTTP callsite attribution.
+- Captured slow `session_start()` calls and their source lines under `SESS`.
+- Captured database driver identity (`sqlite`, `mysql`, `pgsql`, `pdo`), PDOStatement first-class callables and `Closure::fromCallable`, connection-scoped `pg_prepare`/`pg_execute`, async `pg_send_query`/`pg_send_query_params`/`pg_send_execute` dispatches (dispatch time only), and guarded failed `mysqli_stmt::prepare` re-prepares.
+- Recorded the real originating call node on SQL and HTTP events and kept recording SQL, HTTP, session, and transaction hooks when `zendtop.max_nodes` is hit.
+- Stripped incoming `REQUEST_URI` query strings and fragments at capture time and added `zendtop.redact_sql` (`PHP_INI_SYSTEM`) to mask SQL literals and comments before saving `.ztp` files.
+
+### Interactive UX and terminal reliability
+
+- Added inline rounded-box interactive prompts (`zendtop` home menu, `zendtop check` checkbox multi-select, inline text input with `Did you mean:` Tab completion, and `Did you mean?` typo recovery) backed by all four terminal drivers (`Io\Terminal`, `zendtop-tty`/`zendtop-win32`, POSIX, and Windows Console).
+- Hardened CLI/TUI workflows: exit `2` on unknown commands, verify extension loadability in `zendtop doctor`, fail `zendtop bench` on non-zero child exits, preserve explicit `/path/to/php` paths, discard missing `/favicon.ico` requests in `zendtop serve`, preserve selection and disambiguate same-second requests in `WatchApp`, and export diff reports to distinct timestamped HTML files.
+
+[Full diff](https://github.com/prateekbhujel/zendtop/compare/v0.2.4...v0.3.0)
 
 ## [0.2.4] - 2026-12-20
 
