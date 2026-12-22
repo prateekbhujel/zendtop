@@ -75,6 +75,9 @@ final class Profile
         public readonly string $label = '',
         public readonly int $sessionMaxNs = 0,
         public readonly int $sessionNodeId = -1,
+        public readonly string $peakMemMode = 'exact',
+        public readonly bool $sqlRedacted = false,
+        public readonly bool $pdoTransactions = false,
     ) {}
 
     public function totalMetric(string $mode): int
@@ -97,6 +100,29 @@ final class Profile
     public function httpWallNs(): int
     {
         return $this->httpWallNs ??= max(0, $this->totalHttpNs - HttpEvent::overlapNs($this->httpEvents));
+    }
+
+    /** @return list<HttpEvent> */
+    public function transactionHttpEvents(): array
+    {
+        return array_values(array_filter(
+            $this->httpEvents,
+            static fn (HttpEvent $ev): bool => $ev->inPdoTx,
+        ));
+    }
+
+    public function transactionHttpWallNs(): int
+    {
+        $events = $this->transactionHttpEvents();
+        if ([] === $events) {
+            return 0;
+        }
+        $sum = 0;
+        foreach ($events as $ev) {
+            $sum += $ev->ns;
+        }
+
+        return max(0, $sum - HttpEvent::overlapNs($events));
     }
 
     /**
@@ -194,6 +220,27 @@ final class Profile
         return $best;
     }
 
+    public function resolveEventNode(int $nodeId, string $caller): ?CallNode
+    {
+        if ($nodeId >= 0) {
+            return $this->nodes[$nodeId] ?? null;
+        }
+        if ($this->nodesDropped > 0) {
+            return null;
+        }
+        $matches = [];
+        foreach ($this->nodes as $node) {
+            if ($node->func->name === $caller) {
+                $matches[] = $node;
+            }
+        }
+        if (1 === \count($matches)) {
+            return $matches[0];
+        }
+
+        return null;
+    }
+
     /**
      * @return list<string>
      */
@@ -236,9 +283,10 @@ final class Profile
                 continue;
             }
             $isN1 = SqlGroup::SEVERITY_N_PLUS_ONE === $g->severity;
+            $isPrepared = QueryNormalizer::hasPlaceholders($g->sampleSql);
             $coveredCallers[$g->caller] = true;
             $displayCaller = $g->displayCaller();
-            $node = $this->hottestNodeByName($g->caller);
+            $node = $this->resolveEventNode($g->nodeId, $g->caller);
 
             $out[] = new Diagnostic(
                 kind: $isN1 ? ($g->identicalRaw ? Diagnostic::KIND_SQL_DUP : Diagnostic::KIND_N_PLUS_ONE) : Diagnostic::KIND_SQL_SLOW,
@@ -246,22 +294,30 @@ final class Profile
                 title: $displayCaller,
                 impact: sprintf('%dx · %s', $g->count, Format::ns($g->totalNs)),
                 summary: $isN1
-                    ? sprintf('%dx %s (%s of %s)', $g->count, $g->identicalRaw ? 'identical SQL' : 'SQL loop', Format::pct($g->totalNs, $duration), $timeLabel)
+                    ? sprintf(
+                        '%dx %s (%s of %s)',
+                        $g->count,
+                        $g->identicalRaw ? 'identical SQL' : ($isPrepared ? 'suspected N+1 (prepared)' : 'SQL loop'),
+                        Format::pct($g->totalNs, $duration),
+                        $timeLabel,
+                    )
                     : sprintf('Slow SQL max %s', Format::ns($g->maxNs)),
                 advice: $isN1
                     ? ($g->identicalRaw
                         ? sprintf('Same query %dx at %s.', $g->count, $g->tableLocation())
-                        : sprintf('Executed %dx from %s (%s total, %s avg).', $g->count, $displayCaller, Format::ns($g->totalNs), Format::ns($g->avgNs())))
+                        : ($isPrepared
+                            ? sprintf('Prepared query ran %dx from %s (%s total, %s avg; bound values not inspected).', $g->count, $displayCaller, Format::ns($g->totalNs), Format::ns($g->avgNs()))
+                            : sprintf('Executed %dx from %s (%s total, %s avg).', $g->count, $displayCaller, Format::ns($g->totalNs), Format::ns($g->avgNs()))))
                     : sprintf('Max %s at %s (%s total).', Format::ns($g->maxNs), $g->tableLocation(), Format::ns($g->totalNs)),
                 file: $g->sourceFile(),
                 line: $g->sourceLine(),
                 metrics: [
-                    'Executions' => Format::count($g->count).'x',
-                    'Total SQL' => Format::ns($g->totalNs).' ('.Format::pct($g->totalNs, $duration).')',
+                    $g->async ? 'Sends' : 'Executions' => Format::count($g->count).'x',
+                    $g->async ? 'Total send' : 'Total SQL' => Format::ns($g->totalNs).' ('.Format::pct($g->totalNs, $duration).')',
                     'Avg / Max' => Format::ns($g->avgNs()).' / '.Format::ns($g->maxNs),
                     'Pattern' => match (true) {
                         $g->identicalRaw => 'identical SQL',
-                        QueryNormalizer::hasPlaceholders($g->sampleSql) => 'parameterized',
+                        $isPrepared => 'prepared (values not inspected)',
                         $g->count > 1 => 'varying SQL',
                         default => 'single query',
                     },
@@ -277,14 +333,55 @@ final class Profile
             }
         }
 
-        // 2. Outgoing HTTP loops or slow HTTP calls
+        // 2. Outgoing HTTP calls inside an open PDO transaction
+        $txHttp = $this->transactionHttpEvents();
+        if ([] !== $txHttp) {
+            $txCount = \count($txHttp);
+            $txWallNs = $this->transactionHttpWallNs();
+            $hottestTx = $txHttp[0];
+            foreach ($txHttp as $ev) {
+                if ($ev->ns > $hottestTx->ns) {
+                    $hottestTx = $ev;
+                }
+            }
+            $txNode = $this->resolveEventNode($hottestTx->nodeId, $hottestTx->caller);
+            $txCaller = Format::cleanFuncName($hottestTx->caller);
+            $txGroupIdx = null;
+            foreach ($this->httpGroups() as $idx => $hg) {
+                if ($hg->inPdoTxCount > 0) {
+                    $txGroupIdx = $idx;
+                    break;
+                }
+            }
+            $out[] = new Diagnostic(
+                kind: Diagnostic::KIND_TX_HTTP,
+                badge: 'TX',
+                title: sprintf('%d HTTP %s in PDO transaction', $txCount, 1 === $txCount ? 'call' : 'calls'),
+                impact: Format::ns($txWallNs),
+                summary: sprintf('%s of external HTTP work while a PDO transaction was open', Format::ns($txWallNs)),
+                advice: sprintf('%s ran %d HTTP %s (%s) inside an open PDO transaction. Move external I/O outside if it does not require the transaction.', $txCaller, $txCount, 1 === $txCount ? 'call' : 'calls', Format::ns($txWallNs)),
+                file: $hottestTx->file,
+                line: $hottestTx->line,
+                metrics: [
+                    'HTTP in TX' => Format::count($txCount).'x',
+                    'HTTP time' => Format::ns($txWallNs).' ('.Format::pct($txWallNs, $duration).')',
+                    'Slowest call' => Format::ns($hottestTx->ns),
+                    'Caller' => $txCaller,
+                ],
+                callPath: $this->callPathForNode($txNode),
+                funcId: $txNode?->funcId,
+                httpGroupIndex: $txGroupIdx,
+            );
+        }
+
+        // 3. Outgoing HTTP loops or slow HTTP calls
         $coveredChain = null;
         foreach ($this->httpGroups() as $idx => $hg) {
             if (HttpGroup::SEVERITY_N_PLUS_ONE !== $hg->severity && HttpGroup::SEVERITY_SLOW !== $hg->severity) {
                 continue;
             }
             $coveredCallers[$hg->caller] = true;
-            $node = $this->hottestNodeByName($hg->caller);
+            $node = $this->resolveEventNode($hg->nodeId, $hg->caller);
             $isLoop = HttpGroup::SEVERITY_N_PLUS_ONE === $hg->severity;
             $parallel = $hg->overlapNs > 0 || $hg->totalNs > $duration;
             $elapsed = Format::ns($hg->wallNs());
@@ -298,7 +395,7 @@ final class Profile
                 foreach ($this->httpChains() as $chain) {
                     if ($chain->covers($hg)) {
                         $coveredChain = $chain;
-                        $metrics['Parallel est'] = Format::ns($chain->longestNs).' (save ~'.Format::ns($chain->saveableNs()).')';
+                        $metrics['Sequential'] = Format::ns($chain->totalNs).' (longest '.Format::ns($chain->longestNs).')';
                         break;
                     }
                 }
@@ -324,7 +421,7 @@ final class Profile
             break;
         }
 
-        // 2b. Sequential outgoing HTTP calls that could run in parallel
+        // 3b. Sequential outgoing HTTP calls (report observed sequential time without assuming independence)
         foreach ($this->httpChains() as $chain) {
             $saveable = $chain->saveableNs();
             if ($saveable < 2_000_000) {
@@ -334,28 +431,30 @@ final class Profile
                 continue;
             }
             $coveredCallers[$chain->caller] = true;
-            $node = $this->hottestNodeByName($chain->caller);
             $groupIdx = null;
+            $groupNodeId = -1;
             foreach ($this->httpGroups() as $idx => $hg) {
                 if ($chain->startsAt($hg)) {
                     $groupIdx = $idx;
+                    $groupNodeId = $hg->nodeId;
                     break;
                 }
             }
+            $node = $this->resolveEventNode($groupNodeId, $chain->caller);
             $out[] = new Diagnostic(
                 kind: Diagnostic::KIND_HTTP_SEQ,
                 badge: 'SEQ',
                 title: sprintf('%d sequential HTTP calls', $chain->count),
-                impact: 'save ~'.Format::ns($saveable),
-                summary: sprintf('%s total -> ~%s in parallel (%s of %s)', Format::ns($chain->totalNs), Format::ns($chain->longestNs), Format::pct($saveable, $duration), $timeLabel),
-                advice: sprintf('%d back-to-back HTTP calls took %s; in parallel ~%s (save ~%s).', $chain->count, Format::ns($chain->totalNs), Format::ns($chain->longestNs), Format::ns($saveable)),
+                impact: Format::ns($chain->totalNs).' seq',
+                summary: sprintf('%s sequential across %d calls (longest %s, %s of %s)', Format::ns($chain->totalNs), $chain->count, Format::ns($chain->longestNs), Format::pct($chain->totalNs, $duration), $timeLabel),
+                advice: sprintf('%d back-to-back HTTP calls took %s (longest %s). Parallelizing only helps if requests are independent.', $chain->count, Format::ns($chain->totalNs), Format::ns($chain->longestNs)),
                 file: $chain->file,
                 line: $chain->line,
                 metrics: [
                     'Calls' => Format::count($chain->count).' back-to-back',
                     'Sequential' => Format::ns($chain->totalNs).' ('.Format::pct($chain->totalNs, $duration).')',
-                    'Parallel est' => '~'.Format::ns($chain->longestNs),
-                    'Potential save' => '~'.Format::ns($saveable),
+                    'Longest call' => Format::ns($chain->longestNs),
+                    'Rest of chain' => Format::ns($saveable),
                 ],
                 callPath: $this->callPathForNode($node),
                 funcId: $node?->funcId,

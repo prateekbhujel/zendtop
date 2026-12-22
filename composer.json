@@ -1,6 +1,6 @@
 {
     "name": "prateekbhujel/zendtop",
-    "description": "Terminal profiler for PHP built on Zend Observer, with live HTTP request streaming, flamegraphs, and SQL N+1 detection.",
+    "description": "PHP profiler for the terminal. Trace repeated queries and HTTP calls to their source and catch regressions in CI.",
     "type": "library",
     "keywords": ["php", "profiler", "flamegraph", "zend-observer", "sql", "n-plus-one", "tui", "performance", "cli"],
     "homepage": "https://github.com/prateekbhujel/zendtop",

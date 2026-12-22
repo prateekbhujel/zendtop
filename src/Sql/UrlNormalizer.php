@@ -52,7 +52,7 @@ final class UrlNormalizer
      */
     public static function analyze(array $events, int $loopThreshold = 3, int $slowNs = 100_000_000): array
     {
-        /** @var array<string, array{normalized: string, sample: string, caller: string, file: string, line: int, events: list<HttpEvent>, totalNs: int, maxNs: int, totalAlloc: int}> $buckets */
+        /** @var array<string, array{normalized: string, sample: string, caller: string, file: string, line: int, events: list<HttpEvent>, totalNs: int, maxNs: int, totalAlloc: int, perProc: array<int, int>, nodeNs: array<int, int>, inPdoTxCount: int}> $buckets */
         $buckets = [];
 
         foreach ($events as $ev) {
@@ -70,9 +70,21 @@ final class UrlNormalizer
                     'totalNs' => 0,
                     'maxNs' => 0,
                     'totalAlloc' => 0,
+                    'perProc' => [],
+                    'nodeNs' => [],
+                    'inPdoTxCount' => 0,
                 ];
             }
 
+            if (null !== $ev->process) {
+                $buckets[$key]['perProc'][$ev->process] = ($buckets[$key]['perProc'][$ev->process] ?? 0) + 1;
+            }
+            if ($ev->nodeId >= 0) {
+                $buckets[$key]['nodeNs'][$ev->nodeId] = ($buckets[$key]['nodeNs'][$ev->nodeId] ?? 0) + max(1, $ev->ns);
+            }
+            if ($ev->inPdoTx) {
+                $buckets[$key]['inPdoTxCount']++;
+            }
             $buckets[$key]['events'][] = $ev;
             $buckets[$key]['totalNs'] += $ev->ns;
             if ($ev->ns > $buckets[$key]['maxNs']) {
@@ -84,12 +96,19 @@ final class UrlNormalizer
         $groups = [];
         foreach ($buckets as $b) {
             $count = \count($b['events']);
-            if ($count >= $loopThreshold) {
+            $maxPerProc = [] !== $b['perProc'] ? max($b['perProc']) : 0;
+            if ($maxPerProc >= $loopThreshold) {
                 $severity = HttpGroup::SEVERITY_N_PLUS_ONE;
             } elseif ($b['maxNs'] >= $slowNs) {
                 $severity = HttpGroup::SEVERITY_SLOW;
             } else {
                 $severity = HttpGroup::SEVERITY_OK;
+            }
+
+            $nodeId = -1;
+            if ([] !== $b['nodeNs']) {
+                arsort($b['nodeNs'], \SORT_NUMERIC);
+                $nodeId = (int) array_key_first($b['nodeNs']);
             }
 
             $groups[] = new HttpGroup(
@@ -104,6 +123,8 @@ final class UrlNormalizer
                 totalAlloc: $b['totalAlloc'],
                 severity: $severity,
                 overlapNs: HttpEvent::overlapNs($b['events']),
+                nodeId: $nodeId,
+                inPdoTxCount: $b['inPdoTxCount'],
             );
         }
 

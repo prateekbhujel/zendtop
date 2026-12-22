@@ -25,6 +25,9 @@ final readonly class SqlGroup
         public int $totalAlloc,
         public string $severity,
         public bool $identicalRaw = false,
+        public string $driver = '',
+        public bool $async = false,
+        public int $nodeId = -1,
     ) {}
 
     public function avgNs(): int

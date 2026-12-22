@@ -6,6 +6,14 @@
 #include "php_ini.h"
 #include "SAPI.h"
 #include "ext/standard/info.h"
+#include "Zend/zend_closures.h"
+#include "Zend/zend_weakrefs.h"
+#ifdef __has_include
+#if __has_include("ext/pdo/php_pdo_driver.h")
+#include "ext/pdo/php_pdo_driver.h"
+#define ZT_HAVE_PDO_HEADERS 1
+#endif
+#endif
 #include "zend_observer.h"
 #include "zend_exceptions.h"
 #include "zend_fibers.h"
@@ -112,7 +120,12 @@ typedef enum {
     ZT_SQL_MYSQLI_STMT_CLOSE_METHOD = 12,
     ZT_SQL_MYSQLI_STMT_CLOSE_FUNC = 13,
     ZT_SQL_MYSQLI_STMT_CTOR = 14,
-    ZT_SQL_PG_FUNC = 15
+    ZT_SQL_PG_FUNC = 15,
+    ZT_SQL_PG_PREPARE,
+    ZT_SQL_PG_EXECUTE,
+    ZT_SQL_PG_SEND_QUERY,
+    ZT_SQL_PG_SEND_EXECUTE,
+    ZT_SQL_PG_RESET
 } zt_sql_kind;
 
 typedef enum {
@@ -131,6 +144,13 @@ typedef enum {
     ZT_HTTP_CURL_MULTI_CLOSE = 12,
     ZT_HTTP_CURL_MULTI_INIT = 13
 } zt_http_kind;
+
+typedef enum {
+    ZT_TX_NONE = 0,
+    ZT_TX_PDO_BEGIN = 1,
+    ZT_TX_PDO_COMMIT = 2,
+    ZT_TX_PDO_ROLLBACK = 3
+} zt_tx_kind;
 
 typedef struct {
     char *raw;
@@ -161,6 +181,7 @@ typedef struct {
     bool is_session_start;
     zt_sql_kind sql_kind;
     zt_http_kind http_kind;
+    zt_tx_kind tx_kind;
     uint64_t calls;
     uint64_t self_ns;
     uint64_t incl_ns;
@@ -203,6 +224,7 @@ typedef struct {
     int64_t self_net_acc;
     size_t last_mem;
     bool is_gen_resume;
+    bool in_pdo_tx;
 } zt_frame_t;
 
 typedef struct {
@@ -217,6 +239,8 @@ typedef struct {
 typedef struct {
     char *sql;
     size_t sql_len;
+    const char *driver;
+    bool async;
     uint64_t start_ns;
     uint64_t ns;
     uint64_t alloc;
@@ -225,11 +249,13 @@ typedef struct {
     char *file;
     size_t file_len;
     uint32_t line;
+    int32_t node_id;
 } zt_sql_event_t;
 
 typedef struct {
     char *url;
     size_t url_len;
+    bool in_pdo_tx;
     uint64_t start_ns;
     uint64_t ns;
     uint64_t alloc;
@@ -238,6 +264,7 @@ typedef struct {
     char *file;
     size_t file_len;
     uint32_t line;
+    int32_t node_id;
 } zt_http_event_t;
 
 typedef struct {
@@ -246,6 +273,7 @@ typedef struct {
     bool started_exec;
     bool has_done_ns;
     bool url_unknown;
+    bool in_pdo_tx;
     uint64_t start_offset_ns;
     uint64_t done_offset_ns;
     char *url;
@@ -255,6 +283,7 @@ typedef struct {
     char *file;
     size_t file_len;
     uint32_t line;
+    int32_t node_id;
 } zt_multi_http_t;
 
 typedef struct {
@@ -308,10 +337,12 @@ ZEND_BEGIN_MODULE_GLOBALS(zendtop)
     zend_long ini_max_nodes;
     zend_long ini_max_files;
     bool ini_worker;
+    bool ini_redact_sql;
 
     bool active;
     bool worker_armed;
     bool programmatic;
+    bool redact_sql;
     bool observe_all_internals;
     zt_internal_pat_t *extra_internals;
     uint32_t extra_internal_count;
@@ -371,6 +402,8 @@ ZEND_BEGIN_MODULE_GLOBALS(zendtop)
     uint32_t id_map_used;
 
     zt_handle_map_t stmt_map;
+    HashTable *pg_statements;
+    HashTable *pdo_tx_conns;
     zt_handle_map_t curl_map;
 
     zt_node_t *nodes;
@@ -421,6 +454,185 @@ static inline uint64_t zt_fnv1a_bytes(uint64_t h, const char *data, size_t len) 
     h ^= 0xffULL;
     h *= 1099511628211ULL;
     return h;
+}
+
+static inline bool zt_is_ident_char(unsigned char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+}
+
+static inline bool zt_is_hex_digit(unsigned char c) {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+}
+
+/* Strip SQL comments and replace string/hex/numeric literals with ? at capture time. */
+static char *zt_redact_sql(const char *src, size_t len, const char *driver, size_t *out_len) {
+    bool pgsql = strcmp(driver, "pgsql") == 0;
+    bool sqlite = strcmp(driver, "sqlite") == 0;
+    char *dst = (char *)malloc(len + 1);
+    if (!dst) {
+        *out_len = 0;
+        return NULL;
+    }
+    size_t i = 0;
+    size_t o = 0;
+    while (i < len) {
+        unsigned char c = (unsigned char)src[i];
+        /* MySQL and SQLite can interpret double quotes as strings. */
+        if ((pgsql && c == '"') || c == '`' || (sqlite && c == '[')) {
+            char q = c == '[' ? ']' : (char)c;
+            dst[o++] = src[i++];
+            while (i < len) {
+                dst[o++] = src[i];
+                if (src[i] == q) {
+                    i++;
+                    if (i < len && src[i] == q) {
+                        dst[o++] = src[i++];
+                        continue;
+                    }
+                    break;
+                }
+                i++;
+            }
+            continue;
+        }
+        /* PostgreSQL nests block comments. Strip executable comments too. */
+        if (c == '/' && i + 1 < len && src[i + 1] == '*') {
+            i += 2;
+            size_t depth = 1;
+            while (depth && i < len) {
+                if (i + 1 < len && src[i] == '*' && src[i + 1] == '/') {
+                    depth--;
+                    i += 2;
+                } else if (pgsql && i + 1 < len && src[i] == '/' && src[i + 1] == '*') {
+                    depth++;
+                    i += 2;
+                } else {
+                    i++;
+                }
+            }
+            dst[o++] = ' ';
+            continue;
+        }
+        if ((c == '-' && i + 1 < len && src[i + 1] == '-')
+            || (c == '#' && !pgsql && !sqlite)) {
+            i++;
+            while (i < len && src[i] != '\n' && src[i] != '\r') {
+                i++;
+            }
+            dst[o++] = ' ';
+            continue;
+        }
+        /* Typed string literal prefix: E'...', N'...', X'...', B'...'. */
+        bool escape_string = false;
+        if ((c == 'e' || c == 'E' || c == 'n' || c == 'N' || c == 'x' || c == 'X' || c == 'b' || c == 'B')
+            && i + 1 < len && src[i + 1] == '\''
+            && (i == 0 || !zt_is_ident_char((unsigned char)src[i - 1]))
+        ) {
+            escape_string = pgsql && (c == 'e' || c == 'E');
+            i++;
+            c = '\'';
+        }
+        if (c == '\'' || c == '"') {
+            i++;
+            while (i < len) {
+                if (!sqlite && src[i] == '\\' && i + 1 < len) {
+                    /* Without the connection's escape mode the quote could
+                     * end the literal. Avoid exposing the following value. */
+                    if (!escape_string && src[i + 1] == (char)c) {
+                        i = len;
+                        break;
+                    }
+                    i += 2;
+                    continue;
+                }
+                if (src[i] == (char)c) {
+                    i++;
+                    if (i < len && src[i] == (char)c) {
+                        i++;
+                        continue;
+                    }
+                    break;
+                }
+                i++;
+            }
+            dst[o++] = '?';
+            continue;
+        }
+        /* PostgreSQL dollar-quoted string literal: $$...$$ or $tag$...$tag$. */
+        if (c == '$' && (i == 0 || !zt_is_ident_char((unsigned char)src[i - 1]))) {
+            size_t j = i + 1;
+            if (j < len && (src[j] == '$' || ((unsigned char)src[j] >= 'a' && (unsigned char)src[j] <= 'z')
+                || ((unsigned char)src[j] >= 'A' && (unsigned char)src[j] <= 'Z') || src[j] == '_')) {
+                while (j < len && zt_is_ident_char((unsigned char)src[j])) {
+                    j++;
+                }
+                if (j < len && src[j] == '$') {
+                    size_t tag_len = j - i + 1;
+                    size_t k = j + 1;
+                    bool closed = false;
+                    while (k + tag_len <= len) {
+                        if (memcmp(src + k, src + i, tag_len) == 0) {
+                            i = k + tag_len;
+                            closed = true;
+                            break;
+                        }
+                        k++;
+                    }
+                    if (!closed) {
+                        i = len;
+                    }
+                    dst[o++] = '?';
+                    continue;
+                }
+            }
+        }
+        /* Hex, binary and octal literals can include digit separators. */
+        if (c == '0' && i + 2 < len && strchr("xXbBoO", src[i + 1])
+            && (zt_is_hex_digit((unsigned char)src[i + 2]) || src[i + 2] == '_')
+            && (i == 0 || !zt_is_ident_char((unsigned char)src[i - 1]))
+        ) {
+            i += 2;
+            while (i < len && (zt_is_hex_digit((unsigned char)src[i]) || src[i] == '_')) {
+                i++;
+            }
+            dst[o++] = '?';
+            continue;
+        }
+        /* Standalone numeric literal (skip $1 / ?1 / :1 / identifiers). */
+        if (c >= '0' && c <= '9'
+            && (i == 0 || (!zt_is_ident_char((unsigned char)src[i - 1])
+                && src[i - 1] != '$' && src[i - 1] != '?' && src[i - 1] != ':' && src[i - 1] != '@'))
+        ) {
+            i++;
+            while (i < len && ((src[i] >= '0' && src[i] <= '9') || src[i] == '_')) {
+                i++;
+            }
+            if (i + 1 < len && src[i] == '.' && src[i + 1] >= '0' && src[i + 1] <= '9') {
+                i += 2;
+                while (i < len && ((src[i] >= '0' && src[i] <= '9') || src[i] == '_')) {
+                    i++;
+                }
+            }
+            if (i < len && (src[i] == 'e' || src[i] == 'E')) {
+                size_t e = i + 1;
+                if (e < len && (src[e] == '+' || src[e] == '-')) {
+                    e++;
+                }
+                if (e < len && src[e] >= '0' && src[e] <= '9') {
+                    i = e + 1;
+                    while (i < len && ((src[i] >= '0' && src[i] <= '9') || src[i] == '_')) {
+                        i++;
+                    }
+                }
+            }
+            dst[o++] = '?';
+            continue;
+        }
+        dst[o++] = src[i++];
+    }
+    dst[o] = '\0';
+    *out_len = o;
+    return dst;
 }
 
 static char *zt_memdup_z(const char *src, size_t len) {
@@ -1125,6 +1337,13 @@ static zt_sql_kind zt_classify_sql_func(zend_function *func) {
         ) {
             return ZT_SQL_PG_FUNC;
         }
+        if (strcasecmp(fn, "pg_prepare") == 0) return ZT_SQL_PG_PREPARE;
+        if (strcasecmp(fn, "pg_execute") == 0) return ZT_SQL_PG_EXECUTE;
+        if (strcasecmp(fn, "pg_send_query") == 0
+            || strcasecmp(fn, "pg_send_query_params") == 0) return ZT_SQL_PG_SEND_QUERY;
+        if (strcasecmp(fn, "pg_send_execute") == 0) return ZT_SQL_PG_SEND_EXECUTE;
+        if (strcasecmp(fn, "pg_close") == 0
+            || strcasecmp(fn, "pg_connection_reset") == 0) return ZT_SQL_PG_RESET;
         return ZT_SQL_NONE;
     }
 
@@ -1188,6 +1407,20 @@ static zt_http_kind zt_classify_http_func(zend_function *func) {
     return ZT_HTTP_NONE;
 }
 
+static zt_tx_kind zt_classify_tx_func(zend_function *func) {
+    if (func->type != ZEND_INTERNAL_FUNCTION || !func->common.scope || !func->common.function_name) {
+        return ZT_TX_NONE;
+    }
+    if (strcasecmp(ZSTR_VAL(func->common.scope->name), "PDO") != 0) {
+        return ZT_TX_NONE;
+    }
+    const char *fn = ZSTR_VAL(func->common.function_name);
+    if (strcasecmp(fn, "beginTransaction") == 0) return ZT_TX_PDO_BEGIN;
+    if (strcasecmp(fn, "commit") == 0) return ZT_TX_PDO_COMMIT;
+    if (strcasecmp(fn, "rollBack") == 0) return ZT_TX_PDO_ROLLBACK;
+    return ZT_TX_NONE;
+}
+
 static bool zt_is_tracked_internal(zend_function *func) {
     if (!func->common.scope && func->common.function_name) {
         const char *fn = ZSTR_VAL(func->common.function_name);
@@ -1202,6 +1435,9 @@ static bool zt_is_tracked_internal(zend_function *func) {
         return true;
     }
     if (zt_classify_http_func(func) != ZT_HTTP_NONE) {
+        return true;
+    }
+    if (zt_classify_tx_func(func) != ZT_TX_NONE) {
         return true;
     }
     if (zt_matches_extra_internal(func)) {
@@ -1389,6 +1625,7 @@ static uint32_t zt_register_func(zend_function *func) {
         && strcmp(ZSTR_VAL(func->common.function_name), "session_start") == 0);
     f->sql_kind = zt_classify_sql_func(func);
     f->http_kind = zt_classify_http_func(func);
+    f->tx_kind = zt_classify_tx_func(func);
     f->id_hash = hash;
 
     if (ZEND_USER_CODE(func->type)) {
@@ -1456,6 +1693,8 @@ static inline void zt_account_memory(zt_frame_t *frame, size_t mem) {
     frame->last_mem = mem;
 }
 
+static bool zt_has_open_pdo_tx(void);
+
 static bool zt_push_frame(uint32_t func_id, void *marker, bool is_gen_resume) {
     if (func_id == UINT32_MAX) {
         return false;
@@ -1472,15 +1711,33 @@ static bool zt_push_frame(uint32_t func_id, void *marker, bool is_gen_resume) {
         ZTG(session_peak_mem) = mem;
     }
     int32_t parent_node_id = -1;
+    bool parent_dropped = false;
     if (st->depth > 0) {
         zt_frame_t *parent = &st->frames[st->depth - 1];
         zt_account_memory(parent, mem);
-        parent_node_id = (int32_t)parent->node_id;
+        if (parent->node_id == UINT32_MAX) {
+            parent_dropped = true;
+        } else {
+            parent_node_id = (int32_t)parent->node_id;
+        }
     }
 
-    uint32_t node_id = zt_trie_get_or_create(parent_node_id, func_id);
+    uint32_t node_id;
+    if (UNEXPECTED(parent_dropped)) {
+        ZTG(nodes_dropped)++;
+        node_id = UINT32_MAX;
+    } else {
+        node_id = zt_trie_get_or_create(parent_node_id, func_id);
+    }
     if (UNEXPECTED(node_id == UINT32_MAX)) {
-        return false;
+        zt_func_t *f = &ZTG(funcs)[func_id];
+        bool needs_hook = f->sql_kind != ZT_SQL_NONE
+            || f->http_kind != ZT_HTTP_NONE
+            || f->is_session_start
+            || f->tx_kind != ZT_TX_NONE;
+        if (!needs_hook) {
+            return false;
+        }
     }
     zt_frame_t *frame = zt_stack_push(st);
     if (UNEXPECTED(!frame)) {
@@ -1499,6 +1756,10 @@ static bool zt_push_frame(uint32_t func_id, void *marker, bool is_gen_resume) {
     frame->self_net_acc = 0;
     frame->last_mem = mem;
     frame->is_gen_resume = is_gen_resume;
+    /* A response callback may commit or start a transaction before return. */
+    zt_http_kind http = ZTG(funcs)[func_id].http_kind;
+    frame->in_pdo_tx = (http == ZT_HTTP_CURL_EXEC || http == ZT_HTTP_CURL_MULTI_EXEC || http == ZT_HTTP_FGC)
+        && zt_has_open_pdo_tx();
 
     if (!is_gen_resume) {
         ZTG(total_calls)++;
@@ -1517,36 +1778,38 @@ static uint64_t zt_pop_frame(zt_stack_t *st, uint64_t end_ns, size_t end_mem) {
     uint64_t incl_alloc = frame->self_alloc_acc + frame->child_alloc;
     int64_t incl_net = frame->self_net_acc + frame->child_net_alloc;
 
-    zt_node_t *node = &ZTG(nodes)[frame->node_id];
-    if (!frame->is_gen_resume || node->calls == 0) {
-        node->calls++;
-    }
-    node->self_ns += self_ns;
-    node->incl_ns += elapsed;
-    node->self_alloc += frame->self_alloc_acc;
-    node->incl_alloc += incl_alloc;
-    node->self_net_alloc += frame->self_net_acc;
-    node->incl_net_alloc += incl_net;
+    if (EXPECTED(frame->node_id != UINT32_MAX)) {
+        zt_node_t *node = &ZTG(nodes)[frame->node_id];
+        if (!frame->is_gen_resume || node->calls == 0) {
+            node->calls++;
+        }
+        node->self_ns += self_ns;
+        node->incl_ns += elapsed;
+        node->self_alloc += frame->self_alloc_acc;
+        node->incl_alloc += incl_alloc;
+        node->self_net_alloc += frame->self_net_acc;
+        node->incl_net_alloc += incl_net;
 
-    zt_func_t *f = &ZTG(funcs)[frame->func_id];
-    if (!frame->is_gen_resume) {
-        f->calls++;
-    }
-    f->self_ns += self_ns;
-    f->self_alloc += frame->self_alloc_acc;
-    f->self_net_alloc += frame->self_net_acc;
-    if (!node->recursive) {
-        f->incl_ns += elapsed;
-        f->incl_alloc += incl_alloc;
-        f->incl_net_alloc += incl_net;
-    }
+        zt_func_t *f = &ZTG(funcs)[frame->func_id];
+        if (!frame->is_gen_resume) {
+            f->calls++;
+        }
+        f->self_ns += self_ns;
+        f->self_alloc += frame->self_alloc_acc;
+        f->self_net_alloc += frame->self_net_acc;
+        if (!node->recursive) {
+            f->incl_ns += elapsed;
+            f->incl_alloc += incl_alloc;
+            f->incl_net_alloc += incl_net;
+        }
 
-    if (st->depth > 0) {
-        zt_frame_t *parent = &st->frames[st->depth - 1];
-        parent->child_ns += elapsed;
-        parent->child_alloc += incl_alloc;
-        parent->child_net_alloc += incl_net;
-        parent->last_mem = end_mem;
+        if (st->depth > 0) {
+            zt_frame_t *parent = &st->frames[st->depth - 1];
+            parent->child_ns += elapsed;
+            parent->child_alloc += incl_alloc;
+            parent->child_net_alloc += incl_net;
+            parent->last_mem = end_mem;
+        }
     }
     return elapsed;
 }
@@ -1662,7 +1925,8 @@ static void zt_find_app_caller(
     size_t *out_name_len,
     const char **out_file,
     size_t *out_file_len,
-    uint32_t *out_line
+    uint32_t *out_line,
+    int32_t *out_node_id
 ) {
     zend_execute_data *first_user = NULL;
     zend_execute_data *app_user = NULL;
@@ -1687,6 +1951,9 @@ static void zt_find_app_caller(
     *out_file = "";
     *out_file_len = 0;
     *out_line = 0;
+    if (out_node_id) {
+        *out_node_id = -1;
+    }
 
     if (chosen) {
         *out_name = zt_format_func_name(chosen->func, out_name_len);
@@ -1696,6 +1963,17 @@ static void zt_find_app_caller(
         }
         if (chosen->opline) {
             *out_line = chosen->opline->lineno;
+        }
+        if (out_node_id && ZTG(current_stack)) {
+            zt_stack_t *st = ZTG(current_stack);
+            for (uint32_t i = st->depth; i > 0; i--) {
+                if (st->frames[i - 1].ex == chosen) {
+                    if (st->frames[i - 1].node_id != UINT32_MAX) {
+                        *out_node_id = (int32_t)st->frames[i - 1].node_id;
+                    }
+                    break;
+                }
+            }
         }
     }
 }
@@ -1773,6 +2051,71 @@ static zend_long zt_get_curlopt_url(void) {
     return ZTG(curlopt_url);
 }
 
+/* On return from an internal first-class callable, This can hold the closure. */
+static zend_object *zt_sql_receiver(zend_execute_data *ex) {
+    zval *obj = &ex->This;
+    if (Z_TYPE_P(obj) != IS_OBJECT) {
+        return NULL;
+    }
+    zend_object *zobj = Z_OBJ_P(obj);
+    if (zobj->ce == zend_ce_closure && zobj->handlers->get_closure) {
+        zend_class_entry *ce = NULL;
+        zend_function *fptr = NULL;
+        zend_object *bound = NULL;
+        if (zobj->handlers->get_closure(zobj, &ce, &fptr, &bound, true) == SUCCESS) {
+            return bound;
+        }
+        return NULL;
+    }
+    return zobj;
+}
+
+static bool zt_has_open_pdo_tx(void) {
+    if (!ZTG(pdo_tx_conns) || zend_hash_num_elements(ZTG(pdo_tx_conns)) == 0) {
+        return false;
+    }
+#ifdef ZT_HAVE_PDO_HEADERS
+    zend_ulong key;
+    ZEND_HASH_FOREACH_NUM_KEY(ZTG(pdo_tx_conns), key) {
+        zend_object *obj = zend_weakref_key_to_object(key);
+        pdo_dbh_t *dbh = php_pdo_dbh_fetch_inner(obj);
+        /* Match PDO::inTransaction() after an implicit rollback or commit. */
+        if (dbh && (dbh->methods && dbh->methods->in_transaction
+            ? dbh->methods->in_transaction(dbh) : dbh->in_txn)) {
+            return true;
+        }
+        zend_weakrefs_hash_del(ZTG(pdo_tx_conns), obj);
+    } ZEND_HASH_FOREACH_END();
+    return false;
+#else
+    return true;
+#endif
+}
+
+static void zt_update_pdo_tx(zend_execute_data *ex, zval *retval, zt_tx_kind kind) {
+    if (!retval || Z_TYPE_P(retval) != IS_TRUE) {
+        return;
+    }
+    zend_object *obj = zt_sql_receiver(ex);
+    if (!obj) {
+        return;
+    }
+    if (kind == ZT_TX_PDO_BEGIN) {
+        if (!ZTG(pdo_tx_conns)) {
+            ZTG(pdo_tx_conns) = zend_new_array(4);
+        }
+        if (!zend_hash_index_exists(ZTG(pdo_tx_conns), zend_object_to_weakref_key(obj))) {
+            zval flag;
+            ZVAL_TRUE(&flag);
+            zend_weakrefs_hash_add(ZTG(pdo_tx_conns), obj, &flag);
+        }
+        return;
+    }
+    if ((kind == ZT_TX_PDO_COMMIT || kind == ZT_TX_PDO_ROLLBACK) && ZTG(pdo_tx_conns)) {
+        zend_weakrefs_hash_del(ZTG(pdo_tx_conns), obj);
+    }
+}
+
 static void zt_append_http_event(
     const char *url,
     size_t url_len,
@@ -1783,7 +2126,9 @@ static void zt_append_http_event(
     size_t caller_name_len,
     const char *caller_file,
     size_t caller_file_len,
-    uint32_t caller_line
+    uint32_t caller_line,
+    int32_t node_id,
+    bool in_pdo_tx
 ) {
     if (!url || url_len == 0) {
         free(caller_name);
@@ -1815,6 +2160,7 @@ static void zt_append_http_event(
     zt_http_event_t *ev = &ZTG(http_events)[ZTG(http_count)++];
     ev->url = url_copy;
     ev->url_len = url_len;
+    ev->in_pdo_tx = in_pdo_tx;
     ev->start_ns = start_offset_ns;
     ev->ns = dur_ns;
     ev->alloc = alloc_bytes;
@@ -1828,6 +2174,7 @@ static void zt_append_http_event(
     ev->file = zt_memdup_z(caller_file ? caller_file : "", caller_file_len);
     ev->file_len = ev->file ? caller_file_len : 0;
     ev->line = caller_line;
+    ev->node_id = node_id;
     ZTG(total_http_ns) += dur_ns;
 }
 
@@ -1837,7 +2184,8 @@ static void zt_record_http_event(
     size_t url_len,
     uint64_t start_offset_ns,
     uint64_t dur_ns,
-    uint64_t alloc_bytes
+    uint64_t alloc_bytes,
+    bool in_pdo_tx
 ) {
     if (!url || url_len == 0) {
         return;
@@ -1852,11 +2200,12 @@ static void zt_record_http_event(
     const char *caller_file = "";
     size_t caller_file_len = 0;
     uint32_t caller_line = 0;
-    zt_find_app_caller(ex, &caller_name, &caller_name_len, &caller_file, &caller_file_len, &caller_line);
+    int32_t node_id = -1;
+    zt_find_app_caller(ex, &caller_name, &caller_name_len, &caller_file, &caller_file_len, &caller_line, &node_id);
 
     zt_append_http_event(
         url, url_len, start_offset_ns, dur_ns, alloc_bytes,
-        caller_name, caller_name_len, caller_file, caller_file_len, caller_line
+        caller_name, caller_name_len, caller_file, caller_file_len, caller_line, node_id, in_pdo_tx
     );
 }
 
@@ -1913,7 +2262,7 @@ static void zt_multi_http_finish_at(uint32_t idx, uint64_t fallback_end_ns) {
             e.caller = NULL;
             zt_append_http_event(
                 e.url, e.url_len, e.start_offset_ns, dur_ns, 0,
-                caller, e.caller_len, e.file, e.file_len, e.line
+                caller, e.caller_len, e.file, e.file_len, e.line, e.node_id, e.in_pdo_tx
             );
         }
     }
@@ -1939,9 +2288,54 @@ static void zt_multi_http_finish_handle(zval *mh, zval *ch, uint64_t end_ns, boo
     }
 }
 
+static void zt_multi_http_remove_at(uint32_t idx) {
+    zt_multi_http_t e = ZTG(multi_http)[idx];
+    uint32_t last = ZTG(multi_http_count) - 1;
+    if (idx != last) {
+        ZTG(multi_http)[idx] = ZTG(multi_http)[last];
+    }
+    ZTG(multi_http_count) = last;
+    zt_multi_http_free_entry(&e);
+}
+
 static void zt_multi_http_flush_all(uint64_t wall_ns) {
-    while (ZTG(multi_http_count) > 0) {
-        zt_multi_http_finish_at(0, wall_ns);
+    uint32_t i = 0;
+    while (i < ZTG(multi_http_count)) {
+        if (ZTG(multi_http)[i].started_exec || !ZTG(worker_armed)) {
+            zt_multi_http_finish_at(i, wall_ns);
+        } else {
+            i++;
+        }
+    }
+}
+
+static void zt_multi_http_prune_idle(void) {
+    uint32_t i = 0;
+    while (i < ZTG(multi_http_count)) {
+        zt_multi_http_t *e = &ZTG(multi_http)[i];
+        bool dead = e->started_exec
+            || e->mh_handle >= EG(objects_store).top || !IS_OBJ_VALID(EG(objects_store).object_buckets[e->mh_handle])
+            || e->ch_handle >= EG(objects_store).top || !IS_OBJ_VALID(EG(objects_store).object_buckets[e->ch_handle]);
+        if (dead) {
+            zt_multi_http_remove_at(i);
+            continue;
+        }
+        /* Clear per-session caller/node references while keeping the pool membership. */
+        free(e->url);
+        e->url = NULL;
+        e->url_len = 0;
+        free(e->caller);
+        e->caller = NULL;
+        e->caller_len = 0;
+        free(e->file);
+        e->file = NULL;
+        e->file_len = 0;
+        e->line = 0;
+        e->node_id = -1;
+        e->has_done_ns = false;
+        e->url_unknown = false;
+        e->in_pdo_tx = false;
+        i++;
     }
 }
 
@@ -1955,6 +2349,74 @@ static void zt_multi_http_free_all(void) {
     ZTG(multi_http_cap) = 0;
 }
 
+static void zt_update_multi_pool(zend_execute_data *ex, zval *retval, zt_http_kind kind) {
+    if (kind == ZT_HTTP_CURL_MULTI_ADD) {
+        if (ZEND_CALL_NUM_ARGS(ex) >= 2 && retval && Z_TYPE_P(retval) == IS_LONG && Z_LVAL_P(retval) == 0) {
+            zval *mh = ZEND_CALL_ARG(ex, 1);
+            zval *ch = ZEND_CALL_ARG(ex, 2);
+            if (Z_TYPE_P(mh) == IS_OBJECT && Z_TYPE_P(ch) == IS_OBJECT) {
+                uint32_t mh_h = Z_OBJ_HANDLE_P(mh);
+                uint32_t ch_h = Z_OBJ_HANDLE_P(ch);
+                for (uint32_t i = 0; i < ZTG(multi_http_count); i++) {
+                    if (ZTG(multi_http)[i].ch_handle == ch_h) {
+                        zt_multi_http_remove_at(i);
+                        break;
+                    }
+                }
+                if (ZTG(multi_http_count) >= ZT_MAX_MULTI_HTTP) {
+                    return;
+                }
+                if (ZTG(multi_http_count) >= ZTG(multi_http_cap)) {
+                    uint32_t new_cap = ZTG(multi_http_cap) ? ZTG(multi_http_cap) * 2 : 16;
+                    zt_multi_http_t *next = (zt_multi_http_t *)realloc(ZTG(multi_http), new_cap * sizeof(zt_multi_http_t));
+                    if (!next) {
+                        return;
+                    }
+                    ZTG(multi_http) = next;
+                    ZTG(multi_http_cap) = new_cap;
+                }
+                zt_multi_http_t *e = &ZTG(multi_http)[ZTG(multi_http_count)++];
+                memset(e, 0, sizeof(*e));
+                e->mh_handle = mh_h;
+                e->ch_handle = ch_h;
+                e->node_id = -1;
+            }
+        }
+        return;
+    }
+    if (kind == ZT_HTTP_CURL_MULTI_REMOVE) {
+        if (ZEND_CALL_NUM_ARGS(ex) >= 2 && retval && Z_TYPE_P(retval) == IS_LONG && Z_LVAL_P(retval) == 0) {
+            zval *mh = ZEND_CALL_ARG(ex, 1);
+            zval *ch = ZEND_CALL_ARG(ex, 2);
+            if (Z_TYPE_P(mh) == IS_OBJECT && Z_TYPE_P(ch) == IS_OBJECT) {
+                uint32_t mh_h = Z_OBJ_HANDLE_P(mh);
+                uint32_t ch_h = Z_OBJ_HANDLE_P(ch);
+                for (uint32_t i = 0; i < ZTG(multi_http_count); i++) {
+                    if (ZTG(multi_http)[i].mh_handle == mh_h && ZTG(multi_http)[i].ch_handle == ch_h) {
+                        zt_multi_http_remove_at(i);
+                        break;
+                    }
+                }
+            }
+        }
+        return;
+    }
+    if (kind == ZT_HTTP_CURL_MULTI_CLOSE || kind == ZT_HTTP_CURL_MULTI_INIT) {
+        zval *mh = kind == ZT_HTTP_CURL_MULTI_INIT ? retval : (ZEND_CALL_NUM_ARGS(ex) ? ZEND_CALL_ARG(ex, 1) : NULL);
+        if (mh && Z_TYPE_P(mh) == IS_OBJECT) {
+            uint32_t mh_h = Z_OBJ_HANDLE_P(mh);
+            uint32_t i = 0;
+            while (i < ZTG(multi_http_count)) {
+                if (ZTG(multi_http)[i].mh_handle == mh_h) {
+                    zt_multi_http_remove_at(i);
+                } else {
+                    i++;
+                }
+            }
+        }
+    }
+}
+
 static void zt_handle_session_start(zend_execute_data *ex, uint64_t dur_ns, uint32_t node_id) {
     ZTG(session_calls)++;
     ZTG(session_ns) += dur_ns;
@@ -1966,7 +2428,7 @@ static void zt_handle_session_start(zend_execute_data *ex, uint64_t dur_ns, uint
         const char *caller_file = "";
         size_t caller_file_len = 0;
         uint32_t caller_line = 0;
-        zt_find_app_caller(ex, &caller_name, &caller_name_len, &caller_file, &caller_file_len, &caller_line);
+        zt_find_app_caller(ex, &caller_name, &caller_name_len, &caller_file, &caller_file_len, &caller_line, NULL);
 
         free(ZTG(session_caller));
         free(ZTG(session_file));
@@ -2063,7 +2525,8 @@ static void zt_handle_http(
     zt_http_kind kind,
     uint64_t start_offset_ns,
     uint64_t dur_ns,
-    uint64_t alloc_bytes
+    uint64_t alloc_bytes,
+    bool in_pdo_tx
 ) {
     if (kind >= ZT_HTTP_CURL_INIT && kind <= ZT_HTTP_CURL_COPY) {
         zt_update_curl_handle(ex, retval, kind);
@@ -2079,7 +2542,7 @@ static void zt_handle_http(
                     ZTG(http_dropped)++;
                     return;
                 }
-                zt_record_http_event(ex, url, url_len, start_offset_ns, dur_ns, alloc_bytes);
+                zt_record_http_event(ex, url, url_len, start_offset_ns, dur_ns, alloc_bytes, in_pdo_tx);
             }
         }
         return;
@@ -2116,7 +2579,8 @@ static void zt_handle_http(
                 const char *caller_file = "";
                 size_t caller_file_len = 0;
                 uint32_t caller_line = 0;
-                zt_find_app_caller(ex, &caller_name, &caller_name_len, &caller_file, &caller_file_len, &caller_line);
+                int32_t node_id = -1;
+                zt_find_app_caller(ex, &caller_name, &caller_name_len, &caller_file, &caller_file_len, &caller_line, &node_id);
 
                 zt_multi_http_t *e = &ZTG(multi_http)[ZTG(multi_http_count)++];
                 memset(e, 0, sizeof(*e));
@@ -2127,6 +2591,7 @@ static void zt_handle_http(
                 e->file = zt_memdup_z(caller_file, caller_file_len);
                 e->file_len = e->file ? caller_file_len : 0;
                 e->line = caller_line;
+                e->node_id = node_id;
             }
         }
         return;
@@ -2146,12 +2611,21 @@ static void zt_handle_http(
                 }
                 for (uint32_t i = 0; i < ZTG(multi_http_count); i++) {
                     zt_multi_http_t *e = &ZTG(multi_http)[i];
-                    if (e->mh_handle != mh_h) {
+                    if (e->mh_handle != mh_h || e->has_done_ns) {
                         continue;
                     }
                     if (!e->started_exec) {
                         e->started_exec = true;
+                        e->in_pdo_tx = in_pdo_tx;
                         e->start_offset_ns = start_offset_ns;
+                        if (!e->caller) {
+                            const char *caller_file = "";
+                            size_t caller_file_len = 0;
+                            zt_find_app_caller(ex, &e->caller, &e->caller_len, &caller_file, &caller_file_len, &e->line, &e->node_id);
+                            free(e->file);
+                            e->file = zt_memdup_z(caller_file, caller_file_len);
+                            e->file_len = e->file ? caller_file_len : 0;
+                        }
                         const char *url = NULL;
                         size_t url_len = 0;
                         if (zt_handle_map_get(&ZTG(curl_map), e->ch_handle, &url, &url_len)) {
@@ -2210,15 +2684,77 @@ static void zt_handle_http(
                 char clean[ZT_MAX_URL_LEN + 1];
                 size_t clen = zt_sanitize_http_url(Z_STRVAL_P(arg), Z_STRLEN_P(arg), clean, sizeof(clean));
                 if (clen > 0) {
-                    zt_record_http_event(ex, clean, clen, start_offset_ns, dur_ns, alloc_bytes);
+                    zt_record_http_event(ex, clean, clen, start_offset_ns, dur_ns, alloc_bytes, in_pdo_tx);
                 }
             }
         }
     }
 }
 
+static const char *zt_sql_driver(zend_execute_data *ex, zt_sql_kind kind) {
+    if (kind == ZT_SQL_PDO_QUERY || kind == ZT_SQL_PDO_EXEC || kind == ZT_SQL_STMT_EXEC) {
+#ifdef ZT_HAVE_PDO_HEADERS
+        /* Inline PDO accessors only. Do not load PDO or call back into PHP. */
+        zend_object *obj = zt_sql_receiver(ex);
+        if (obj) {
+            pdo_dbh_t *dbh = kind == ZT_SQL_STMT_EXEC
+                ? php_pdo_stmt_fetch_object(obj)->dbh
+                : php_pdo_dbh_fetch_inner(obj);
+            if (dbh && dbh->driver) {
+                const char *name = dbh->driver->driver_name;
+                if (strcmp(name, "sqlite") == 0) return "sqlite";
+                if (strcmp(name, "mysql") == 0) return "mysql";
+                if (strcmp(name, "pgsql") == 0) return "pgsql";
+            }
+        }
+#endif
+        return "pdo";
+    }
+    if (kind >= ZT_SQL_PG_FUNC && kind <= ZT_SQL_PG_RESET) return "pgsql";
+    zend_class_entry *scope = ex->func->common.scope;
+    return scope && strncasecmp(ZSTR_VAL(scope->name), "SQLite3", 7) == 0 ? "sqlite" : "mysql";
+}
+
+/* PostgreSQL names are local to the connection, which can outlive a job. */
+static zval *zt_pg_statement(zend_execute_data *ex, bool prepare) {
+    if (ZEND_CALL_NUM_ARGS(ex) < 3) return NULL;
+    zval *conn = ZEND_CALL_ARG(ex, 1);
+    zval *name = ZEND_CALL_ARG(ex, 2);
+    if (Z_TYPE_P(conn) != IS_OBJECT || Z_TYPE_P(name) != IS_STRING) return NULL;
+    if (!ZTG(pg_statements)) {
+        if (!prepare) return NULL;
+        ZTG(pg_statements) = zend_new_array(4);
+    }
+    zend_object *obj = Z_OBJ_P(conn);
+    zval *map = zend_hash_index_find(ZTG(pg_statements), zend_object_to_weakref_key(obj));
+    if (!map) {
+        if (!prepare) return NULL;
+        zval names;
+        array_init(&names);
+        map = zend_weakrefs_hash_add(ZTG(pg_statements), obj, &names);
+    }
+    if (!prepare) return zend_hash_find(Z_ARRVAL_P(map), Z_STR_P(name));
+
+    zval *query = ZEND_CALL_ARG(ex, 3);
+    if (Z_TYPE_P(query) != IS_STRING) return NULL;
+    zval sql;
+    ZVAL_STRINGL(&sql, Z_STRVAL_P(query), MIN(Z_STRLEN_P(query), ZT_MAX_SQL_LEN + 1));
+    return zend_hash_update(Z_ARRVAL_P(map), Z_STR_P(name), &sql);
+}
+
 /* A prepared statement may outlive a single worker job. */
 static void zt_update_statement(zend_execute_data *ex, zval *retval, zt_sql_kind kind) {
+    if (kind == ZT_SQL_PG_PREPARE) {
+        if (retval && Z_TYPE_P(retval) == IS_OBJECT) zt_pg_statement(ex, true);
+        return;
+    }
+    if (kind == ZT_SQL_PG_RESET) {
+        if (ZTG(pg_statements) && retval && Z_TYPE_P(retval) == IS_TRUE && ZEND_CALL_NUM_ARGS(ex) >= 1) {
+            zval *conn = ZEND_CALL_ARG(ex, 1);
+            if (Z_TYPE_P(conn) == IS_OBJECT) zend_weakrefs_hash_del(ZTG(pg_statements), Z_OBJ_P(conn));
+        }
+        return;
+    }
     /* Prepared statement lifecycle (mysqli::prepare / mysqli_stmt::prepare / close) */
     if (kind == ZT_SQL_MYSQLI_PREPARE_METHOD) {
         if (retval && Z_TYPE_P(retval) == IS_OBJECT && ZEND_CALL_NUM_ARGS(ex) >= 1) {
@@ -2239,10 +2775,11 @@ static void zt_update_statement(zend_execute_data *ex, zval *retval, zt_sql_kind
         return;
     }
     if (kind == ZT_SQL_MYSQLI_STMT_PREP_METHOD) {
-        if (Z_TYPE(ex->This) == IS_OBJECT && ZEND_CALL_NUM_ARGS(ex) >= 1) {
+        zend_object *stmt = zt_sql_receiver(ex);
+        if (stmt && retval && Z_TYPE_P(retval) == IS_TRUE && ZEND_CALL_NUM_ARGS(ex) >= 1) {
             zval *arg = ZEND_CALL_ARG(ex, 1);
             if (Z_TYPE_P(arg) == IS_STRING && Z_STRLEN_P(arg) > 0) {
-                zt_handle_map_put(&ZTG(stmt_map), Z_OBJ_HANDLE(ex->This), Z_STRVAL_P(arg), Z_STRLEN_P(arg), ZT_MAX_SQL_LEN);
+                zt_handle_map_put(&ZTG(stmt_map), stmt->handle, Z_STRVAL_P(arg), Z_STRLEN_P(arg), ZT_MAX_SQL_LEN);
             }
         }
         return;
@@ -2257,7 +2794,7 @@ static void zt_update_statement(zend_execute_data *ex, zval *retval, zt_sql_kind
         return;
     }
     if (kind == ZT_SQL_MYSQLI_STMT_PREP_FUNC) {
-        if (ZEND_CALL_NUM_ARGS(ex) >= 2) {
+        if (retval && Z_TYPE_P(retval) == IS_TRUE && ZEND_CALL_NUM_ARGS(ex) >= 2) {
             zval *stmt = ZEND_CALL_ARG(ex, 1);
             zval *arg = ZEND_CALL_ARG(ex, 2);
             if (Z_TYPE_P(stmt) == IS_OBJECT && Z_TYPE_P(arg) == IS_STRING && Z_STRLEN_P(arg) > 0) {
@@ -2267,8 +2804,9 @@ static void zt_update_statement(zend_execute_data *ex, zval *retval, zt_sql_kind
         return;
     }
     if (kind == ZT_SQL_MYSQLI_STMT_CLOSE_METHOD) {
-        if (Z_TYPE(ex->This) == IS_OBJECT) {
-            zt_handle_map_del(&ZTG(stmt_map), Z_OBJ_HANDLE(ex->This));
+        zend_object *stmt = zt_sql_receiver(ex);
+        if (stmt) {
+            zt_handle_map_del(&ZTG(stmt_map), stmt->handle);
         }
         return;
     }
@@ -2285,7 +2823,8 @@ static void zt_update_statement(zend_execute_data *ex, zval *retval, zt_sql_kind
 
 static bool zt_is_statement_update(zt_sql_kind kind) {
     return (kind >= ZT_SQL_MYSQLI_PREPARE_METHOD && kind <= ZT_SQL_MYSQLI_STMT_PREP_FUNC)
-        || (kind >= ZT_SQL_MYSQLI_STMT_CLOSE_METHOD && kind <= ZT_SQL_MYSQLI_STMT_CTOR);
+        || (kind >= ZT_SQL_MYSQLI_STMT_CLOSE_METHOD && kind <= ZT_SQL_MYSQLI_STMT_CTOR)
+        || kind == ZT_SQL_PG_PREPARE || kind == ZT_SQL_PG_RESET;
 }
 
 static void zt_handle_sql(
@@ -2327,7 +2866,7 @@ static void zt_handle_sql(
                 sql_len = Z_STRLEN_P(arg);
             }
         }
-    } else if (kind == ZT_SQL_PG_FUNC) {
+    } else if (kind == ZT_SQL_PG_FUNC || kind == ZT_SQL_PG_SEND_QUERY) {
         uint32_t nargs = ZEND_CALL_NUM_ARGS(ex);
         if (nargs >= 2 && Z_TYPE_P(ZEND_CALL_ARG(ex, 2)) == IS_STRING) {
             zval *arg = ZEND_CALL_ARG(ex, 2);
@@ -2338,9 +2877,17 @@ static void zt_handle_sql(
             sql_str = Z_STRVAL_P(arg);
             sql_len = Z_STRLEN_P(arg);
         }
+    } else if (kind == ZT_SQL_PG_EXECUTE || kind == ZT_SQL_PG_SEND_EXECUTE) {
+        zval *query = zt_pg_statement(ex, false);
+        if (!query) {
+            ZTG(sql_dropped)++;
+            return;
+        }
+        sql_str = Z_STRVAL_P(query);
+        sql_len = Z_STRLEN_P(query);
     } else if (kind == ZT_SQL_STMT_EXEC) {
-        if (Z_TYPE(ex->This) == IS_OBJECT) {
-            zend_object *obj = Z_OBJ(ex->This);
+        zend_object *obj = zt_sql_receiver(ex);
+        if (obj) {
             zval *prop = zend_read_property(obj->ce, obj, "queryString", sizeof("queryString") - 1, 1, &rv);
             if (prop && Z_TYPE_P(prop) == IS_STRING) {
                 sql_str = Z_STRVAL_P(prop);
@@ -2348,8 +2895,9 @@ static void zt_handle_sql(
             }
         }
     } else if (kind == ZT_SQL_MYSQLI_STMT_EXEC_METHOD) {
-        if (Z_TYPE(ex->This) == IS_OBJECT) {
-            zt_handle_map_get(&ZTG(stmt_map), Z_OBJ_HANDLE(ex->This), &sql_str, &sql_len);
+        zend_object *stmt = zt_sql_receiver(ex);
+        if (stmt) {
+            zt_handle_map_get(&ZTG(stmt_map), stmt->handle, &sql_str, &sql_len);
         }
     } else if (kind == ZT_SQL_MYSQLI_STMT_EXEC_FUNC) {
         if (ZEND_CALL_NUM_ARGS(ex) >= 1) {
@@ -2372,7 +2920,8 @@ static void zt_handle_sql(
     uint32_t caller_line = 0;
     char *caller_name = NULL;
     size_t caller_name_len = 0;
-    zt_find_app_caller(ex, &caller_name, &caller_name_len, &caller_file, &caller_file_len, &caller_line);
+    int32_t node_id = -1;
+    zt_find_app_caller(ex, &caller_name, &caller_name_len, &caller_file, &caller_file_len, &caller_line, &node_id);
 
     if (ZTG(sql_count) >= ZTG(sql_cap)) {
         uint32_t new_cap = ZTG(sql_cap) ? ZTG(sql_cap) * 2 : 128;
@@ -2388,7 +2937,31 @@ static void zt_handle_sql(
 
     char *sql_copy = NULL;
     size_t copy_len = sql_len;
-    if (sql_len > ZT_MAX_SQL_LEN) {
+    const char *driver = zt_sql_driver(ex, kind);
+    if (ZTG(redact_sql)) {
+        size_t redacted_len = 0;
+        char *redacted = zt_redact_sql(sql_str, sql_len, driver, &redacted_len);
+        if (!redacted) {
+            free(caller_name);
+            if (Z_TYPE(rv) != IS_UNDEF) zval_ptr_dtor(&rv);
+            return;
+        }
+        if (redacted_len > ZT_MAX_SQL_LEN) {
+            static const char suffix[] = " ... [truncated]";
+            size_t slen = sizeof(suffix) - 1;
+            copy_len = ZT_MAX_SQL_LEN + slen;
+            sql_copy = (char *)malloc(copy_len + 1);
+            if (sql_copy) {
+                memcpy(sql_copy, redacted, ZT_MAX_SQL_LEN);
+                memcpy(sql_copy + ZT_MAX_SQL_LEN, suffix, slen);
+                sql_copy[copy_len] = '\0';
+            }
+            free(redacted);
+        } else {
+            sql_copy = redacted;
+            copy_len = redacted_len;
+        }
+    } else if (sql_len > ZT_MAX_SQL_LEN) {
         static const char suffix[] = " ... [truncated]";
         size_t slen = sizeof(suffix) - 1;
         copy_len = ZT_MAX_SQL_LEN + slen;
@@ -2411,6 +2984,8 @@ static void zt_handle_sql(
     zt_sql_event_t *ev = &ZTG(sql_events)[ZTG(sql_count)++];
     ev->sql = sql_copy;
     ev->sql_len = copy_len;
+    ev->driver = driver;
+    ev->async = kind == ZT_SQL_PG_SEND_QUERY || kind == ZT_SQL_PG_SEND_EXECUTE;
     ev->start_ns = start_offset_ns;
     ev->ns = dur_ns;
     ev->alloc = alloc_bytes;
@@ -2424,6 +2999,7 @@ static void zt_handle_sql(
     ev->file = zt_memdup_z(caller_file, caller_file_len);
     ev->file_len = caller_file_len;
     ev->line = caller_line;
+    ev->node_id = node_id;
     ZTG(total_sql_ns) += dur_ns;
 
     if (Z_TYPE(rv) != IS_UNDEF) {
@@ -2477,7 +3053,9 @@ static void zendtop_fcall_end(zend_execute_data *execute_data, zval *retval) {
     if (UNEXPECTED(f->sql_kind != ZT_SQL_NONE)) {
         zt_handle_sql(execute_data, retval, f->sql_kind, start_offset_ns, elapsed, incl_alloc);
     } else if (UNEXPECTED(f->http_kind != ZT_HTTP_NONE)) {
-        zt_handle_http(execute_data, retval, f->http_kind, start_offset_ns, elapsed, incl_alloc);
+        zt_handle_http(execute_data, retval, f->http_kind, start_offset_ns, elapsed, incl_alloc, frame->in_pdo_tx);
+    } else if (UNEXPECTED(f->tx_kind != ZT_TX_NONE)) {
+        zt_update_pdo_tx(execute_data, retval, f->tx_kind);
     } else if (UNEXPECTED(f->is_session_start)) {
         zt_handle_session_start(execute_data, elapsed, frame->node_id);
     }
@@ -2488,11 +3066,21 @@ static void zendtop_handle_end(zend_execute_data *ex, zval *retval) {
     if (ZTG(active)) {
         zendtop_fcall_end(ex, retval);
     } else if (ZTG(worker_armed)) {
-        zt_http_kind kind = zt_classify_http_func(ex->func);
-        if (kind != ZT_HTTP_NONE) {
-            zt_update_curl_handle(ex, retval, kind);
+        zt_http_kind http = zt_classify_http_func(ex->func);
+        if (http >= ZT_HTTP_CURL_INIT && http <= ZT_HTTP_CURL_COPY) {
+            zt_update_curl_handle(ex, retval, http);
+        } else if (http == ZT_HTTP_CURL_MULTI_INIT
+            || http == ZT_HTTP_CURL_MULTI_ADD
+            || http == ZT_HTTP_CURL_MULTI_REMOVE
+            || http == ZT_HTTP_CURL_MULTI_CLOSE) {
+            zt_update_multi_pool(ex, retval, http);
         } else {
-            zt_update_statement(ex, retval, zt_classify_sql_func(ex->func));
+            zt_tx_kind tx = zt_classify_tx_func(ex->func);
+            if (tx != ZT_TX_NONE) {
+                zt_update_pdo_tx(ex, retval, tx);
+            } else {
+                zt_update_statement(ex, retval, zt_classify_sql_func(ex->func));
+            }
         }
     }
 }
@@ -2517,8 +3105,14 @@ static zend_observer_fcall_handlers zendtop_fcall_init(zend_execute_data *execut
     if (ZTG(worker_armed) && func->type == ZEND_INTERNAL_FUNCTION) {
         zt_http_kind http = zt_classify_http_func(func);
         zt_sql_kind sql = zt_classify_sql_func(func);
+        zt_tx_kind tx = zt_classify_tx_func(func);
         if ((http >= ZT_HTTP_CURL_INIT && http <= ZT_HTTP_CURL_COPY)
-            || zt_is_statement_update(sql)) {
+            || http == ZT_HTTP_CURL_MULTI_INIT
+            || http == ZT_HTTP_CURL_MULTI_ADD
+            || http == ZT_HTTP_CURL_MULTI_REMOVE
+            || http == ZT_HTTP_CURL_MULTI_CLOSE
+            || zt_is_statement_update(sql)
+            || tx != ZT_TX_NONE) {
             handlers.end = zendtop_handle_end;
         }
     }
@@ -2898,10 +3492,17 @@ static bool zt_flush_profile(void) {
         zt_json_write_escaped(fp, ZTG(profile_label));
     }
     if (http_method[0] != '\0') {
+        size_t uri_len = strlen(http_uri);
+        for (size_t i = 0; i < uri_len; i++) {
+            if (http_uri[i] == '?' || http_uri[i] == '#') {
+                uri_len = i;
+                break;
+            }
+        }
         fprintf(fp, ",\"http_method\":");
         zt_json_write_escaped(fp, http_method);
         fprintf(fp, ",\"http_uri\":");
-        zt_json_write_escaped(fp, http_uri);
+        zt_json_write_escaped_len(fp, http_uri, uri_len);
         fprintf(fp, ",\"http_status\":%d", http_status);
     }
     fprintf(fp, ",\"started_at\":%lld", (long long)time(NULL));
@@ -2909,6 +3510,13 @@ static bool zt_flush_profile(void) {
     fprintf(fp, ",\"wall_ns\":%llu", (unsigned long long)wall_ns);
     fprintf(fp, ",\"cpu_ns\":%llu", (unsigned long long)cpu_ns);
     fprintf(fp, ",\"peak_mem_bytes\":%zu", peak_mem);
+    if (ZTG(programmatic)) {
+        fputs(",\"peak_mem_mode\":\"sampled\"", fp);
+    }
+    if (ZTG(redact_sql)) {
+        fputs(",\"sql_redacted\":true", fp);
+    }
+    fputs(",\"pdo_transactions\":true", fp);
     fprintf(fp, ",\"total_calls\":%llu", (unsigned long long)ZTG(total_calls));
     fprintf(fp, ",\"total_sql\":%u", ZTG(sql_count));
     fprintf(fp, ",\"sql_dropped\":%llu", (unsigned long long)ZTG(sql_dropped));
@@ -2923,11 +3531,11 @@ static bool zt_flush_profile(void) {
     fprintf(fp, ",\"compile_count\":%llu", (unsigned long long)ZTG(compile_count));
     fprintf(fp, ",\"compile_ns\":%llu", (unsigned long long)ZTG(compile_ns));
     if (ZTG(session_calls) > 0) {
-        fprintf(fp, ",\"session_calls\":%llu,\"session_ns\":%llu,\"session_max_ns\":%llu,\"session_node\":%u,\"session_caller\":",
+        fprintf(fp, ",\"session_calls\":%llu,\"session_ns\":%llu,\"session_max_ns\":%llu,\"session_node\":%d,\"session_caller\":",
             (unsigned long long)ZTG(session_calls),
             (unsigned long long)ZTG(session_ns),
             (unsigned long long)ZTG(session_max_ns),
-            ZTG(session_node)
+            ZTG(session_node) == UINT32_MAX ? -1 : (int)ZTG(session_node)
         );
         zt_json_write_escaped_len(fp, ZTG(session_caller) ? ZTG(session_caller) : "", ZTG(session_caller_len));
         fprintf(fp, ",\"session_file\":");
@@ -2998,6 +3606,8 @@ static bool zt_flush_profile(void) {
         if (i > 0) fputc(',', fp);
         fprintf(fp, "{\"sql\":");
         zt_json_write_escaped_len(fp, ev->sql, ev->sql_len);
+        fprintf(fp, ",\"driver\":\"%s\"", ev->driver);
+        if (ev->async) fputs(",\"async\":true", fp);
         fprintf(fp, ",\"start_ns\":%llu,\"ns\":%llu,\"alloc\":%llu,\"caller\":",
             (unsigned long long)ev->start_ns,
             (unsigned long long)ev->ns,
@@ -3006,7 +3616,11 @@ static bool zt_flush_profile(void) {
         zt_json_write_escaped_len(fp, ev->caller, ev->caller_len);
         fprintf(fp, ",\"file\":");
         zt_json_write_escaped_len(fp, ev->file, ev->file_len);
-        fprintf(fp, ",\"line\":%u}", ev->line);
+        fprintf(fp, ",\"line\":%u", ev->line);
+        if (ev->node_id >= 0) {
+            fprintf(fp, ",\"node\":%d", ev->node_id);
+        }
+        fputc('}', fp);
     }
 
     fprintf(fp, "],\"http\":[");
@@ -3015,6 +3629,9 @@ static bool zt_flush_profile(void) {
         if (i > 0) fputc(',', fp);
         fprintf(fp, "{\"url\":");
         zt_json_write_escaped_len(fp, ev->url, ev->url_len);
+        if (ev->in_pdo_tx) {
+            fputs(",\"in_pdo_tx\":true", fp);
+        }
         fprintf(fp, ",\"start_ns\":%llu,\"ns\":%llu,\"alloc\":%llu,\"caller\":",
             (unsigned long long)ev->start_ns,
             (unsigned long long)ev->ns,
@@ -3023,7 +3640,11 @@ static bool zt_flush_profile(void) {
         zt_json_write_escaped_len(fp, ev->caller, ev->caller_len);
         fprintf(fp, ",\"file\":");
         zt_json_write_escaped_len(fp, ev->file, ev->file_len);
-        fprintf(fp, ",\"line\":%u}", ev->line);
+        fprintf(fp, ",\"line\":%u", ev->line);
+        if (ev->node_id >= 0) {
+            fprintf(fp, ",\"node\":%d", ev->node_id);
+        }
+        fputc('}', fp);
     }
 
     fprintf(fp, "]}\n");
@@ -3072,8 +3693,10 @@ static void zt_cleanup_session(void) {
     if (ZTG(worker_armed)) {
         zt_handle_map_prune(&ZTG(stmt_map));
         zt_handle_map_prune(&ZTG(curl_map));
+        zt_multi_http_prune_idle();
+    } else {
+        zt_multi_http_free_all();
     }
-    zt_multi_http_free_all();
 
     free(ZTG(nodes));
     ZTG(nodes) = NULL;
@@ -3123,6 +3746,7 @@ static void zt_cleanup_session(void) {
     ZTG(session_calls) = 0;
     ZTG(session_ns) = 0;
     ZTG(session_max_ns) = 0;
+    ZTG(session_node) = UINT32_MAX;
 
     ZTG(gc_func_id) = UINT32_MAX;
     ZTG(compile_func_id) = UINT32_MAX;
@@ -3148,6 +3772,7 @@ static void zt_cleanup_session(void) {
     ZTG(nodes_dropped) = 0;
     ZTG(session_peak_mem) = 0;
     ZTG(programmatic) = false;
+    ZTG(redact_sql) = false;
     ZTG(collecting) = false;
     ZTG(active) = false;
 }
@@ -3179,7 +3804,8 @@ static bool zt_has_ini_scope(void) {
         || (ZTG(ini_trigger) && ZTG(ini_trigger)[0] != '\0')
         || (ZTG(ini_internals) && ZTG(ini_internals)[0] != '\0')
         || (ZTG(ini_app) && ZTG(ini_app)[0] != '\0')
-        || ZTG(ini_worker);
+        || ZTG(ini_worker)
+        || ZTG(ini_redact_sql);
 }
 
 static void zt_load_internals_config(bool has_ini_scope) {
@@ -3326,6 +3952,7 @@ static bool zt_start_session(
     ZTG(session_calls) = 0;
     ZTG(session_ns) = 0;
     ZTG(session_max_ns) = 0;
+    ZTG(session_node) = UINT32_MAX;
     ZTG(session_caller) = NULL;
     ZTG(session_caller_len) = 0;
     ZTG(session_file) = NULL;
@@ -3343,6 +3970,12 @@ static bool zt_start_session(
     ZTG(curlopt_url) = 0;
     ZTG(current_stack) = NULL;
     ZTG(programmatic) = programmatic;
+    if (has_ini_scope) {
+        ZTG(redact_sql) = ZTG(ini_redact_sql);
+    } else {
+        const char *env_redact = getenv("ZENDTOP_REDACT_SQL");
+        ZTG(redact_sql) = ZTG(ini_redact_sql) || (env_redact && strcmp(env_redact, "1") == 0);
+    }
     ZTG(session_peak_mem) = zend_memory_usage(0);
     ZTG(active) = true;
     return true;
@@ -3467,6 +4100,7 @@ PHP_INI_BEGIN()
     STD_PHP_INI_ENTRY("zendtop.max_nodes", "0", PHP_INI_SYSTEM, OnUpdateLongGEZero, ini_max_nodes, zend_zendtop_globals, zendtop_globals)
     STD_PHP_INI_ENTRY("zendtop.max_files", "0", PHP_INI_SYSTEM, OnUpdateLongGEZero, ini_max_files, zend_zendtop_globals, zendtop_globals)
     STD_PHP_INI_ENTRY("zendtop.worker", "0", PHP_INI_SYSTEM, OnUpdateBool, ini_worker, zend_zendtop_globals, zendtop_globals)
+    STD_PHP_INI_ENTRY("zendtop.redact_sql", "0", PHP_INI_SYSTEM, OnUpdateBool, ini_redact_sql, zend_zendtop_globals, zendtop_globals)
 PHP_INI_END()
 
 static bool zt_consttime_eq(const char *a, size_t a_len, const char *b, size_t b_len) {
@@ -3622,7 +4256,24 @@ static PHP_RSHUTDOWN_FUNCTION(zendtop) {
         zt_cleanup_session();
     }
     zt_handle_map_free(&ZTG(stmt_map));
+    if (ZTG(pg_statements)) {
+        zend_ulong key;
+        ZEND_HASH_FOREACH_NUM_KEY(ZTG(pg_statements), key) {
+            zend_weakrefs_hash_del(ZTG(pg_statements), zend_weakref_key_to_object(key));
+        } ZEND_HASH_FOREACH_END();
+        zend_array_destroy(ZTG(pg_statements));
+        ZTG(pg_statements) = NULL;
+    }
     zt_handle_map_free(&ZTG(curl_map));
+    zt_multi_http_free_all();
+    if (ZTG(pdo_tx_conns)) {
+        zend_ulong key;
+        ZEND_HASH_FOREACH_NUM_KEY(ZTG(pdo_tx_conns), key) {
+            zend_weakrefs_hash_del(ZTG(pdo_tx_conns), zend_weakref_key_to_object(key));
+        } ZEND_HASH_FOREACH_END();
+        zend_array_destroy(ZTG(pdo_tx_conns));
+        ZTG(pdo_tx_conns) = NULL;
+    }
     zt_free_extra_internals();
     ZTG(worker_armed) = false;
     ZTG(observe_all_internals) = false;

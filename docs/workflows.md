@@ -1,28 +1,35 @@
 # Workflows
 
+With Composer, replace `zendtop` with `./vendor/bin/zendtop`. From v0.3.0, run `zendtop` on its own to open the menu.
+
 ## Find repeated queries
 
-1. Run `zendtop serve` in your project. Open the slow page in your browser.
-2. Select the request and press `Enter`. The right pane shows the source line for the selected finding.
-3. Press `3` to compare call counts and total time. Follow the most expensive group back to the caller.
+One query loads 300 orders. Fetching each customer separately adds 300 more queries. That's **N+1**.
 
-Suppose a page shows 300 orders. One query loads the list and another runs for every order. That pattern is called **N+1**. Loading the related rows in one query can save hundreds of round trips.
+1. Run `zendtop serve` and open the page in your browser.
+2. Select the request and press `Enter`. Look for **N+1** in Overview.
+3. Press `Enter` on a finding to see the query and caller. Press `3` for all SQL and HTTP calls.
 
-- **N+1** marks five or more queries with the same shape at one call site. Prepared statements can repeat with different values. Check the loop before changing it.
-- **DUP** marks repeated queries, including identical SQL. Check whether one result could be reused.
-- **LOOP** marks at least three calls to the same HTTP endpoint from one line. Numeric IDs in the path are grouped together.
-- **SEQ** marks back-to-back outgoing HTTP calls on one request that could run in parallel, with the estimated wall-time savings.
-- **SESS** points to the slowest `session_start()`. If two requests share a session, the second may wait for the first to finish. Slow storage can look the same.
+Try fetching all customers together. Check that the page still shows the right names.
 
-The SQL view covers PDO, mysqli, SQLite3 and PostgreSQL query functions. Blade and Twig queries can point back to the template. HTTP capture covers `curl_exec`, `curl_multi_*` and HTTP streams opened with `file_get_contents`.
+| Finding | What to check |
+| --- | --- |
+| N+1 | Five or more queries with varying values or placeholders from one line in one process. Check the loop. Bound values are hidden. |
+| DUP | Repeated SQL. Can the caller reuse one result? |
+| TX | An HTTP call started inside a PDO transaction. Can it wait until after commit? |
+| LOOP | Three or more calls to one endpoint from one line in a process. Numeric path IDs count together. |
+| SEQ | Back-to-back HTTP calls. Check for dependencies before parallelizing. |
+| SESS | The slowest `session_start()`. A shared session lock or slow storage can cause a delay. |
 
-Three parallel 100 ms calls can take about 100 ms together. The HTTP summary counts overlapping time once. The waterfall shows each call separately.
+zendtop groups SQL by database driver. It covers PDO (including first-class callables), mysqli, SQLite3 and PostgreSQL. Blade and Twig queries can point back to the template. Timings for `pg_send_query`, `pg_send_query_params` and `pg_send_execute` cover dispatch only.
+
+For `curl_exec`, `curl_multi_*` and HTTP via `file_get_contents`, the summary counts overlapping time once per process. Three parallel 100 ms calls can take about 100 ms together.
 
 ## Compare two requests
 
-Press `q` to return to the request list. Mark the original request with `b`. After changing the code, reload the same page with the same data. Select the new request and press `d`. Check the response as well as the query count and time.
+Press `q` for the request list. Mark the original request with `b`. Change the code, reload the same page with the same data, then press `d` on the new request.
 
-For a script, save both runs. Make your change between the first and second commands.
+For a script, edit the code between the two runs.
 
 ```sh
 zendtop run -o before.ztp report.php
@@ -30,43 +37,47 @@ zendtop run -o after.ztp report.php
 zendtop diff before.ztp after.ztp
 ```
 
-Use `zendtop diff --markdown before.ztp after.ztp` for a pull request. For automated CI budgets and regression checks, see [CI/CD](ci.md).
+In v0.3.0, check **Changed calls**. If `INSERT audit_log` dropped from 6 to 0, verify the audit records. The diff counts calls, so it cannot tell how many rows changed.
+
+Add `--markdown` for a pull request. See [CI checks](ci.md) to catch regressions automatically.
 
 ## Read a flamegraph
 
-Press `2`. A wide frame took more time, including its children. Press `Enter` to zoom in and `Backspace` to zoom out. **Self** excludes time in recorded child calls.
+Press `2`. Wider frames took longer, including time in child calls. **Self** excludes recorded children. Use `Enter` to zoom in and `Backspace` to zoom out.
 
 - **Wall** includes waiting. **CPU** measures work on the PHP thread. If the gap is large, check SQL and HTTP first.
-- **{gc}** shows PHP collecting cycles. Destructors appear underneath it. The GC total excludes their own recorded time.
+- **{gc}** shows PHP collecting cycles. Destructors appear underneath it. The GC total excludes their recorded time.
 - **{compile}** shows file compilation. Compare the first request with a repeat on a warm OPcache.
 
 ## Trace memory in a job
+
+Run one Laravel job on a local test queue.
 
 ```sh
 zendtop run artisan queue:work --once
 ```
 
-Press `s` in Overview until the sort reads **Net Mem**. A positive number means the function ended with more memory in use. A negative number means it released memory. A single positive result does not establish a leak.
+In Overview, press `s` until **Net Mem** appears. Positive means memory grew. Negative means it shrank. Check several jobs before calling it a leak.
 
-Press `2` then `m` for allocations. A wide frame with a small net change can mean the function used a lot of temporary memory. Press `v` in Overview to hide library functions.
+Press `2` then `m` for allocations. A wide frame with little net change suggests temporary allocations.
 
 ## Profile a test
 
-A test can replay an authenticated request or a form submission with fixed data.
+Replay a login or form submission with fixed data. Choose Laravel or PHPUnit.
 
 ```sh
-zendtop run artisan test --filter=CheckoutControllerTest
-zendtop run vendor/bin/phpunit tests/Controller/CheckoutControllerTest.php
+zendtop run artisan test --filter=OrdersTest
+zendtop run vendor/bin/phpunit tests/Feature/OrdersTest.php
 ```
 
-Spawned PHP processes that inherit the profiler settings appear together. Their combined time can exceed wall time when they overlap.
+Child PHP processes inherit the profile settings by default. If they overlap, their combined time can exceed wall time.
 
 ## See an internal function
 
-By default, untracked PHP internals count toward the caller’s self time. To see specific functions separately, name them or use a prefix such as `ob_*`.
+Untracked PHP internals count toward the caller's self time. To see them separately, name the functions or use a prefix.
 
 ```sh
-zendtop run --internals=ob_start,ob_get_clean -- php script.php
+zendtop run --internals=ob_start,ob_get_clean report.php
 zendtop serve --internals='ob_*'
 ```
 
@@ -78,31 +89,32 @@ For PHP-FPM, set `zendtop.internals="ob_*,preg_match"` in the server configurati
 zendtop html before.ztp -o before.html
 ```
 
-Open the file locally. Click a frame to zoom or an entry in the waterfall to see when a query or HTTP call started. The waterfall shows the first 250 timed events. Earlier profiles without timestamps still show grouped queries.
+Click a frame to zoom. Expand a waterfall row to see its start time. The waterfall shows the first 250 timed events. Untimed queries still appear in groups.
 
-Review reports before sharing. A `.ztp` file contains raw SQL. HTML uses normalized SQL, but identifiers, paths and incoming URLs can still contain private data. Outgoing URLs omit credentials, query strings and fragments.
+Check identifiers, URL paths and file paths before sharing HTML. Profiles contain raw SQL by default. See [production settings](production.md) for `zendtop.redact_sql`.
 
 ## Keys
 
 | Key | Action |
-| :--- | :--- |
-| `1` `2` `3` `4` / `Tab` | Switch tabs (Overview, Flamegraph, SQL or I/O, Diff) |
+| --- | --- |
+| `1` `2` `3` `4` / `Tab` | Switch between Overview, Flame, SQL or I/O, and Diff when comparing |
 | Arrows / `h` `j` `k` `l` | Navigate lists or flamegraph frames |
-| `Enter` | Inspect request, jump to SQL, or zoom flamegraph frame |
-| `Backspace` / `Esc` | Zoom out or clear filter |
-| `m` | Toggle Time / Memory in Flamegraph |
+| `Enter` | Inspect a request, follow a finding or zoom in |
+| `Backspace` | Zoom out one level |
+| `Esc` | Clear a filter or reset zoom |
+| `m` | Toggle time and memory in Flame |
 | `s` | Sort by time, allocations, net memory or calls |
-| `v` | Filter library functions in Overview |
+| `v` | Hide or show library functions in Overview |
 | `/` | Filter by name |
-| `b` `d` `c` | Mark baseline, diff, or clear list in `serve`/`watch` |
-| `a` | Cycle app filter in `watch` when multiple apps are present |
-| `e` | Export standalone HTML flamegraph |
+| `b` `d` `c` | Mark baseline, compare or clear the request list |
+| `a` | Cycle app filters in `watch` |
+| `e` | Export a timestamped HTML file, including the comparison if open |
 | `q` | Back or quit |
 
 ## Measure overhead
 
 ```sh
-zendtop bench --runs=5 -- php report.php
+zendtop bench -- php report.php
 ```
 
-This runs the command repeatedly with plain PHP, with the extension idle and with profiling enabled. Use a command you can safely repeat.
+Use a repeatable command. After one warmup, `bench` reports median wall time for five runs each with ordinary PHP, the idle extension and active profiling. Add `--runs=9` before `--` for more samples.

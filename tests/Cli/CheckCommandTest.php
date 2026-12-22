@@ -95,6 +95,96 @@ final class CheckCommandTest extends TestCase
         $this->assertStringContainsString('zendtop check [PASS]', $impOut);
     }
 
+    private function capture(string $name, array $sql = [], array $http = [], array $meta = []): string
+    {
+        $path = $this->tmpDir().'/'.$name.'.ztp';
+        file_put_contents($path, json_encode([
+            'version' => 1, 'meta' => $meta + ['wall_ns' => 1000], 'sql' => $sql, 'http' => $http,
+        ], \JSON_THROW_ON_ERROR));
+
+        return $path;
+    }
+
+    public function testReplacingOneLoopWithAnotherFailsEvenWhenTheTotalFalls(): void
+    {
+        $sql = static fn (string $table, int $count): array => array_fill(0, $count, [
+            'sql' => "SELECT * FROM {$table} WHERE id = ?", 'file' => 'db.php', 'line' => 10,
+        ]);
+        $http = static fn (string $path): array => array_fill(0, 3, [
+            'url' => "https://api.test/{$path}/1", 'file' => 'sync.php', 'line' => 15,
+        ]);
+        $before = $this->capture('before', $sql('orders', 6), [...$http('users'), ...$http('products')]);
+        $after = $this->capture('after', $sql('items', 600), $http('invoices'));
+
+        [$code, $out] = self::runShell([PHP_BINARY, self::binPath(), 'check', $before, $after, '--no-new-n1', '--no-new-http-loops']);
+        $this->assertSame(1, $code, $out);
+        $this->assertStringContainsString('[FAIL] SQL N+1 delta', $out);
+        $this->assertStringContainsString('[N+1] 600x', $out);
+        $this->assertStringContainsString('[FAIL] HTTP loops delta', $out);
+        $this->assertStringContainsString('/invoices/{id}', $out);
+    }
+
+    public function testLoopIdentitySurvivesCheckoutAndLineChangesButKeepsCallerAndDriver(): void
+    {
+        $capture = function (string $name, string $file, int $line, string $driver, string $caller): string {
+            $site = ['file' => $file, 'line' => $line];
+
+            return $this->capture($name,
+                array_fill(0, 5, $site + ['sql' => 'SELECT * FROM orders WHERE id = ?', 'driver' => $driver, 'caller' => 'load']),
+                array_fill(0, 3, $site + ['url' => "https://api.test/orders/{$line}", 'caller' => $caller]),
+            );
+        };
+        $base = $capture('base', '/runner/a/src/Order.php', 5, 'mysqli', 'fetch');
+        $moved = $capture('moved', 'C:\\build\\src\\Order.php', 80, 'mysqli', 'fetch');
+        $changed = $capture('changed', '/runner/a/src/Order.php', 5, 'pgsql', 'sync');
+        $check = [PHP_BINARY, self::binPath(), 'check', '--no-new-n1', '--no-new-http-loops', $base];
+
+        [$pass, $out] = self::runShell([...$check, $moved]);
+        $this->assertSame(0, $pass, $out);
+        $this->assertStringNotContainsString('Offending callsites', $out);
+        [$fail, $out] = self::runShell([...$check, $changed]);
+        $this->assertSame(1, $fail, $out);
+        $this->assertStringContainsString('[FAIL] SQL N+1 delta', $out);
+        $this->assertStringContainsString('[FAIL] HTTP loops delta', $out);
+    }
+
+    public function testIncompleteCaptureOnlyFailsChecksThatNeedTheMissingEvents(): void
+    {
+        $full = $this->capture('full');
+        $partial = $this->capture('partial', meta: ['sql_dropped' => 1, 'http_dropped' => 2]);
+        $nodes = $this->capture('nodes', meta: ['nodes_dropped' => 1]);
+        $check = [PHP_BINARY, self::binPath(), 'check'];
+
+        [$fail, $out] = self::runShell([...$check, $partial, '--no-n1', '--no-http-loops', '--max-sql=1', '--max-http=2']);
+        $this->assertSame(1, $fail, $out);
+        $this->assertStringContainsString('[FAIL] SQL N+1', $out);
+        $this->assertStringContainsString('[FAIL] HTTP loops', $out);
+        $this->assertStringContainsString('incomplete', $out);
+        $this->assertStringContainsString('[PASS] SQL queries', $out);
+        $this->assertStringContainsString('[PASS] HTTP calls', $out);
+
+        [$fail, $out] = self::runShell([...$check, $partial, $full, '--no-new-n1', '--no-new-http-loops']);
+        $this->assertSame(1, $fail, $out);
+        $this->assertStringContainsString('[FAIL] SQL N+1 delta', $out);
+        $this->assertStringContainsString('[FAIL] HTTP loops delta', $out);
+
+        [$fail, $out] = self::runShell([...$check, $full, $nodes, '--max-sql=0', '--max-http=0', '--max-sql-delta=0', '--max-http-delta=0', '--max-wall=1s']);
+        $this->assertSame(1, $fail, $out);
+        $this->assertSame(4, substr_count($out, '  [FAIL]'));
+        $this->assertStringContainsString('[PASS] Wall time', $out);
+    }
+
+    public function testCheckRejectsEmptyProfilesOnEitherSide(): void
+    {
+        $empty = $this->tmpDir().'/empty.ztp';
+        file_put_contents($empty, '{"version":1}');
+        $full = $this->capture('full');
+        [$target] = self::runShell([PHP_BINARY, self::binPath(), 'check', $empty, '--max-sql=0']);
+        [$baseline] = self::runShell([PHP_BINARY, self::binPath(), 'check', $empty, $full, '--no-new-n1']);
+        $this->assertSame(2, $target);
+        $this->assertSame(2, $baseline);
+    }
+
     public function testCheckRejectsInvalidFlagsMissingRulesAndSanitizesMarkdown(): void
     {
         $profPath = $this->tmpDir().'/edge.ztp';
@@ -124,7 +214,7 @@ final class CheckCommandTest extends TestCase
         // --help exits 0
         [$rcHelp, $outHelp] = self::runShell([PHP_BINARY, self::binPath(), 'check', '--help']);
         $this->assertSame(0, $rcHelp);
-        $this->assertStringContainsString('Usage: zendtop check', $outHelp);
+        $this->assertStringContainsString('zendtop check pr.ztp', $outHelp);
 
         // Missing or unreadable profile -> exit 2 (distinct from budget failure exit 1)
         [$rcMissing, , $errMissing] = self::runShell([PHP_BINARY, self::binPath(), 'check', $this->tmpDir().'/missing.ztp', '--no-n1']);
@@ -235,5 +325,104 @@ final class CheckCommandTest extends TestCase
         ]);
         $this->assertSame(1, $rcDropDelta);
         $this->assertStringContainsString('5 -> 7 (+2)', $outDropDelta);
+
+        // Empty profile with no meta must exit 2 rather than passing budgets
+        $emptyProfile = $this->tmpDir().'/empty.ztp';
+        file_put_contents($emptyProfile, '{"version":1}');
+        [$rcEmpty, , $errEmpty] = self::runShell([
+            PHP_BINARY, self::binPath(), 'check', $emptyProfile, '--max-mem=1B', '--no-n1',
+        ]);
+        $this->assertSame(2, $rcEmpty);
+        $this->assertStringContainsString('Empty target profile', $errEmpty);
+
+        // Replaced N+1 (1 -> 1 count, different query/location) must fail --no-new-n1
+        $replacedN1 = $this->tmpDir().'/replaced_n1.ztp';
+        file_put_contents($replacedN1, json_encode([
+            'version' => 1,
+            'meta' => ['wall_ns' => 1000, 'total_sql' => 5],
+            'sql' => $freshRows,
+        ], \JSON_THROW_ON_ERROR));
+        [$rcReplaced, $outReplaced] = self::runShell([
+            PHP_BINARY, self::binPath(), 'check', $baseN1, $replacedN1, '--no-new-n1',
+        ]);
+        $this->assertSame(1, $rcReplaced, $outReplaced);
+        $this->assertStringContainsString('new.php:12', $outReplaced);
+
+        // Rounded wall/memory failures show exact excess instead of "200.00ms (limit <= 200.00ms)"
+        $tightProfile = $this->tmpDir().'/tight.ztp';
+        file_put_contents($tightProfile, json_encode([
+            'version' => 1,
+            'meta' => ['wall_ns' => 200_004_000, 'peak_mem_bytes' => 1_048_704, 'total_sql' => 0, 'total_http' => 0],
+        ], \JSON_THROW_ON_ERROR));
+        [$rcTight, $outTight] = self::runShell([
+            PHP_BINARY, self::binPath(), 'check', $tightProfile, '--max-wall=200ms', '--max-mem=1M',
+        ]);
+        $this->assertSame(1, $rcTight, $outTight);
+        $this->assertStringContainsString('200.00ms (+4.0us)', $outTight);
+        $this->assertStringContainsString('1.00 MB (+128 B)', $outTight);
+    }
+
+    public function testOnlyAProcessWithEnoughCallsAndVaryingValuesCountsAsAnN1(): void
+    {
+        $same = array_fill(0, 5, ['sql' => 'SELECT 1', 'process' => 0]);
+        $varying = array_map(static fn (int $i) => ['sql' => "SELECT {$i}", 'process' => 1], range(2, 6));
+        $short = $this->capture('short', [...$same, ...array_slice($varying, 0, 4)], [], ['processes' => 2]);
+        $full = $this->capture('full', [...$same, ...$varying], [], ['processes' => 2]);
+        $check = [PHP_BINARY, self::binPath(), 'check', '--no-n1'];
+        [$code, $text] = self::runShell([...$check, $short]);
+        $this->assertSame(0, $code, $text);
+        [$code, $text] = self::runShell([...$check, $full]);
+        $this->assertSame(1, $code, $text);
+        $this->assertStringContainsString('[N+1]', $text);
+    }
+
+    public function testLegacyMergedLoopsWithoutProcessIdsAreInconclusive(): void
+    {
+        $file = $this->capture('legacy',
+            array_fill(0, 5, ['sql' => 'SELECT ?']),
+            array_fill(0, 3, ['url' => 'https://example.test/']),
+            ['processes' => 5],
+        );
+        [$code, $text] = self::runShell([PHP_BINARY, self::binPath(), 'check', $file, '--no-n1', '--no-http-loops', '--max-sql=5']);
+        $this->assertSame(1, $code, $text);
+        $this->assertSame(2, substr_count($text, 'incomplete'));
+        $this->assertStringContainsString('[PASS] SQL queries', $text);
+        $this->assertStringNotContainsString('Offending callsites', $text);
+    }
+
+    public function testRoundedPercentFailureIncludesExcess(): void
+    {
+        $before = $this->capture('base', [], [], ['wall_ns' => 200_000_000]);
+        $after = $this->capture('after', [], [], ['wall_ns' => 210_000_001]);
+        [$code, $out] = self::runShell([PHP_BINARY, self::binPath(), 'check', $before, $after, '--max-wall-delta=5%']);
+        $this->assertSame(1, $code, $out);
+        $this->assertStringContainsString('+5.0%, +1ns over', $out);
+    }
+
+    public function testMergedMultiProcessProfilesDoNotTriggerFalseLoops(): void
+    {
+        $files = [];
+        for ($i = 1; $i <= 5; $i++) {
+            $path = $this->tmpDir()."/proc_{$i}.ztp";
+            file_put_contents($path, json_encode([
+                'version' => 1,
+                'meta' => ['wall_ns' => 1_000_000, 'total_sql' => 1, 'total_http' => 1],
+                'funcs' => [['id' => 0, 'name' => 'worker', 'file' => 'worker.php', 'line' => 10]],
+                'nodes' => [['id' => 0, 'fn' => 0, 'p' => -1, 'calls' => 1, 'incl' => 1_000_000, 'self' => 1_000_000]],
+                'sql' => [['sql' => "SELECT * FROM jobs WHERE id = {$i}", 'ns' => 500_000, 'caller' => 'worker', 'file' => 'worker.php', 'line' => 12, 'node' => 0]],
+                'http' => [['url' => "https://api.example/jobs/{$i}", 'start_ns' => 0, 'ns' => 500_000, 'caller' => 'worker', 'file' => 'worker.php', 'line' => 13, 'node' => 0]],
+            ], \JSON_THROW_ON_ERROR));
+            $files[] = $path;
+        }
+
+        $merged = $this->tmpDir().'/merged_procs.ztp';
+        \ZendTop\Profile\ProfileLoader::mergeFilesToFile($files, $merged);
+
+        [$rc, $out] = self::runShell([
+            PHP_BINARY, self::binPath(), 'check', $merged, '--no-n1', '--no-http-loops',
+        ]);
+        $this->assertSame(0, $rc, $out);
+        $this->assertStringContainsString('[PASS] SQL N+1', $out);
+        $this->assertStringContainsString('[PASS] HTTP loops', $out);
     }
 }

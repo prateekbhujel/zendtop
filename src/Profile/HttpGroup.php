@@ -24,6 +24,8 @@ final readonly class HttpGroup
         public int $totalAlloc,
         public string $severity,
         public int $overlapNs = 0,
+        public int $nodeId = -1,
+        public int $inPdoTxCount = 0,
     ) {}
 
     public function wallNs(): int

@@ -7,6 +7,7 @@ namespace ZendTop\Export;
 use ZendTop\Format;
 use ZendTop\Profile\HttpEvent;
 use ZendTop\Profile\Profile;
+use ZendTop\Profile\ProfileDiff;
 use ZendTop\Profile\SqlEvent;
 use ZendTop\Sql\QueryNormalizer;
 
@@ -14,7 +15,7 @@ final class HtmlFlamegraphExporter
 {
     private const MAX_WATERFALL_EVENTS = 250;
 
-    public static function export(Profile $profile): string
+    public static function export(Profile $profile, ?ProfileDiff $diff = null): string
     {
         // Emit flat nodes (constant JSON depth = 3) so arbitrarily deep recursion (300+ / 5000+)
         // never hits PHP's json_encode depth limit or PHP/JS call-stack recursion limits.
@@ -43,6 +44,8 @@ final class HtmlFlamegraphExporter
             $sqlGroups[] = [
                 'severity' => $g->severity,
                 'identical' => $g->identicalRaw,
+                'driver' => $g->driver,
+                'async' => $g->async,
                 'count' => $g->count,
                 'totalNs' => $g->totalNs,
                 'avgNs' => $g->avgNs(),
@@ -57,6 +60,7 @@ final class HtmlFlamegraphExporter
         foreach ($profile->httpGroups() as $hg) {
             $httpGroups[] = [
                 'severity' => $hg->severity,
+                'inPdoTx' => $hg->inPdoTxCount,
                 'count' => $hg->count,
                 'wallNs' => $hg->wallNs(),
                 'avgNs' => $hg->avgNs(),
@@ -93,13 +97,53 @@ final class HtmlFlamegraphExporter
         foreach (\array_slice($events, 0, self::MAX_WATERFALL_EVENTS) as $ev) {
             $timeline[] = [
                 'kind' => $ev instanceof SqlEvent ? 'sql' : 'http',
+                'inPdoTx' => $ev instanceof HttpEvent && $ev->inPdoTx,
                 'startNs' => max(0, $ev->startNs),
                 'ns' => max(0, $ev->ns),
-                'label' => $ev instanceof SqlEvent ? QueryNormalizer::normalize($ev->sql) : $ev->url,
+                'label' => $ev instanceof SqlEvent ? QueryNormalizer::normalize($ev->sql, $ev->driver) : $ev->url,
                 'loc' => '' !== $ev->file ? basename($ev->file).($ev->line > 0 ? ':'.$ev->line : '') : Format::cleanFuncName($ev->caller),
             ];
         }
 
+        $diffData = null;
+        if (null !== $diff) {
+            $b = $diff->before;
+            $a = $diff->after;
+            $fnDeltas = [];
+            foreach (\array_slice($diff->functions, 0, 25) as $fd) {
+                $fnDeltas[] = [
+                    'name' => Format::cleanFuncName($fd->name),
+                    'beforeCalls' => $fd->beforeCalls,
+                    'afterCalls' => $fd->afterCalls,
+                    'beforeSelfNs' => $fd->beforeSelfNs,
+                    'afterSelfNs' => $fd->afterSelfNs,
+                    'selfDeltaNs' => $fd->selfDeltaNs(),
+                ];
+            }
+            $diffData = [
+                'beforeScript' => $b->displayScript(),
+                'afterScript' => $a->displayScript(),
+                'tracingNote' => $diff->tracingNote,
+                'beforeWallNs' => $b->wallNs,
+                'afterWallNs' => $a->wallNs,
+                'beforePeakMem' => $b->peakMemBytes,
+                'afterPeakMem' => $a->peakMemBytes,
+                'beforeSql' => $b->totalSql,
+                'afterSql' => $a->totalSql,
+                'beforeSqlNs' => $b->totalSqlNs,
+                'afterSqlNs' => $a->totalSqlNs,
+                'beforeHttp' => $b->totalHttp,
+                'afterHttp' => $a->totalHttp,
+                'beforeHttpWallNs' => $b->httpWallNs(),
+                'afterHttpWallNs' => $a->httpWallNs(),
+                'beforeN1' => $b->nPlusOneCount(),
+                'afterN1' => $a->nPlusOneCount(),
+                'workChanges' => $diff->workChanges,
+                'functions' => $fnDeltas,
+            ];
+        }
+
+        $txHttpEvents = $profile->transactionHttpEvents();
         $payload = json_encode([
             'meta' => [
                 'script' => $profile->displayScript(),
@@ -114,6 +158,8 @@ final class HtmlFlamegraphExporter
                 'http' => $profile->totalHttp,
                 'httpNs' => $profile->totalHttpNs,
                 'httpWallNs' => $profile->httpWallNs(),
+                'txHttp' => \count($txHttpEvents),
+                'txHttpWallNs' => $profile->transactionHttpWallNs(),
                 'sessionCalls' => $profile->sessionCalls,
                 'sessionNs' => $profile->sessionNs,
                 'gcRuns' => $profile->gcRuns,
@@ -129,6 +175,7 @@ final class HtmlFlamegraphExporter
             'http' => $httpGroups,
             'httpChains' => $httpChains,
             'timeline' => $timeline,
+            'diff' => $diffData,
         ], \JSON_THROW_ON_ERROR | \JSON_HEX_TAG | \JSON_HEX_AMP | \JSON_INVALID_UTF8_SUBSTITUTE);
 
         $nPlusOne = $profile->nPlusOneCount();
@@ -270,6 +317,7 @@ final class HtmlFlamegraphExporter
   </div>
 </header>
 
+<div id="diff-wrap"></div>
 <div class="anatomy" id="anatomy"></div>
 
 <div class="toolbar">
@@ -442,10 +490,45 @@ function renderWaterfall() {
       + `<div class="wf-label">+${fmtNs(ev.startNs)} · ${esc(ev.label)}</div></details>`;
   }).join('');
   const note = DATA.meta.timelineTotal > DATA.timeline.length ? `<span>First ${DATA.timeline.length} of ${DATA.meta.timelineTotal}</span>` : `<span>0ms &rarr; ${fmtNs(wall)}</span>`;
-  const seqHint = DATA.httpChains.length
-    ? `<div style="margin-bottom:8px;font-size:12px;color:var(--http)">${DATA.httpChains[0].count} sequential HTTP calls (${esc(DATA.httpChains[0].loc)}): <b>${fmtNs(DATA.httpChains[0].totalNs)}</b> &rarr; ~<b>${fmtNs(DATA.httpChains[0].longestNs)}</b> in parallel (save ~${fmtNs(DATA.httpChains[0].saveableNs)})</div>`
+  const txHint = DATA.meta.txHttp
+    ? `<div style="margin-bottom:8px;font-size:12px;color:var(--red)"><b>${DATA.meta.txHttp} HTTP ${DATA.meta.txHttp === 1 ? 'call' : 'calls'}</b> ran inside an open PDO transaction (${fmtNs(DATA.meta.txHttpWallNs)}).</div>`
     : '';
-  document.getElementById('waterfall-wrap').innerHTML = `<div class="section-title"><span>I/O Waterfall</span>${note}</div>${seqHint}<div class="wf-wrap">${rows}</div>`;
+  const seqHint = DATA.httpChains.length
+    ? `<div style="margin-bottom:8px;font-size:12px;color:var(--http)">${DATA.httpChains[0].count} sequential HTTP calls (${esc(DATA.httpChains[0].loc)}): <b>${fmtNs(DATA.httpChains[0].totalNs)}</b> total (longest single call <b>${fmtNs(DATA.httpChains[0].longestNs)}</b>)</div>`
+    : '';
+  document.getElementById('waterfall-wrap').innerHTML = `<div class="section-title"><span>I/O Waterfall</span>${note}</div>${txHint}${seqHint}<div class="wf-wrap">${rows}</div>`;
+}
+
+function renderDiff() {
+  const d = DATA.diff;
+  if (!d) return;
+  const deltaPct = (b, a) => b === 0 ? (a === 0 ? '0.0%' : 'new') : ((a - b) / Math.abs(b) * 100).toFixed(1) + '%';
+  const rows = [
+    ['Wall time', fmtNs(d.beforeWallNs), fmtNs(d.afterWallNs), deltaPct(d.beforeWallNs, d.afterWallNs)],
+    ['Peak RAM', fmtB(d.beforePeakMem), fmtB(d.afterPeakMem), deltaPct(d.beforePeakMem, d.afterPeakMem)],
+    ['SQL queries', `${d.beforeSql} (${fmtNs(d.beforeSqlNs)})`, `${d.afterSql} (${fmtNs(d.afterSqlNs)})`, `${d.afterSql - d.beforeSql >= 0 ? '+' : ''}${d.afterSql - d.beforeSql}`],
+    ['SQL N+1', String(d.beforeN1), String(d.afterN1), `${d.afterN1 - d.beforeN1 >= 0 ? '+' : ''}${d.afterN1 - d.beforeN1}`],
+  ];
+  if (d.beforeHttp || d.afterHttp) {
+    rows.push(['HTTP calls', `${d.beforeHttp} (${fmtNs(d.beforeHttpWallNs)})`, `${d.afterHttp} (${fmtNs(d.afterHttpWallNs)})`, `${d.afterHttp - d.beforeHttp >= 0 ? '+' : ''}${d.afterHttp - d.beforeHttp}`]);
+  }
+  const summaryRows = rows.map(r => `<tr><td>${esc(r[0])}</td><td class="num">${esc(r[1])}</td><td class="num">${esc(r[2])}</td><td class="num"><b>${esc(r[3])}</b></td></tr>`).join('');
+  let extra = '';
+  if (d.tracingNote) {
+    extra += `<div style="margin:6px 0;color:var(--ochre);font-size:12px">${esc(d.tracingNote)}</div>`;
+  }
+  if (d.workChanges && d.workChanges.length) {
+    const items = d.workChanges.slice(0, 12).map(c => `<li><code>${esc(c.label)}</code>: <b>${c.before} &rarr; ${c.after}</b></li>`).join('');
+    extra += `<div class="section-title"><span>Observed Call Changes</span><span>${d.workChanges.length}</span></div><ul style="margin:0 0 12px 18px;font-size:12px">${items}</ul>`;
+  }
+  if (d.functions && d.functions.length) {
+    const fRows = d.functions.map(f => `<tr><td>${esc(f.name)}</td><td class="num">${f.beforeCalls} &rarr; ${f.afterCalls}</td><td class="num">${fmtNs(f.beforeSelfNs)} &rarr; ${fmtNs(f.afterSelfNs)}</td><td class="num"><b>${f.selfDeltaNs >= 0 ? '+' : ''}${fmtNs(f.selfDeltaNs)}</b></td></tr>`).join('');
+    extra += `<div class="section-title"><span>Top Function Deltas</span></div><table><thead><tr><th>Function</th><th class="num">Calls</th><th class="num">Self Time</th><th class="num">Delta</th></tr></thead><tbody>${fRows}</tbody></table>`;
+  }
+  document.getElementById('diff-wrap').innerHTML =
+    `<div class="section-title"><span>Comparison: ${esc(d.beforeScript)} &rarr; ${esc(d.afterScript)}</span></div>`
+    + `<table><thead><tr><th>Metric</th><th class="num">Before</th><th class="num">After</th><th class="num">Delta</th></tr></thead><tbody>${summaryRows}</tbody></table>`
+    + extra;
 }
 
 function renderIoTables() {
@@ -454,15 +537,17 @@ function renderIoTables() {
     const rows = DATA.sql.map(g => {
       const label = (g.severity === 'n+1' && g.identical) ? 'DUP' : g.severity.toUpperCase();
       const cls = g.severity === 'n+1' ? 'flag-n1' : g.severity === 'slow' ? 'flag-slow' : g.severity === 'dup' ? 'flag-dup' : 'flag-ok';
-      return `<tr><td class="flag ${cls}">${esc(label)}</td><td class="num">${g.count}x</td><td class="num">${fmtNs(g.totalNs)}</td><td class="num">${fmtNs(g.avgNs)}</td><td class="loc" title="${esc(g.caller)}">${esc(g.loc)}</td><td class="stmt">${esc(g.sql)}</td></tr>`;
+      const prefix = (g.driver ? `[${g.driver}${g.async ? ' async' : ''}] ` : (g.async ? '[async] ' : ''));
+      return `<tr><td class="flag ${cls}">${esc(label)}</td><td class="num">${g.count}x</td><td class="num">${fmtNs(g.totalNs)}</td><td class="num">${fmtNs(g.avgNs)}</td><td class="loc" title="${esc(g.caller)}">${esc(g.loc)}</td><td class="stmt">${esc(prefix + g.sql)}</td></tr>`;
     }).join('');
     html += `<div class="section-title"><span>SQL Queries (${DATA.sql.length} unique)</span><span>${DATA.meta.sql} total &middot; ${fmtNs(DATA.meta.sqlNs)}</span></div>`
       + `<table><thead><tr><th>Flag</th><th class="num">Count</th><th class="num">Total</th><th class="num">Avg</th><th>Location</th><th>Normalized SQL</th></tr></thead><tbody>${rows}</tbody></table>`;
   }
   if (DATA.http.length) {
     const rows = DATA.http.map(g => {
-      const cls = g.severity === 'n+1' ? 'flag-n1' : g.severity === 'slow' ? 'flag-slow' : 'flag-http';
-      return `<tr><td class="flag ${cls}">${g.severity === 'n+1' ? 'LOOP' : g.severity === 'slow' ? 'SLOW' : 'OK'}</td><td class="num">${g.count}x</td><td class="num">${fmtNs(g.wallNs)}</td><td class="num">${fmtNs(g.avgNs)}</td><td class="loc-http" title="${esc(g.caller)}">${esc(g.loc)}</td><td class="stmt">${esc(g.url)}</td></tr>`;
+      const cls = g.inPdoTx ? 'flag-n1' : g.severity === 'n+1' ? 'flag-n1' : g.severity === 'slow' ? 'flag-slow' : 'flag-http';
+      const tag = g.inPdoTx ? 'TX' : g.severity === 'n+1' ? 'LOOP' : g.severity === 'slow' ? 'SLOW' : 'OK';
+      return `<tr><td class="flag ${cls}">${tag}</td><td class="num">${g.count}x</td><td class="num">${fmtNs(g.wallNs)}</td><td class="num">${fmtNs(g.avgNs)}</td><td class="loc-http" title="${esc(g.caller)}">${esc(g.loc)}</td><td class="stmt">${esc(g.url)}</td></tr>`;
     }).join('');
     html += `<div class="section-title"><span>Outgoing HTTP (${DATA.http.length} endpoints)</span><span>${DATA.meta.http} reqs &middot; ${fmtNs(DATA.meta.httpWallNs)}</span></div>`
       + `<table><thead><tr><th>Flag</th><th class="num">Count</th><th class="num">Elapsed</th><th class="num">Avg</th><th>Location</th><th>Endpoint (sanitized)</th></tr></thead><tbody>${rows}</tbody></table>`;
@@ -481,14 +566,14 @@ document.getElementById('btn-theme').onclick = () => {
   render();
 };
 window.addEventListener('resize', render);
-renderAnatomy(); render(); renderWaterfall(); renderIoTables();
+renderDiff(); renderAnatomy(); render(); renderWaterfall(); renderIoTables();
 </script>
 </body>
 </html>
 HTML;
 
         return strtr($template, [
-            '{{TITLE}}' => htmlspecialchars('zendtop · '.$profile->displayScript(), \ENT_QUOTES, 'UTF-8'),
+            '{{TITLE}}' => htmlspecialchars(null !== $diff ? 'zendtop diff · '.$diff->before->displayScript().' -> '.$diff->after->displayScript() : 'zendtop · '.$profile->displayScript(), \ENT_QUOTES, 'UTF-8'),
             '{{SCRIPT}}' => htmlspecialchars($profile->displayScript(), \ENT_QUOTES, 'UTF-8'),
             '{{PHP_VER}}' => htmlspecialchars($profile->phpVersion, \ENT_QUOTES, 'UTF-8'),
             '{{WALL}}' => htmlspecialchars(Format::ns($profile->wallNs), \ENT_QUOTES, 'UTF-8'),

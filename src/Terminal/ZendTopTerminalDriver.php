@@ -26,16 +26,28 @@ final class ZendTopTerminalDriver implements TerminalDriver
         return 'Windows' === \PHP_OS_FAMILY ? 'zendtop-win32' : 'zendtop-tty';
     }
 
-    public function enter(): void
+    private ?TerminalDriver $fallback = null;
+
+    public function enter(bool $inline = false): void
     {
-        if (!\zendtop_tty_enter()) {
-            fwrite(\STDOUT, "\e[?1049h\e[?25l\e[2J\e[H");
-            fflush(\STDOUT);
+        // Older extensions always switch to the alternate screen, hiding prompt receipts.
+        $legacy = 0 === (new \ReflectionFunction('zendtop_tty_enter'))->getNumberOfParameters();
+        if ($legacy ? (!$inline && \zendtop_tty_enter()) : \zendtop_tty_enter($inline)) {
+            return;
         }
+
+        $this->fallback = 'Windows' === \PHP_OS_FAMILY ? new WindowsTerminalDriver() : new PosixTerminalDriver();
+        $this->fallback->enter($inline);
     }
 
     public function leave(): void
     {
+        if (null !== $this->fallback) {
+            $this->fallback->leave();
+            $this->fallback = null;
+
+            return;
+        }
         \zendtop_tty_leave();
     }
 
@@ -84,6 +96,9 @@ final class ZendTopTerminalDriver implements TerminalDriver
 
     public function readKey(float $timeoutSec = 0.05): ?string
     {
+        if (null !== $this->fallback) {
+            return $this->fallback->readKey($timeoutSec);
+        }
         $ms = max(0, (int) round($timeoutSec * 1000));
 
         return \zendtop_tty_read_key($ms);

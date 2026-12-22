@@ -8,7 +8,7 @@ interface TerminalDriver
 {
     public function backendName(): string;
 
-    public function enter(): void;
+    public function enter(bool $inline = false): void;
 
     public function leave(): void;
 

@@ -41,6 +41,7 @@ final class SecurityTest extends TestCase
         $this->assertSame(4, $ini['acc']['zendtop.max_nodes'] ?? 0);
         $this->assertSame(4, $ini['acc']['zendtop.max_files'] ?? 0);
         $this->assertSame(4, $ini['acc']['zendtop.worker'] ?? 0);
+        $this->assertSame(4, $ini['acc']['zendtop.redact_sql'] ?? 0);
     }
 
     public function testPhpIniSystemPrecedenceBlocksEnvOverrides(): void
@@ -181,7 +182,7 @@ final class SecurityTest extends TestCase
             'nodes' => [],
         ], \JSON_THROW_ON_ERROR));
         $mdUri = MarkdownDiffExporter::export(ProfileDiff::compare($uriOnly, $uriOnly));
-        $this->assertStringContainsString("`GETRED /orders'![x](https://evil.test) ## Fake`", $mdUri);
+        $this->assertStringContainsString("`GETRED /orders'![x](https://evil.test)`", $mdUri);
 
         $badPathProf = ProfileLoader::fromJson(json_encode([
             'version' => 1,

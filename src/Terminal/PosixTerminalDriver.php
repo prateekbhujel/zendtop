@@ -20,13 +20,16 @@ final class PosixTerminalDriver implements TerminalDriver
         return 'posix-tty';
     }
 
-    public function enter(): void
+    private bool $altScreen = true;
+
+    public function enter(bool $inline = false): void
     {
-        $saved = @shell_exec('stty -g <&0 2>/dev/null');
+        $this->altScreen = !$inline;
+        $saved = \function_exists('shell_exec') ? @shell_exec('stty -g <&0 2>/dev/null') : null;
         if (\is_string($saved) && '' !== trim($saved)) {
             $this->sttyTarget = '<&0';
             $this->savedStty = trim($saved);
-        } else {
+        } elseif (\function_exists('shell_exec')) {
             $saved = @shell_exec('stty -g < /dev/tty 2>/dev/null');
             if (\is_string($saved) && '' !== trim($saved)) {
                 $this->sttyTarget = '< /dev/tty';
@@ -37,14 +40,13 @@ final class PosixTerminalDriver implements TerminalDriver
         if (null !== $this->savedStty) {
             @shell_exec('stty -icanon -echo -isig min 0 time 0 '.$this->sttyTarget.' 2>/dev/null');
         }
-        stream_set_blocking(\STDIN, false);
-        fwrite(\STDOUT, "\e[?1049h\e[?25l\e[2J\e[H");
+        fwrite(\STDOUT, $inline ? "\e[?25l" : "\e[?1049h\e[?25l\e[2J\e[H");
         fflush(\STDOUT);
     }
 
     public function leave(): void
     {
-        fwrite(\STDOUT, "\e[0m\e[?25h\e[?1049l");
+        fwrite(\STDOUT, $this->altScreen ? "\e[0m\e[?25h\e[?1049l" : "\e[0m\e[?25h");
         fflush(\STDOUT);
         if (null !== $this->savedStty) {
             @shell_exec('stty '.escapeshellarg($this->savedStty).' '.$this->sttyTarget.' 2>/dev/null');
@@ -61,7 +63,7 @@ final class PosixTerminalDriver implements TerminalDriver
         }
         $this->lastSizeCheck = $now;
 
-        $out = @shell_exec('stty size '.$this->sttyTarget.' 2>/dev/null');
+        $out = \function_exists('shell_exec') ? @shell_exec('stty size '.$this->sttyTarget.' 2>/dev/null') : null;
         if ((!\is_string($out) || '' === trim($out)) && '<&0' !== $this->sttyTarget) {
             $out = @shell_exec('stty size <&0 2>/dev/null');
         }
@@ -170,6 +172,20 @@ final class PosixTerminalDriver implements TerminalDriver
                 return 'escape';
             }
 
+            if (\ord($b) >= 0xc2) {
+                $length = \ord($b) < 0xe0 ? 2 : (\ord($b) < 0xf0 ? 3 : 4);
+                while (\strlen($this->inBuf) < $length) {
+                    if (!$this->fillBuffer(0.015)) {
+                        break;
+                    }
+                }
+                $char = substr($this->inBuf, 0, $length);
+                if (1 === preg_match('/^.$/usD', $char)) {
+                    $this->inBuf = substr($this->inBuf, $length);
+
+                    return $char;
+                }
+            }
             $this->inBuf = substr($this->inBuf, 1);
 
             return match ($b) {
@@ -183,7 +199,7 @@ final class PosixTerminalDriver implements TerminalDriver
         return null;
     }
 
-    private function fillBuffer(float $timeoutSec): void
+    private function fillBuffer(float $timeoutSec): bool
     {
         $read = [\STDIN];
         $write = null;
@@ -193,12 +209,16 @@ final class PosixTerminalDriver implements TerminalDriver
 
         $ready = @stream_select($read, $write, $except, $sec, $usec);
         if (!$ready) {
-            return;
+            return false;
         }
 
         $chunk = fread(\STDIN, 64);
         if (\is_string($chunk) && '' !== $chunk) {
             $this->inBuf .= $chunk;
+
+            return true;
         }
+
+        return false;
     }
 }

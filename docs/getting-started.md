@@ -1,57 +1,38 @@
 # Getting started
 
-A profile is a record of one PHP request or command. It shows which functions ran, how long they took and which queries they sent.
+zendtop records one PHP command or web request. Open the profile to see which functions took the most time and where repeated queries came from.
 
-## Install with Composer
+## Try it with Composer
 
-From your project directory, check that `php -v` shows PHP 8.2 or newer, then install zendtop.
+Use PHP 8.2 or newer. Run these commands in your project directory. The second works without an app or database.
+
+In PowerShell, replace `./vendor/bin/zendtop` with `.\vendor\bin\zendtop.bat`. For a standalone install, use `zendtop`.
 
 ```sh
 composer require --dev prateekbhujel/zendtop
+./vendor/bin/zendtop run --summary -- php -r "usleep(50000);"
 ```
 
-Use `./vendor/bin/zendtop` on Linux or macOS. In PowerShell, use `.\vendor\bin\zendtop.bat`. The rest of this guide uses the shorter `zendtop` for a standalone or global install.
+Look for **Wall** near 50 ms. PHP spent most of that time asleep, so **CPU** should be much smaller. The first run downloads a matching extension if needed and checks its SHA-256 checksum.
 
-## Install on Linux or macOS
+## Profile your app
+
+From v0.3.0, run `./vendor/bin/zendtop` in a terminal to choose what to profile.
+
+For a PHP script, run `./vendor/bin/zendtop run report.php` with your script's filename. For a web app, start the local server.
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/prateekbhujel/zendtop/main/install.sh | sh
+./vendor/bin/zendtop serve
 ```
 
-The installer puts zendtop in `~/.zendtop` and links the command in `/usr/local/bin` or `~/.local/bin`.
-
-## Upgrade
-
-For a Composer project, run `composer update prateekbhujel/zendtop`. For a standalone install, run the installer again. If you copied the extension into your server configuration, replace that copy and restart PHP.
-
-## First profile
-
-Start with a short PHP command. It runs without an application or database.
-
-```sh
-zendtop run --summary -- php -r "usleep(50000);"
-```
-
-Look for **Wall** near 50 ms. PHP spent most of that time asleep. **CPU** measures time the thread spent working, so it should be much smaller.
-
-On the first run, zendtop downloads the PHP extension and checks its checksum. Run `zendtop doctor` to see the PHP version, configuration and extension it found.
-
-## Open a web request
-
-Run this in your project directory.
-
-```sh
-zendtop serve
-```
-
-1. Open [127.0.0.1:8000](http://127.0.0.1:8000) and visit a page that runs PHP.
+1. Open [127.0.0.1:8000](http://127.0.0.1:8000) and load the slow page.
 2. Select a request with the arrow keys and press `Enter`.
-3. Press `2` for the call tree or `3` for queries and outgoing HTTP calls.
-4. Press `q` to return to the request list. Press it again to stop the server.
+3. Press `2` for the flamegraph or `3` for SQL and outgoing HTTP calls.
+4. Press `q` to return to the list and again to stop the server.
 
-The server uses `public/` when present, otherwise the current directory. Use `zendtop serve --docroot=web` for a different folder or `zendtop serve --port=8080` if port 8000 is busy. Static assets skip profiling.
+The server uses `public/` if present, otherwise the current directory. For another folder, run `./vendor/bin/zendtop serve --docroot=web`. If port 8000 is busy, use `./vendor/bin/zendtop serve --port=8080`.
 
-For a script, use `zendtop run report.php`. [Workflows](workflows.md) covers repeated queries, memory and comparisons.
+See [Workflows](workflows.md) to compare two runs or trace a query to the line that called it.
 
 ## Prebuilt extensions
 
@@ -62,60 +43,57 @@ For a script, use `zendtop run report.php`. [Workflows](workflows.md) covers rep
 | macOS, Apple silicon | 8.2 to 8.5 |
 | Windows x64, NTS and TS | 8.2 to 8.5 |
 
-Unix downloads target non-thread-safe PHP. For other Unix builds, install the matching PHP development headers, `phpize` and a C compiler, then run `zendtop build`.
+Linux and macOS downloads require non-thread-safe PHP. For other Unix builds, install a C compiler, `phpize` and the matching PHP development headers. Run `./vendor/bin/zendtop build` to compile locally.
 
-## Laravel Herd, Laragon, and XAMPP
+## Use an existing local server
 
-Skip this section for `zendtop serve`. To profile your existing local server, load the extension in that server’s `php.ini` and point `zendtop watch` at its output directory.
-
-Use the same PHP version and thread-safety mode as the server. Copy the extension path printed by `doctor`.
+Skip this section if you use `./vendor/bin/zendtop serve`. For Laravel Herd, Laragon or XAMPP, first run the Composer example above, then check the extension path.
 
 ```sh
-zendtop run --summary -- php -r "echo PHP_VERSION;"
-zendtop doctor
+./vendor/bin/zendtop doctor
 ```
 
-### Laravel Herd (macOS and Windows)
+Match your terminal's PHP version, architecture and thread-safety mode to the server. Apache with `mod_php` on Windows needs a thread-safe DLL. Edit the server's active `php.ini`. Use the extension path from `doctor` unless the extension is already loaded.
 
-1. Open the `php.ini` for your active PHP version (on macOS, usually `~/Library/Application Support/Herd/config/php/<version>/php.ini`; on Windows, `%USERPROFILE%\.config\herd\bin\php<version>\php.ini`).
-2. Add the extension path from `zendtop doctor` and an output directory.
+### macOS or Linux
 
 ```ini
-extension=/path/to/zendtop.so
+extension="/path/to/zendtop.so"
 zendtop.output_dir=/tmp/zendtop
 ```
 
-3. Create `/tmp/zendtop`, restart Herd services, and watch live traffic.
+Create the directory, restart the server and watch for requests.
 
 ```sh
 mkdir -p /tmp/zendtop
-zendtop watch /tmp/zendtop
+./vendor/bin/zendtop watch /tmp/zendtop
 ```
 
-### Laragon and XAMPP (Windows)
-
-Apache `mod_php` in XAMPP and Laragon uses Thread Safe (TS) PHP. Make sure `php -v` on your `PATH` points to the same PHP binary that Apache uses before running `zendtop run` so `zendtop` fetches the matching `ts` DLL (`php_zendtop-php8.X-win-x64-ts.dll`).
-
-1. Open your stack's `php.ini` (for example `C:\xampp\php\php.ini` or `C:\laragon\bin\php\php-8.x\php.ini`).
-2. Replace the example DLL path with the full path from `zendtop doctor`.
+### Windows
 
 ```ini
-extension="C:\path\from\doctor\php_zendtop.dll"
+extension="C:\path\to\php_zendtop.dll"
 zendtop.output_dir="C:\temp\zendtop"
 ```
 
-3. Create `C:\temp\zendtop`, restart Apache, and open the watcher.
+Create `C:\temp\zendtop`, restart the server and open the watcher.
 
 ```powershell
-zendtop watch C:\temp\zendtop
+.\vendor\bin\zendtop.bat watch C:\temp\zendtop
 ```
 
-Remove or comment out those two lines in `php.ini` when finished so old `.ztp` files do not accumulate.
+Visit a page on your usual local server. If the list stays empty, check that the server can write to the directory and your terminal user can read it.
 
-## Troubleshooting
+This setup records every PHP request. Remove the settings you added and restart the server when done. For a shared server, use [a PHP-FPM trigger](production.md).
 
-**Command not found.** If you installed locally, run `./vendor/bin/zendtop` or `.\vendor\bin\zendtop.bat`. For a global Composer install, add the directory printed by `composer global config bin-dir --absolute` to your `PATH`.
+## Standalone install on Linux or macOS
 
-**No requests appear.** Check that you opened the address printed by `serve`. For `watch`, make sure the web server can write to the configured directory and the terminal user can read it.
+```sh
+curl -fsSL https://raw.githubusercontent.com/prateekbhujel/zendtop/main/install.sh | sh
+```
 
-**No extension found.** Check `zendtop doctor` and the table above. On Unix, `zendtop build` compiles the extension locally.
+The installer links `zendtop` in `/usr/local/bin` or `~/.local/bin`. Make sure that directory is on your `PATH`.
+
+## Upgrade
+
+Run `composer update prateekbhujel/zendtop` or rerun the standalone installer. If you loaded an extension in `php.ini`, update the extension path and restart PHP.

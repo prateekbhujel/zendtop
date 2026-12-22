@@ -241,10 +241,10 @@ PHP,
         )->diagnostics();
         $whole = $findings($loop);
         $this->assertCount(1, $whole);
-        $this->assertSame('5.00ms (save ~10.00ms)', $whole[0]->metrics['Parallel est']);
+        $this->assertSame('15.00ms (longest 5.00ms)', $whole[0]->metrics['Sequential']);
 
         $partial = $findings([...$loop, ['start_ns' => 35_000_000] + $event]);
-        $this->assertFalse(isset($partial[0]->metrics['Parallel est']));
+        $this->assertFalse(isset($partial[0]->metrics['Sequential']));
         $this->assertSame(Diagnostic::KIND_HTTP_SEQ, $partial[1]->kind);
 
         // Both the loop and the chain have three calls, but only two are shared.
@@ -252,7 +252,7 @@ PHP,
             $split = $findings([
                 $loop[0], $loop[1], ['start_ns' => 10_000_000] + $change + $event, ['start_ns' => 35_000_000] + $event,
             ]);
-            $this->assertFalse(isset($split[0]->metrics['Parallel est']));
+            $this->assertFalse(isset($split[0]->metrics['Sequential']));
             $this->assertSame(Diagnostic::KIND_HTTP_SEQ, $split[1]->kind);
         }
     }
@@ -296,7 +296,7 @@ PHP);
             ]);
             $this->assertSame(0, $code);
             $this->assertStringContainsString('[SEQ ]', $summary);
-            $this->assertStringContainsString('parallel ~', $summary);
+            $this->assertStringContainsString('longest ', $summary);
 
             $prof = ProfileLoader::loadFile($out);
             $chains = $prof->httpChains();
@@ -419,6 +419,58 @@ PHP, '--', (string) $port,
             $this->assertLessThan(2_000, abs(1000 * $bad - $byName['bad']->ns));
             $this->assertLessThan(2_000, abs(1000 * $first - $byName['first']->ns));
             $this->assertSame(2, array_column($profile->funcs, 'calls', 'name')['curl_getinfo']);
+        } finally {
+            self::terminateProcess($srv);
+        }
+    }
+
+    public function testCurlUsesTransactionAtDispatchEvenWithCallbacksOrUnreadCompletions(): void
+    {
+        if (!\function_exists('curl_multi_init')) {
+            $this->markTestSkipped('ext-curl not loaded');
+        }
+        $port = self::allocateFreePort();
+        $null = self::nullDevice();
+        $server = $this->tmpDir().'/server.php';
+        file_put_contents($server, '<?php echo "ok";');
+        $srv = proc_open([PHP_BINARY, '-S', "127.0.0.1:{$port}", $server],
+            [0 => ['file', $null, 'r'], 1 => ['file', $null, 'w'], 2 => ['file', $null, 'w']], $pipes);
+        try {
+            $this->assertTrue(self::waitForPort($port));
+            $out = $this->tmpDir().'/dispatch.ztp';
+            [$code, , $err] = self::runShell([
+                PHP_BINARY, '-d', 'extension="'.self::extPath().'"', '-r', <<<'PHP'
+$pdo = new PDO('sqlite::memory:');
+$base = 'http://127.0.0.1:'.$argv[1];
+$begin = $pdo->beginTransaction(...);
+$begin();
+$ch = curl_init($base.'/callback');
+curl_setopt($ch, CURLOPT_WRITEFUNCTION, function ($ch, $data) use ($pdo) {
+    $pdo->commit();
+    return strlen($data);
+});
+curl_exec($ch);
+$pool = curl_multi_init();
+foreach (['before', 'during'] as $path) {
+    if ('during' === $path) $begin();
+    $ch = curl_init($base.'/'.$path);
+    curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
+    curl_multi_add_handle($pool, $ch);
+    do {
+        curl_multi_exec($pool, $active);
+        if ($active) curl_multi_select($pool, 0.05);
+    } while ($active);
+}
+$pdo->rollBack();
+while ($done = curl_multi_info_read($pool)) {
+    curl_multi_remove_handle($pool, $done['handle']);
+}
+PHP, '--', (string) $port,
+            ], ['ZENDTOP_OUT' => $out]);
+            $this->assertSame(0, $code, $err);
+            $profile = ProfileLoader::loadFile($out);
+            $this->assertCount(3, $profile->httpEvents);
+            $this->assertSame(['callback', 'during'], array_map('basename', array_column($profile->transactionHttpEvents(), 'url')));
         } finally {
             self::terminateProcess($srv);
         }

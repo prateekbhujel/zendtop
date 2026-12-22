@@ -171,10 +171,11 @@ final class App
         }
 
         if ('e' === $key) {
-            $html = HtmlFlamegraphExporter::export($state->profile);
-            $outPath = (getcwd() ?: sys_get_temp_dir()).\DIRECTORY_SEPARATOR.'zendtop-flamegraph.html';
+            $html = HtmlFlamegraphExporter::export($state->profile, $state->diff);
+            $prefix = null !== $state->diff ? 'zendtop-diff' : 'zendtop-flamegraph';
+            $outPath = self::uniqueExportPath(getcwd() ?: sys_get_temp_dir(), $prefix);
             if (\strlen($html) !== @file_put_contents($outPath, $html)) {
-                $outPath = sys_get_temp_dir().\DIRECTORY_SEPARATOR.'zendtop-flamegraph-'.getmypid().'.html';
+                $outPath = self::uniqueExportPath(sys_get_temp_dir(), $prefix.'-'.getmypid());
                 if (\strlen($html) !== @file_put_contents($outPath, $html)) {
                     $state->flashMessage = 'Cannot write HTML to the current or temporary directory.';
 
@@ -376,5 +377,16 @@ final class App
         }
 
         return true;
+    }
+
+    private static function uniqueExportPath(string $dir, string $prefix): string
+    {
+        $base = rtrim($dir, '/\\').\DIRECTORY_SEPARATOR.$prefix.'-'.date('Ymd-His');
+        $path = $base.'.html';
+        for ($i = 2; file_exists($path); $i++) {
+            $path = $base.'-'.$i.'.html';
+        }
+
+        return $path;
     }
 }

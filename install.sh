@@ -2,7 +2,7 @@
 set -eu
 
 REPO="prateekbhujel/zendtop"
-VERSION="${ZENDTOP_VERSION:-v0.2.4}"
+VERSION="${ZENDTOP_VERSION:-v0.3.0}"
 INSTALL_DIR="${ZENDTOP_INSTALL_DIR:-${HOME}/.zendtop}"
 
 if ! command -v php >/dev/null 2>&1; then

@@ -86,7 +86,7 @@ abstract class TestCase extends BaseTestCase
                 return 'test';
             }
 
-            public function enter(): void {}
+            public function enter(bool $inline = false): void {}
 
             public function leave(): void {}
 

@@ -38,6 +38,7 @@ final readonly class WatchEntry
         public int $sessionNs = 0,
         public string $label = '',
         public bool $hasSessionFinding = false,
+        public int $txHttpCount = 0,
     ) {}
 
     public static function fromProfile(Profile $p): self
@@ -72,6 +73,7 @@ final readonly class WatchEntry
             sessionNs: $p->sessionNs,
             hasSessionFinding: \in_array(Diagnostic::KIND_SESSION, array_column($diags, 'kind'), true),
             label: $p->label,
+            txHttpCount: \count($p->transactionHttpEvents()),
         );
     }
 

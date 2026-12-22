@@ -119,6 +119,7 @@ final class ServeCommandTest extends TestCase
             $this->assertTrue(self::waitForPort($port));
 
             $cssBody = @file_get_contents("http://127.0.0.1:{$port}/style.css");
+            @file_get_contents("http://127.0.0.1:{$port}/favicon.ico");
             usleep(100_000);
             $this->assertSame('body { color: #333; }', $cssBody);
             $this->assertCount(0, glob($outDir.'/*.ztp') ?: []);

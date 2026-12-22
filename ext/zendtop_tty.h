@@ -14,6 +14,7 @@
 #endif
 
 static bool zt_tty_active = false;
+static bool zt_tty_alt_screen = false;
 static HANDLE zt_win_in = INVALID_HANDLE_VALUE;
 static HANDLE zt_win_out = INVALID_HANDLE_VALUE;
 static DWORD zt_win_orig_in_mode = 0;
@@ -30,7 +31,7 @@ static void zt_tty_write_raw(const char *s, size_t len) {
     }
 }
 
-static bool zt_tty_enter_native(void) {
+static bool zt_tty_enter_native(bool inline_mode) {
     if (zt_tty_active) {
         return true;
     }
@@ -61,8 +62,14 @@ static bool zt_tty_enter_native(void) {
     SetConsoleMode(zt_win_in, in_mode);
 
     zt_tty_active = true;
-    const char seq[] = "\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H";
-    zt_tty_write_raw(seq, sizeof(seq) - 1);
+    zt_tty_alt_screen = !inline_mode;
+    if (inline_mode) {
+        const char seq[] = "\x1b[?25l";
+        zt_tty_write_raw(seq, sizeof(seq) - 1);
+    } else {
+        const char seq[] = "\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H";
+        zt_tty_write_raw(seq, sizeof(seq) - 1);
+    }
     return true;
 }
 
@@ -70,8 +77,13 @@ static void zt_tty_leave_native(void) {
     if (!zt_tty_active) {
         return;
     }
-    const char seq[] = "\x1b[0m\x1b[?25h\x1b[?1049l";
-    zt_tty_write_raw(seq, sizeof(seq) - 1);
+    if (zt_tty_alt_screen) {
+        const char seq[] = "\x1b[0m\x1b[?25h\x1b[?1049l";
+        zt_tty_write_raw(seq, sizeof(seq) - 1);
+    } else {
+        const char seq[] = "\x1b[0m\x1b[?25h";
+        zt_tty_write_raw(seq, sizeof(seq) - 1);
+    }
 
     if (zt_win_has_in_mode && zt_win_in != INVALID_HANDLE_VALUE) {
         SetConsoleMode(zt_win_in, zt_win_orig_in_mode);
@@ -254,6 +266,7 @@ static zend_string *zt_tty_read_key_native(int timeout_ms) {
 #include <unistd.h>
 
 static bool zt_tty_active = false;
+static bool zt_tty_alt_screen = false;
 static struct termios zt_orig_termios;
 static struct sigaction zt_orig_sigwinch;
 static bool zt_sigwinch_installed = false;
@@ -278,11 +291,11 @@ static void zt_tty_write_raw(const char *s, size_t len) {
     }
 }
 
-static bool zt_tty_enter_native(void) {
+static bool zt_tty_enter_native(bool inline_mode) {
     if (zt_tty_active) {
         return true;
     }
-    if (!isatty(STDIN_FILENO)) {
+    if (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO)) {
         return false;
     }
     if (tcgetattr(STDIN_FILENO, &zt_orig_termios) != 0) {
@@ -295,7 +308,7 @@ static bool zt_tty_enter_native(void) {
     raw.c_cc[VMIN] = 0;
     raw.c_cc[VTIME] = 0;
 
-    if (tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw) != 0) {
+    if (tcsetattr(STDIN_FILENO, inline_mode ? TCSADRAIN : TCSAFLUSH, &raw) != 0) {
         return false;
     }
 
@@ -311,9 +324,15 @@ static bool zt_tty_enter_native(void) {
     zt_winch_flag = 0;
     zt_in_len = 0;
     zt_tty_active = true;
+    zt_tty_alt_screen = !inline_mode;
 
-    const char seq[] = "\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H";
-    zt_tty_write_raw(seq, sizeof(seq) - 1);
+    if (inline_mode) {
+        const char seq[] = "\x1b[?25l";
+        zt_tty_write_raw(seq, sizeof(seq) - 1);
+    } else {
+        const char seq[] = "\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H";
+        zt_tty_write_raw(seq, sizeof(seq) - 1);
+    }
     return true;
 }
 
@@ -321,8 +340,13 @@ static void zt_tty_leave_native(void) {
     if (!zt_tty_active) {
         return;
     }
-    const char seq[] = "\x1b[0m\x1b[?25h\x1b[?1049l";
-    zt_tty_write_raw(seq, sizeof(seq) - 1);
+    if (zt_tty_alt_screen) {
+        const char seq[] = "\x1b[0m\x1b[?25h\x1b[?1049l";
+        zt_tty_write_raw(seq, sizeof(seq) - 1);
+    } else {
+        const char seq[] = "\x1b[0m\x1b[?25h";
+        zt_tty_write_raw(seq, sizeof(seq) - 1);
+    }
 
     tcsetattr(STDIN_FILENO, TCSAFLUSH, &zt_orig_termios);
     if (zt_sigwinch_installed) {
@@ -513,6 +537,7 @@ static zend_string *zt_tty_read_key_native(int timeout_ms) {
 /* ---- PHP userland bindings ---- */
 
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_zendtop_tty_enter, 0, 0, _IS_BOOL, 0)
+    ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, inline, _IS_BOOL, 0, "false")
 ZEND_END_ARG_INFO()
 
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_zendtop_tty_leave, 0, 0, IS_VOID, 0)
@@ -526,8 +551,12 @@ ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_zendtop_tty_read_key, 0, 0, IS_S
 ZEND_END_ARG_INFO()
 
 static PHP_FUNCTION(zendtop_tty_enter) {
-    ZEND_PARSE_PARAMETERS_NONE();
-    RETURN_BOOL(zt_tty_enter_native());
+    bool inline_mode = false;
+    ZEND_PARSE_PARAMETERS_START(0, 1)
+        Z_PARAM_OPTIONAL
+        Z_PARAM_BOOL(inline_mode)
+    ZEND_PARSE_PARAMETERS_END();
+    RETURN_BOOL(zt_tty_enter_native(inline_mode));
 }
 
 static PHP_FUNCTION(zendtop_tty_leave) {

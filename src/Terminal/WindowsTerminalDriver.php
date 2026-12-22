@@ -15,6 +15,7 @@ final class WindowsTerminalDriver implements TerminalDriver
     private ?\FFI $msvcrt = null;
     private ?\FFI $kernel32 = null;
     private int $origOutCp = 0;
+    private string $line = '';
     /** @var array{cols: int, rows: int}|null */
     private ?array $cachedSize = null;
     private float $lastSizeCheck = 0.0;
@@ -46,8 +47,11 @@ final class WindowsTerminalDriver implements TerminalDriver
         return null !== $this->msvcrt ? 'windows-con (ffi)' : 'windows-con';
     }
 
-    public function enter(): void
+    private bool $altScreen = true;
+
+    public function enter(bool $inline = false): void
     {
+        $this->altScreen = !$inline;
         if (\function_exists('sapi_windows_vt100_support')) {
             @sapi_windows_vt100_support(\STDOUT, true);
         }
@@ -58,13 +62,14 @@ final class WindowsTerminalDriver implements TerminalDriver
             } catch (\Throwable) {
             }
         }
-        fwrite(\STDOUT, "\e[?1049h\e[?25l\e[2J\e[H");
+        fwrite(\STDOUT, $inline ? "\e[?25l" : "\e[?1049h\e[?25l\e[2J\e[H");
         fflush(\STDOUT);
     }
 
     public function leave(): void
     {
-        fwrite(\STDOUT, "\e[0m\e[?25h\e[?1049l");
+        $this->line = '';
+        fwrite(\STDOUT, $this->altScreen ? "\e[0m\e[?25h\e[?1049l" : "\e[0m\e[?25h");
         fflush(\STDOUT);
         if (null !== $this->kernel32 && $this->origOutCp > 0) {
             try {
@@ -97,7 +102,7 @@ final class WindowsTerminalDriver implements TerminalDriver
         }
         $this->lastSizeCheck = $now;
 
-        $out = @shell_exec('mode con 2>NUL');
+        $out = \function_exists('shell_exec') ? @shell_exec('mode con 2>NUL') : null;
         if (\is_string($out)) {
             $parsed = self::parseModeConSize($out);
             if (null !== $parsed) {
@@ -194,12 +199,16 @@ final class WindowsTerminalDriver implements TerminalDriver
             return null;
         }
 
-        $ch = @fgetc(\STDIN);
-        if (false === $ch) {
-            usleep((int) ($timeoutSec * 1_000_000));
-
-            return null;
+        // Cooked input is delivered one line at a time. Leave the next line for the next prompt.
+        if ('' === $this->line) {
+            $line = fgets(\STDIN);
+            if (false === $line) {
+                return "\x03";
+            }
+            $this->line = str_replace("\r\n", "\n", $line);
         }
+        $ch = preg_match('/^./us', $this->line, $match) ? $match[0] : $this->line[0];
+        $this->line = substr($this->line, \strlen($ch));
 
         return match ($ch) {
             "\r", "\n" => 'enter',

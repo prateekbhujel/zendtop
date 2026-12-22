@@ -1,10 +1,10 @@
 # zendtop
 
-> Terminal profiler for PHP 8.2 through 8.6 built on PHP's `zend_observer` C API. Records function wall and CPU time, Zend heap allocations, GC pauses, file compiles, `session_start()` time, SQL queries (`PDO`, `mysqli`, `SQLite3`, `pg_query`), and outgoing HTTP calls (`curl_exec`, `curl_multi_*`, HTTP streams) with PHP callsites (`file:line`), without Xdebug or `php.ini` edits. Supports both per-request SAPIs and long-lived workers via `zendtop.worker=1` + `zendtop_start()` / `zendtop_stop()`.
+> Terminal profiler for PHP 8.2 through 8.6 built on PHP's `zend_observer` C API. Records function wall and CPU time, Zend heap allocations, GC pauses, file compiles, `session_start()` time, SQL queries (`PDO`, `mysqli`, `SQLite3`, `pg_query`/`pg_prepare`/`pg_execute`/`pg_send_*` with driver identity), PDO transaction HTTP overlap (`[TX]`), and outgoing HTTP calls (`curl_exec`, `curl_multi_*`, HTTP streams) with originating call nodes and PHP callsites (`file:line`), without Xdebug or `php.ini` edits. Supports both per-request SAPIs and long-lived workers via `zendtop.worker=1` + `zendtop_start()` / `zendtop_stop()`.
 
 ## Agent quick reference (low-token workflow)
 
-`zendtop run --summary` prints wall time, thread CPU time when available, peak memory, GC pauses, file compiles, slow session startup (`[SESS]`), grouped SQL and outgoing HTTP calls (including `curl_multi_*` and sequential HTTP savings), and dropped-event counts. Check for dropped events before comparing profiles.
+`zendtop run --summary` prints wall time, thread CPU time when available, peak memory, GC pauses, file compiles, slow session startup (`[SESS]`), HTTP calls inside open PDO transactions (`[TX]`), grouped SQL (by driver and process) and outgoing HTTP calls (including `curl_multi_*` and sequential chains), and dropped-event counts. `zendtop diff --markdown` also reports changed SQL writes by verb/table (`INSERT`, `UPDATE`, `DELETE`) and changes in HTTP calls inside PDO transactions. Check for dropped events before comparing profiles.
 
 | Task | Command to run |
 | :--- | :--- |
@@ -15,7 +15,7 @@
 | Save baseline before editing code | `zendtop run --summary -o /tmp/before.ztp -- <cmd>` |
 | Save after fix and compare results | `zendtop run --summary -o /tmp/after.ztp -- <cmd>` |
 | Print PR-ready before/after table | `zendtop diff --markdown /tmp/before.ztp /tmp/after.ztp` |
-| Fail CI on N+1, query/HTTP/RAM budgets, or baseline regressions | `zendtop check [base.ztp] pr.ztp --no-n1 --max-sql=30 --max-mem=64M --markdown` |
+| Fail CI on N+1, query/HTTP/RAM budgets, or baseline regressions | `zendtop check [base.ztp] pr.ztp` (with `zendtop.json`) or `--no-n1 --max-sql=30 --max-mem=64M --markdown` |
 | Inspect an existing `.ztp` without TUI | `zendtop view --summary <file.ztp>` |
 | Export shareable HTML flamegraph | `zendtop html <file.ztp> -o flame.html` |
 | Benchmark extension overhead | `zendtop bench --runs=5 -- php <script.php>` |
@@ -27,10 +27,10 @@
 1. Always pass `--summary` (or `diff --markdown`) in non-interactive shells. Never launch interactive TUI modes (`serve`, `watch`, or `view` without `--summary`) when no TTY is attached.
 2. Never `cat` or read a raw `.ztp` JSON file directly into context. Profiles can exceed several megabytes; use `zendtop view --summary` or a short `php -r` filter on `funcs`/`sql` if you need a specific field.
 3. For local HTTP routes in an agent shell, start `php -d extension=<path-from-doctor> -S 127.0.0.1:<port>` with `ZENDTOP_OUT_DIR=/tmp/zt-http`, `curl` the target route, stop the server, and run `zendtop view --summary` on the generated `.ztp` file.
-4. For production VPS PHP-FPM profiling, set `zendtop.trigger=<random-secret>` alongside `zendtop.output_dir` and trigger on demand with `-H "X-ZendTop: <secret>"`. For bounded passive sampling across one or more apps, combine `zendtop.sample_rate`, `zendtop.min_wall_ms`, `zendtop.max_nodes`, `zendtop.max_files`, and `zendtop.app` (all `PHP_INI_SYSTEM`). For sequential workers set `zendtop.worker=1`. Always run the job. If `zendtop_start($label)` returned true, call `zendtop_stop()` in `finally`. Never commit `.ztp` files or expose `output_dir` inside a public web root.
+4. For production VPS PHP-FPM profiling, set `zendtop.trigger=<random-secret>` and `zendtop.redact_sql=1` alongside `zendtop.output_dir` and trigger on demand with `-H "X-ZendTop: <secret>"`. Incoming `REQUEST_URI` query parameters and outgoing URL query/credentials are stripped at capture time. For bounded passive sampling across one or more apps, combine `zendtop.sample_rate`, `zendtop.min_wall_ms`, `zendtop.max_nodes`, `zendtop.max_files`, and `zendtop.app` (all `PHP_INI_SYSTEM`). For sequential workers set `zendtop.worker=1`. Always run the job. If `zendtop_start($label)` returned true, call `zendtop_stop()` in `finally`. Never commit `.ztp` files or expose `output_dir` inside a public web root.
 5. Remove only the temporary profiles created for the current run.
 6. Check `meta.internals_mode`, `meta.nodes_dropped`, `meta.sql_dropped`, and `meta.http_dropped` (shown in `--summary`) before comparing profiles. By default, only SQL/IO/JSON internals are observed, so unobserved internal calls (such as `ob_start`, `ob_get_clean`, `preg_match`, or `array_map`) roll into their PHP caller's `self_ns` and `self_alloc`. Pass `--internals=ob_start,ob_get_clean` (or prefix patterns like `ob_*`, or `Class::method`) to isolate specific internal calls without `--all-internals` overhead. Diffs show `n/a` for call delta when the two runs traced different internals.
-7. In CI pipelines, `zendtop check` exits `0` on pass, `1` when a budget or baseline delta fails, and `2` on invalid flags, missing rules, or an unreadable profile. Gate on deterministic metrics (`--no-n1`, `--no-http-loops`, `--max-sql`, `--max-http`, `--max-mem`, and their `*-delta` variants) rather than strict wall time on shared VMs.
+7. In CI pipelines, `zendtop check` exits `0` on verified pass, `1` when a budget/delta fails or capture evidence is incomplete (dropped events or sampled worker peak memory), and `2` on invalid flags, missing rules, or an empty/unreadable profile. `--no-new-n1` and `--no-new-http-loops` match normalized loop identities rather than total counts. Prefer query/HTTP counts over tight wall-time caps on shared VMs.
 
 ## Docs
 

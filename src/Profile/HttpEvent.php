@@ -15,6 +15,8 @@ final readonly class HttpEvent
         public int $line,
         public ?int $startNs = null,
         public ?int $process = 0,
+        public int $nodeId = -1,
+        public bool $inPdoTx = false,
     ) {}
 
     /** @param list<self> $events */
