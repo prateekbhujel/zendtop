@@ -10,7 +10,7 @@ Suppose a page shows 300 orders. One query loads the list and another runs for e
 
 - **N+1** marks five or more queries with the same shape from one call site within one process. Prepared statements are flagged as suspected N+1 because bound values are not inspected; check the loop before changing it.
 - **DUP** marks repeated queries, including identical SQL. Check whether one result could be reused.
-- **TX** marks outgoing HTTP calls that ran while a PDO transaction was open. Holding a transaction open across network I/O can block concurrent writers on the same rows.
+- **TX** marks outgoing HTTP calls that started while a PDO transaction was open. Holding a transaction open across network I/O can block concurrent writers on the same rows.
 - **LOOP** marks at least three calls to the same HTTP endpoint from one line within one process. Numeric IDs in the path are grouped together.
 - **SEQ** marks back-to-back outgoing HTTP calls on one request, showing total sequential time and the longest single call. Parallelizing only helps if the requests are independent.
 - **SESS** points to the slowest `session_start()`. If two requests share a session, the second may wait for the first to finish. Slow storage can look the same.

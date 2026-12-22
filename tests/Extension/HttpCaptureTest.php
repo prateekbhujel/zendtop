@@ -424,6 +424,58 @@ PHP, '--', (string) $port,
         }
     }
 
+    public function testCurlUsesTransactionAtDispatchEvenWithCallbacksOrUnreadCompletions(): void
+    {
+        if (!\function_exists('curl_multi_init')) {
+            $this->markTestSkipped('ext-curl not loaded');
+        }
+        $port = self::allocateFreePort();
+        $null = self::nullDevice();
+        $server = $this->tmpDir().'/server.php';
+        file_put_contents($server, '<?php echo "ok";');
+        $srv = proc_open([PHP_BINARY, '-S', "127.0.0.1:{$port}", $server],
+            [0 => ['file', $null, 'r'], 1 => ['file', $null, 'w'], 2 => ['file', $null, 'w']], $pipes);
+        try {
+            $this->assertTrue(self::waitForPort($port));
+            $out = $this->tmpDir().'/dispatch.ztp';
+            [$code, , $err] = self::runShell([
+                PHP_BINARY, '-d', 'extension="'.self::extPath().'"', '-r', <<<'PHP'
+$pdo = new PDO('sqlite::memory:');
+$base = 'http://127.0.0.1:'.$argv[1];
+$begin = $pdo->beginTransaction(...);
+$begin();
+$ch = curl_init($base.'/callback');
+curl_setopt($ch, CURLOPT_WRITEFUNCTION, function ($ch, $data) use ($pdo) {
+    $pdo->commit();
+    return strlen($data);
+});
+curl_exec($ch);
+$pool = curl_multi_init();
+foreach (['before', 'during'] as $path) {
+    if ('during' === $path) $begin();
+    $ch = curl_init($base.'/'.$path);
+    curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
+    curl_multi_add_handle($pool, $ch);
+    do {
+        curl_multi_exec($pool, $active);
+        if ($active) curl_multi_select($pool, 0.05);
+    } while ($active);
+}
+$pdo->rollBack();
+while ($done = curl_multi_info_read($pool)) {
+    curl_multi_remove_handle($pool, $done['handle']);
+}
+PHP, '--', (string) $port,
+            ], ['ZENDTOP_OUT' => $out]);
+            $this->assertSame(0, $code, $err);
+            $profile = ProfileLoader::loadFile($out);
+            $this->assertCount(3, $profile->httpEvents);
+            $this->assertSame(['callback', 'during'], array_map('basename', array_column($profile->transactionHttpEvents(), 'url')));
+        } finally {
+            self::terminateProcess($srv);
+        }
+    }
+
     public function testCurlMultiDoesNotInvokeAUserReplacementForCurlGetinfo(): void
     {
         if (!\function_exists('curl_multi_init')) {

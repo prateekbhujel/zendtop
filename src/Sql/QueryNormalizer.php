@@ -10,26 +10,40 @@ use ZendTop\Profile\SqlGroup;
 
 final class QueryNormalizer
 {
+    // A backslash before a quote can either terminate or escape it, depending on
+    // connection settings. Suppress the tail when the boundary is ambiguous.
     private const QUOTED = <<<'REGEX'
-        "(?:""|[^"]++)*+"|`(?:``|[^`]++)*+`|(?:\b[eEnNxXbB])?'(?:\\[\s\S]|''|[^'\\]++)*+(?:'|\\?\z)
+        (?<![\w$])(?<tag>\$(?:[a-zA-Z_]\w*)?\$)[\s\S]*?(?:\k<tag>|\z)|"(?:\\"[\s\S]*|\\[\s\S]|""|[^"\\]++)*+(?:"|\\?\z)|`(?:``|[^`]++)*+`|(?:\b[eEnNxXbB])?'(?:\\'[\s\S]*|\\[\s\S]|''|[^'\\]++)*+(?:'|\\?\z)
+        REGEX;
+
+    private const SQLITE_QUOTED = <<<'REGEX'
+        "(?:""|[^"]++)*+(?:"|\z)|`(?:``|[^`]++)*+`|(?:\b[xX])?'(?:''|[^']++)*+(?:'|\z)
         REGEX;
 
     private const COMMENT = '/\*(?!\!)[\s\S]*?(?:\*/|\z)|--[^\r\n]*';
 
-    public static function normalize(string $sql): string
+    public static function normalize(string $sql, string $driver = ''): string
     {
-        // Single-pass SQL lexer: preserve double-quoted ("table") and backtick (`table`) identifiers,
-        // replace single-quoted string literals (including E'...', N'...', X'...', B'...'),
-        // hex literals (0x...), and standalone numeric literals with ?.
-        $pattern = '~'.self::QUOTED.'|'.self::COMMENT.'|\b0[xX][0-9a-fA-F]+\b|(?<![$?])\b\d+(?:\.\d+)?(?:[eE][+-]?\d+)?\b|\s+~';
+        // Double quotes can enclose values on MySQL and SQLite. Keep SQLite table
+        // names for grouping and write diffs, but suppress ambiguous expressions.
+        $quoted = 'sqlite' === $driver ? self::SQLITE_QUOTED : self::QUOTED;
+        $table = 'pgsql' !== $driver ? '(?i:\b(?<keyword>FROM|JOIN|INTO|UPDATE|TABLE))\s+("[a-zA-Z_]\w*")|' : '';
+        $comment = 'pgsql' !== $driver && 'sqlite' !== $driver ? '#[^\r\n]*|' : '';
+        $pattern = '~'.$table.$quoted.'|'.$comment.self::COMMENT.'|\b0[xX][0-9a-fA-F]+\b|(?<![$?])\b\d+(?:\.\d+)?(?:[eE][+-]?\d+)?\b|\s+~';
 
-        $s = preg_replace_callback($pattern, static function (array $m): string {
+        $s = preg_replace_callback($pattern, static function (array $m) use ($driver): string {
             $tok = $m[0];
             $first = $tok[0];
+            if (isset($m['keyword']) && '' !== $m['keyword']) {
+                return $m['keyword'].' '.$m[2];
+            }
+            if ('"' === $first && ('pgsql' !== $driver || str_contains($tok, '\\"'))) {
+                return '?';
+            }
             if ('"' === $first || '`' === $first) {
                 return $tok;
             }
-            if ('/' === $first || '-' === $first || '' === trim($tok)) {
+            if ('/' === $first || '-' === $first || '#' === $first || '' === trim($tok)) {
                 return ' ';
             }
 
@@ -67,11 +81,11 @@ final class QueryNormalizer
      */
     public static function analyze(array $events, int $nPlusOneThreshold = 5, int $slowQueryNs = 10_000_000): array
     {
-        /** @var array<string, array{normalized: string, sample: string, caller: string, file: string, line: int, driver: string, async: bool, count: int, totalNs: int, maxNs: int, totalAlloc: int, identical: bool, perProc: array<int, int>, nodeNs: array<int, int>}> $buckets */
+        /** @var array<string, array{normalized: string, sample: string, caller: string, file: string, line: int, driver: string, async: bool, count: int, totalNs: int, maxNs: int, totalAlloc: int, perProc: array<int, array{count: int, sample: string, identical: bool}>, nodeNs: array<int, int>}> $buckets */
         $buckets = [];
 
         foreach ($events as $ev) {
-            $norm = self::normalize($ev->sql);
+            $norm = self::normalize($ev->sql, $ev->driver);
             $rawCollapsed = trim(preg_replace('~(?:'.self::QUOTED.')(*SKIP)(*F)|\s+~', ' ', $ev->sql) ?? $ev->sql);
             $key = $ev->driver."\0".($ev->async ? '1' : '0')."\0".$norm."\0".$ev->caller."\0".$ev->file."\0".$ev->line;
 
@@ -88,16 +102,22 @@ final class QueryNormalizer
                     'totalNs' => 0,
                     'maxNs' => 0,
                     'totalAlloc' => 0,
-                    'identical' => !self::hasPlaceholders($ev->sql),
                     'perProc' => [],
                     'nodeNs' => [],
                 ];
-            } elseif ($buckets[$key]['sample'] !== $rawCollapsed) {
-                $buckets[$key]['identical'] = false;
             }
 
-            $proc = $ev->process ?? 0;
-            $buckets[$key]['perProc'][$proc] = ($buckets[$key]['perProc'][$proc] ?? 0) + 1;
+            // A second worker can use a different constant at this same callsite.
+            if (null !== $ev->process) {
+                $proc = $buckets[$key]['perProc'][$ev->process] ?? [
+                    'count' => 0, 'sample' => $rawCollapsed, 'identical' => !self::hasPlaceholders($ev->sql),
+                ];
+                ++$proc['count'];
+                if ($proc['sample'] !== $rawCollapsed) {
+                    $proc['identical'] = false;
+                }
+                $buckets[$key]['perProc'][$ev->process] = $proc;
+            }
             if ($ev->nodeId >= 0) {
                 $buckets[$key]['nodeNs'][$ev->nodeId] = ($buckets[$key]['nodeNs'][$ev->nodeId] ?? 0) + max(1, $ev->ns);
             }
@@ -112,10 +132,16 @@ final class QueryNormalizer
         $groups = [];
         foreach ($buckets as $b) {
             $isControl = self::isControlStatement($b['normalized']);
-            $maxPerProc = [] !== $b['perProc'] ? max($b['perProc']) : $b['count'];
-            $identicalRaw = !$isControl
-                && $maxPerProc >= 2
-                && $b['identical'];
+            $maxPerProc = 0;
+            $maxVarying = 0;
+            foreach ($b['perProc'] as $proc) {
+                $maxPerProc = max($maxPerProc, $proc['count']);
+                if (!$proc['identical'] && $proc['count'] > $maxVarying) {
+                    $maxVarying = $proc['count'];
+                    $b['sample'] = $proc['sample'];
+                }
+            }
+            $identicalRaw = !$isControl && $maxPerProc >= 2 && $maxVarying < min($nPlusOneThreshold, $maxPerProc);
 
             if (!$isControl && $maxPerProc >= $nPlusOneThreshold) {
                 $severity = SqlGroup::SEVERITY_N_PLUS_ONE;
