@@ -290,6 +290,13 @@ final class App
 
                     return true;
                 }
+                if (null !== $d->redisGroupIndex) {
+                    $state->tab = AppState::TAB_SQL;
+                    $state->sqlCursor = \count($p->sqlGroups()) + \count($p->httpGroups()) + $d->redisGroupIndex;
+                    $state->sqlScroll = 0;
+
+                    return true;
+                }
                 if (null !== $d->funcId) {
                     $nodeId = Diagnostic::KIND_SESSION === $d->kind ? $p->sessionNodeId : -1;
                     $this->openFunction($state, $d->funcId, Diagnostic::KIND_MEMORY === $d->kind ? 'memory' : 'time', $nodeId);

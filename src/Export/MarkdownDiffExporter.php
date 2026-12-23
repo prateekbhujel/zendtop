@@ -29,8 +29,8 @@ final class MarkdownDiffExporter
             $lines[] = $diff->tracingNote;
             $lines[] = '';
         }
-        $beforeDropped = $b->sqlDropped + $b->httpDropped + $b->nodesDropped;
-        $afterDropped = $a->sqlDropped + $a->httpDropped + $a->nodesDropped;
+        $beforeDropped = $b->sqlDropped + $b->httpDropped + $b->redisDropped + $b->nodesDropped;
+        $afterDropped = $a->sqlDropped + $a->httpDropped + $a->redisDropped + $a->nodesDropped;
         if ($beforeDropped || $afterDropped) {
             $lines[] = "Partial capture. Dropped events before and after were {$beforeDropped} and {$afterDropped}.";
             $lines[] = '';
@@ -49,6 +49,9 @@ final class MarkdownDiffExporter
         $lines[] = sprintf('| N+1 Patterns | %d | %d | **%+d** |', $b->nPlusOneCount(), $a->nPlusOneCount(), $a->nPlusOneCount() - $b->nPlusOneCount());
         if ($b->totalHttp > 0 || $a->totalHttp > 0) {
             $lines[] = sprintf('| HTTP Calls | %d (%s) | %d (%s) | **%s** |', $b->totalHttp, Format::ns($b->httpWallNs()), $a->totalHttp, Format::ns($a->httpWallNs()), Format::deltaPct($b->httpWallNs(), $a->httpWallNs()));
+        }
+        if ($b->totalRedis > 0 || $a->totalRedis > 0) {
+            $lines[] = sprintf('| Redis Calls | %d (%s) | %d (%s) | **%s** |', $b->totalRedis, Format::ns($b->totalRedisNs), $a->totalRedis, Format::ns($a->totalRedisNs), Format::deltaPct($b->totalRedisNs, $a->totalRedisNs));
         }
         if ($b->gcRuns > 0 || $a->gcRuns > 0) {
             $lines[] = sprintf('| GC Pauses | %d (%s) | %d (%s) | **%s** |', $b->gcRuns, Format::ns($b->gcNs), $a->gcRuns, Format::ns($a->gcNs), Format::deltaPct($b->gcNs, $a->gcNs));

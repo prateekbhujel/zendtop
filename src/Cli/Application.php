@@ -13,6 +13,7 @@ use ZendTop\Profile\Profile;
 use ZendTop\Profile\ProfileChecker;
 use ZendTop\Profile\ProfileDiff;
 use ZendTop\Profile\ProfileLoader;
+use ZendTop\Profile\RedisGroup;
 use ZendTop\Profile\SqlGroup;
 use ZendTop\Terminal\NativeTerminalDriver;
 use ZendTop\Terminal\PosixTerminalDriver;
@@ -1421,6 +1422,9 @@ TEXT);
         if ($p->totalHttp > 0) {
             $parts[] = sprintf('HTTP: %d (%s)', $p->totalHttp, Format::ns($p->httpWallNs()));
         }
+        if ($p->totalRedis > 0) {
+            $parts[] = sprintf('Redis: %d (%s)', $p->totalRedis, Format::ns($p->totalRedisNs));
+        }
         $txHttp = $p->transactionHttpEvents();
         if ([] !== $txHttp) {
             $parts[] = sprintf('TX HTTP: %d (%s)', \count($txHttp), Format::ns($p->transactionHttpWallNs()));
@@ -1441,9 +1445,13 @@ TEXT);
             $parts[] = 'Procs: '.$p->processes;
         }
         fwrite(\STDOUT, '   '.implode(' | ', $parts)."\n");
-        if ($p->sqlDropped || $p->httpDropped || $p->nodesDropped) {
+        if ($p->sqlDropped || $p->httpDropped || $p->redisDropped || $p->nodesDropped) {
             $suffix = $p->nodesDropped ? " and {$p->nodesDropped} call nodes" : '';
-            fwrite(\STDOUT, "   Partial capture. Dropped {$p->sqlDropped} SQL and {$p->httpDropped} HTTP events{$suffix}.\n");
+            if ($p->redisDropped > 0) {
+                fwrite(\STDOUT, "   Partial capture. Dropped {$p->sqlDropped} SQL, {$p->httpDropped} HTTP, and {$p->redisDropped} Redis events{$suffix}.\n");
+            } else {
+                fwrite(\STDOUT, "   Partial capture. Dropped {$p->sqlDropped} SQL and {$p->httpDropped} HTTP events{$suffix}.\n");
+            }
         }
 
         $internalsNote = match ($p->internalsMode) {
@@ -1525,6 +1533,33 @@ TEXT);
                     Format::truncate($chain->tableLocation(), 24),
                     Format::ns($chain->longestNs),
                 ));
+            }
+        }
+
+        $redisGroups = $p->redisGroups();
+        if ([] !== $redisGroups) {
+            fwrite(\STDOUT, "\nRedis:\n");
+            foreach (\array_slice($redisGroups, 0, 8) as $rg) {
+                $tag = match (true) {
+                    RedisGroup::SEVERITY_LOOP === $rg->severity => '[LOOP]',
+                    RedisGroup::SEVERITY_FAIL === $rg->severity => '[FAIL]',
+                    RedisGroup::SEVERITY_SLOW === $rg->severity => '[SLOW]',
+                    'pipeline' === $rg->mode => '[PIPE]',
+                    'multi' === $rg->mode => '[MLTI]',
+                    default => '[ OK ]',
+                };
+                fwrite(\STDOUT, sprintf(
+                    "  %s %4dx %8s  %-24s  %s\n",
+                    $tag,
+                    $rg->count,
+                    Format::ns($rg->totalNs),
+                    Format::truncate($rg->tableLocation(), 24),
+                    Format::truncate($rg->summaryLabel(), 72),
+                ));
+                $dtorNote = $p->redisGroupDtorSummary($rg);
+                if (null !== $dtorNote) {
+                    fwrite(\STDOUT, "          └─ {$dtorNote}\n");
+                }
             }
         }
         foreach ($p->diagnostics() as $diag) {

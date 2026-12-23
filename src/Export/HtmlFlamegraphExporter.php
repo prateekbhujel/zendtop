@@ -8,6 +8,7 @@ use ZendTop\Format;
 use ZendTop\Profile\HttpEvent;
 use ZendTop\Profile\Profile;
 use ZendTop\Profile\ProfileDiff;
+use ZendTop\Profile\RedisEvent;
 use ZendTop\Profile\SqlEvent;
 use ZendTop\Sql\QueryNormalizer;
 
@@ -85,6 +86,24 @@ final class HtmlFlamegraphExporter
             ];
         }
 
+        $redisGroups = [];
+        foreach ($profile->redisGroups() as $rg) {
+            $redisGroups[] = [
+                'severity' => $rg->severity,
+                'mode' => $rg->mode,
+                'count' => $rg->count,
+                'cmds' => $rg->totalCmds,
+                'keys' => $rg->totalKeys,
+                'totalNs' => $rg->totalNs,
+                'avgNs' => $rg->avgNs(),
+                'maxNs' => $rg->maxNs,
+                'loc' => $rg->tableLocation(),
+                'caller' => $rg->displayCaller(),
+                'label' => $rg->summaryLabel(),
+                'dtorNote' => $profile->redisGroupDtorSummary($rg),
+            ];
+        }
+
         $httpChains = [];
         foreach ($profile->httpChains() as $chain) {
             $saveable = $chain->saveableNs();
@@ -125,6 +144,15 @@ final class HtmlFlamegraphExporter
             $negDurKeys[] = -$ev->ns;
             $orderKeys[] = $order++;
         }
+        foreach ($profile->redisEvents as $ev) {
+            if (null === $ev->startNs) {
+                continue;
+            }
+            $events[] = $ev;
+            $startKeys[] = $ev->startNs;
+            $negDurKeys[] = -$ev->ns;
+            $orderKeys[] = $order++;
+        }
         if (\count($events) > 1) {
             array_multisort(
                 $startKeys, \SORT_ASC, \SORT_NUMERIC,
@@ -140,11 +168,18 @@ final class HtmlFlamegraphExporter
             if ($ev instanceof SqlEvent) {
                 $nk = $ev->driver."\0".$ev->sql;
                 $label = $sqlNormCache[$nk] ??= QueryNormalizer::normalize($ev->sql, $ev->driver);
+                $kind = 'sql';
+            } elseif ($ev instanceof RedisEvent) {
+                $label = 'direct' === $ev->mode
+                    ? ($ev->keys > 0 ? sprintf('%s (%d keys)', $ev->cmd, $ev->keys) : $ev->cmd)
+                    : sprintf('%s (%d cmds, %d keys)', $ev->cmd, $ev->cmds, $ev->keys);
+                $kind = 'redis';
             } else {
                 $label = $ev->url;
+                $kind = 'http';
             }
             $timeline[] = [
-                'kind' => $ev instanceof SqlEvent ? 'sql' : 'http',
+                'kind' => $kind,
                 'inPdoTx' => $ev instanceof HttpEvent && $ev->inPdoTx,
                 'startNs' => max(0, $ev->startNs),
                 'ns' => max(0, $ev->ns),
@@ -184,6 +219,10 @@ final class HtmlFlamegraphExporter
                 'afterHttp' => $a->totalHttp,
                 'beforeHttpWallNs' => $b->httpWallNs(),
                 'afterHttpWallNs' => $a->httpWallNs(),
+                'beforeRedis' => $b->totalRedis,
+                'afterRedis' => $a->totalRedis,
+                'beforeRedisNs' => $b->totalRedisNs,
+                'afterRedisNs' => $a->totalRedisNs,
                 'beforeN1' => $b->nPlusOneCount(),
                 'afterN1' => $a->nPlusOneCount(),
                 'workChanges' => $diff->workChanges,
@@ -206,8 +245,11 @@ final class HtmlFlamegraphExporter
                 'http' => $profile->totalHttp,
                 'httpNs' => $profile->totalHttpNs,
                 'httpWallNs' => $profile->httpWallNs(),
+                'redis' => $profile->totalRedis,
+                'redisNs' => $profile->totalRedisNs,
                 'txHttp' => \count($txHttpEvents),
                 'txHttpWallNs' => $profile->transactionHttpWallNs(),
+                'txLabel' => $profile->transactionDriverLabel(),
                 'sessionCalls' => $profile->sessionCalls,
                 'sessionNs' => $profile->sessionNs,
                 'gcRuns' => $profile->gcRuns,
@@ -221,6 +263,7 @@ final class HtmlFlamegraphExporter
             'nodes' => $nodes,
             'sql' => $sqlGroups,
             'http' => $httpGroups,
+            'redis' => $redisGroups,
             'httpChains' => $httpChains,
             'timeline' => $timeline,
             'diff' => $diffData,
@@ -228,7 +271,7 @@ final class HtmlFlamegraphExporter
 
         $nPlusOne = $profile->nPlusOneCount();
         $httpLoops = $profile->httpNPlusOneCount();
-        $dropped = $profile->sqlDropped + $profile->httpDropped + $profile->nodesDropped;
+        $dropped = $profile->sqlDropped + $profile->httpDropped + $profile->redisDropped + $profile->nodesDropped;
         $template = <<<'HTML'
 <!DOCTYPE html>
 <html lang="en">
@@ -356,6 +399,7 @@ final class HtmlFlamegraphExporter
     <span>calls <b>{{CALLS}}</b></span>
 {{SQL_STAT}}
 {{HTTP_STAT}}
+{{REDIS_STAT}}
 {{SESSION_STAT}}
 {{GC_STAT}}
 {{COMPILE_STAT}}
@@ -414,13 +458,15 @@ const metric = n => mode === 'memory' ? Math.max(0, n.inclAlloc) : Math.max(0, n
 function renderAnatomy() {
   const m = DATA.meta;
   const httpWall = m.httpWallNs ?? m.httpNs;
-  const sub = m.sqlNs + httpWall + m.gcNs + m.compileNs;
+  const redisNs = m.redisNs ?? 0;
+  const sub = m.sqlNs + httpWall + redisNs + m.gcNs + m.compileNs;
   const phpNs = Math.max(0, m.durationNs - sub);
   const denom = Math.max(1, phpNs + sub);
   const segs = [
     { key:'App / PHP', ns:phpNs, color:'var(--copper)' },
     { key:`SQL (${m.sql})`, ns:m.sqlNs, color:'var(--teal)' },
     { key:`HTTP (${m.http})`, ns:httpWall, color:'var(--http)' },
+    { key:`Redis (${m.redis ?? 0})`, ns:redisNs, color:'var(--ochre)' },
     { key:`GC (${m.gcRuns})`, ns:m.gcNs, color:'var(--plum)' },
     { key:`Compile (${m.compileCount})`, ns:m.compileNs, color:'var(--ochre)' },
   ].filter(s => s.ns > 0);
@@ -435,8 +481,9 @@ function colorFor(node) {
   if (name === '{compile}' || name === 'session_start' || name === 'session_write_close') return '#8e7030';
   let h = 0; for (let i = 0; i < name.length; i++) h = ((h << 5) - h + name.charCodeAt(i)) | 0;
   h = Math.abs(h);
-  if (name.startsWith('curl_') || name === 'file_get_contents') return ['#386286','#325a7e'][h%2];
-  if (name.startsWith('PDO') || name.startsWith('mysqli') || name.startsWith('SQLite3') || name.startsWith('pg_query')) return ['#2a6c68','#266266','#30726c'][h%3];
+  if (name.startsWith('curl_') || name === 'file_get_contents' || name === 'fopen') return ['#386286','#325a7e'][h%2];
+  if (name.startsWith('Redis::') || name.startsWith('RedisCluster::')) return ['#8e7030','#7e642a'][h%2];
+  if (name.startsWith('PDO') || name.startsWith('mysqli') || name.startsWith('SQLite3') || name.startsWith('pg_')) return ['#2a6c68','#266266','#30726c'][h%3];
   if (dimVendor && node.vendor) return document.documentElement.getAttribute('data-theme') === 'light' ? '#c8c4ba' : '#3a3a40';
   if (mode === 'memory') return ['#6c4894','#764e9e','#62448a','#7c5498'][h%4];
   if (node.internal) return ['#384e6e','#324866','#3e5272'][h%3];
@@ -529,9 +576,10 @@ function renderWaterfall() {
   const rows = DATA.timeline.map(ev => {
     const left = Math.min(99.5, (ev.startNs / wall) * 100);
     const width = Math.max(0.4, Math.min(100 - left, (ev.ns / wall) * 100));
-    const color = ev.kind === 'http' ? 'var(--http)' : 'var(--teal)';
+    const color = ev.kind === 'http' ? 'var(--http)' : ev.kind === 'redis' ? 'var(--ochre)' : 'var(--teal)';
+    const cls = ev.kind === 'http' ? 'flag-http' : ev.kind === 'redis' ? 'flag-slow' : 'flag-ok';
     return `<details><summary class="wf-row" title="${esc(ev.label)}">`
-      + `<span class="flag ${ev.kind === 'http' ? 'flag-http' : 'flag-ok'}">${ev.kind.toUpperCase()}</span>`
+      + `<span class="flag ${cls}">${ev.kind.toUpperCase()}</span>`
       + `<span class="wf-loc">${esc(ev.loc)}</span>`
       + `<div class="wf-track"><div class="wf-bar" style="left:${left.toFixed(2)}%;width:${width.toFixed(2)}%;background:${color}"></div></div>`
       + `<span class="wf-dur">${fmtNs(ev.ns)}</span></summary>`
@@ -539,7 +587,7 @@ function renderWaterfall() {
   }).join('');
   const note = DATA.meta.timelineTotal > DATA.timeline.length ? `<span>First ${DATA.timeline.length} of ${DATA.meta.timelineTotal}</span>` : `<span>0ms &rarr; ${fmtNs(wall)}</span>`;
   const txHint = DATA.meta.txHttp
-    ? `<div style="margin-bottom:8px;font-size:12px;color:var(--red)"><b>${DATA.meta.txHttp} HTTP ${DATA.meta.txHttp === 1 ? 'call' : 'calls'}</b> ran inside an open PDO transaction (${fmtNs(DATA.meta.txHttpWallNs)}).</div>`
+    ? `<div style="margin-bottom:8px;font-size:12px;color:var(--red)"><b>${DATA.meta.txHttp} HTTP ${DATA.meta.txHttp === 1 ? 'call' : 'calls'}</b> ran inside an open ${esc(DATA.meta.txLabel || 'PDO')} transaction (${fmtNs(DATA.meta.txHttpWallNs)}).</div>`
     : '';
   const seqHint = DATA.httpChains.length
     ? `<div style="margin-bottom:8px;font-size:12px;color:var(--http)">${DATA.httpChains[0].count} sequential HTTP calls (${esc(DATA.httpChains[0].loc)}): <b>${fmtNs(DATA.httpChains[0].totalNs)}</b> total (longest single call <b>${fmtNs(DATA.httpChains[0].longestNs)}</b>)</div>`
@@ -559,6 +607,9 @@ function renderDiff() {
   ];
   if (d.beforeHttp || d.afterHttp) {
     rows.push(['HTTP calls', `${d.beforeHttp} (${fmtNs(d.beforeHttpWallNs)})`, `${d.afterHttp} (${fmtNs(d.afterHttpWallNs)})`, `${d.afterHttp - d.beforeHttp >= 0 ? '+' : ''}${d.afterHttp - d.beforeHttp}`]);
+  }
+  if (d.beforeRedis || d.afterRedis) {
+    rows.push(['Redis calls', `${d.beforeRedis} (${fmtNs(d.beforeRedisNs)})`, `${d.afterRedis} (${fmtNs(d.afterRedisNs)})`, `${d.afterRedis - d.beforeRedis >= 0 ? '+' : ''}${d.afterRedis - d.beforeRedis}`]);
   }
   const summaryRows = rows.map(r => `<tr><td>${esc(r[0])}</td><td class="num">${esc(r[1])}</td><td class="num">${esc(r[2])}</td><td class="num"><b>${esc(r[3])}</b></td></tr>`).join('');
   let extra = '';
@@ -601,6 +652,16 @@ function renderIoTables() {
     html += `<div class="section-title"><span>Outgoing HTTP (${DATA.http.length} endpoints)</span><span>${DATA.meta.http} reqs &middot; ${fmtNs(DATA.meta.httpWallNs)}</span></div>`
       + `<table><thead><tr><th>Flag</th><th class="num">Count</th><th class="num">Elapsed</th><th class="num">Avg</th><th>Location</th><th>Endpoint (sanitized)</th></tr></thead><tbody>${rows}</tbody></table>`;
   }
+  if (DATA.redis && DATA.redis.length) {
+    const rows = DATA.redis.map(g => {
+      const cls = g.severity === 'loop' || g.severity === 'fail' ? 'flag-n1' : g.severity === 'slow' ? 'flag-slow' : 'flag-ok';
+      const tag = g.severity === 'loop' ? 'LOOP' : g.severity === 'fail' ? 'FAIL' : g.severity === 'slow' ? 'SLOW' : g.mode === 'pipeline' ? 'PIPE' : g.mode === 'multi' ? 'MLTI' : 'OK';
+      const dtorHtml = g.dtorNote ? `<div style="margin-top:2px;font-size:11px;color:var(--ochre)">${esc(g.dtorNote)}</div>` : '';
+      return `<tr><td class="flag ${cls}">${tag}</td><td class="num">${g.count}x</td><td class="num">${fmtNs(g.totalNs)}</td><td class="num">${fmtNs(g.avgNs)}</td><td class="loc" title="${esc(g.caller)}">${esc(g.loc)}</td><td class="stmt">${esc(g.label)}${dtorHtml}</td></tr>`;
+    }).join('');
+    html += `<div class="section-title"><span>Redis (${DATA.redis.length} groups)</span><span>${DATA.meta.redis} calls &middot; ${fmtNs(DATA.meta.redisNs)}</span></div>`
+      + `<table><thead><tr><th>Flag</th><th class="num">Count</th><th class="num">Client</th><th class="num">Avg</th><th>Location</th><th>Operation (keys/values omitted)</th></tr></thead><tbody>${rows}</tbody></table>`;
+  }
   document.getElementById('io-wrap').innerHTML = html;
 }
 
@@ -631,6 +692,7 @@ HTML;
             '{{CALLS}}' => htmlspecialchars(Format::count($profile->totalCalls), \ENT_QUOTES, 'UTF-8'),
             '{{SQL_STAT}}' => $profile->totalSql > 0 ? '<span>sql <b>'.$profile->totalSql.'</b> ('.htmlspecialchars(Format::ns($profile->totalSqlNs), \ENT_QUOTES, 'UTF-8').')</span>' : '',
             '{{HTTP_STAT}}' => $profile->totalHttp > 0 ? '<span>http <b>'.$profile->totalHttp.'</b> ('.htmlspecialchars(Format::ns($profile->httpWallNs()), \ENT_QUOTES, 'UTF-8').')</span>' : '',
+            '{{REDIS_STAT}}' => $profile->totalRedis > 0 ? '<span>redis <b>'.$profile->totalRedis.'</b> ('.htmlspecialchars(Format::ns($profile->totalRedisNs), \ENT_QUOTES, 'UTF-8').')</span>' : '',
             '{{SESSION_STAT}}' => $profile->sessionNs >= 10_000_000 ? '<span>session <b>'.htmlspecialchars(Format::ns($profile->sessionNs), \ENT_QUOTES, 'UTF-8').'</b></span>' : '',
             '{{GC_STAT}}' => $profile->gcRuns > 0 ? '<span>gc <b>'.$profile->gcRuns.'x</b> ('.htmlspecialchars(Format::ns($profile->gcNs), \ENT_QUOTES, 'UTF-8').')</span>' : '',
             '{{COMPILE_STAT}}' => $profile->compileCount > 0 ? '<span>compile <b>'.$profile->compileCount.'</b> ('.htmlspecialchars(Format::ns($profile->compileNs), \ENT_QUOTES, 'UTF-8').')</span>' : '',

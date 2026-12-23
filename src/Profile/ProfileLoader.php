@@ -148,6 +148,11 @@ final class ProfileLoader
             if (!\is_array($h)) {
                 throw new \RuntimeException(sprintf('Invalid profile "%s": http entry must be an object.', $sourcePath));
             }
+            $txDriver = $sanitize((string) ($h['tx_driver'] ?? ''));
+            $inTx = (bool) ($h['in_pdo_tx'] ?? false) || '' !== $txDriver;
+            if ($inTx && '' === $txDriver) {
+                $txDriver = 'pdo';
+            }
             $httpEvents[] = new HttpEvent(
                 url: $sanitize((string) ($h['url'] ?? '')),
                 ns: (int) ($h['ns'] ?? 0),
@@ -158,8 +163,44 @@ final class ProfileLoader
                 startNs: isset($h['start_ns']) ? (int) $h['start_ns'] : null,
                 process: isset($h['process']) ? (int) $h['process'] : ($processes > 1 ? null : 0),
                 nodeId: isset($h['node']) ? (int) $h['node'] : -1,
-                inPdoTx: (bool) ($h['in_pdo_tx'] ?? false),
+                inPdoTx: $inTx,
                 dtorCall: isset($h['dtor_call']) ? max(0, (int) $h['dtor_call']) : 0,
+                txDriver: $txDriver,
+            );
+        }
+
+        $redisEvents = [];
+        $redisTracked = \array_key_exists('redis', $data) || \array_key_exists('total_redis', $meta);
+        $rawRedis = $data['redis'] ?? [];
+        if (!\is_array($rawRedis)) {
+            throw new \RuntimeException(sprintf('Invalid profile "%s": redis must be a list.', $sourcePath));
+        }
+        foreach ($rawRedis as $r) {
+            if (!\is_array($r)) {
+                throw new \RuntimeException(sprintf('Invalid profile "%s": redis entry must be an object.', $sourcePath));
+            }
+            $mode = $sanitize((string) ($r['mode'] ?? 'direct'));
+            if (!\in_array($mode, ['direct', 'pipeline', 'multi'], true)) {
+                $mode = 'direct';
+            }
+            $redisEvents[] = new RedisEvent(
+                cmd: $sanitize((string) ($r['cmd'] ?? 'RAW')),
+                mode: $mode,
+                cmds: max(0, (int) ($r['cmds'] ?? 1)),
+                keys: max(0, (int) ($r['keys'] ?? 0)),
+                ns: (int) ($r['ns'] ?? 0),
+                alloc: (int) ($r['alloc'] ?? 0),
+                caller: $sanitize((string) ($r['caller'] ?? '{main}')),
+                file: $sanitize((string) ($r['file'] ?? '')),
+                line: (int) ($r['line'] ?? 0),
+                startNs: isset($r['start_ns']) ? (int) $r['start_ns'] : null,
+                ops: $sanitize((string) ($r['ops'] ?? '')),
+                discarded: (bool) ($r['discarded'] ?? false),
+                failed: (bool) ($r['failed'] ?? false),
+                txDriver: $sanitize((string) ($r['tx_driver'] ?? '')),
+                nodeId: isset($r['node']) ? (int) $r['node'] : -1,
+                process: isset($r['process']) ? (int) $r['process'] : ($processes > 1 ? null : 0),
+                dtorCall: isset($r['dtor_call']) ? max(0, (int) $r['dtor_call']) : 0,
             );
         }
 
@@ -250,12 +291,17 @@ final class ProfileLoader
             label: Format::sanitizeText((string) ($meta['label'] ?? '')),
             peakMemMode: Format::sanitizeText((string) ($meta['peak_mem_mode'] ?? 'exact')),
             sqlRedacted: (bool) ($meta['sql_redacted'] ?? false),
-            pdoTransactions: (bool) ($meta['pdo_transactions'] ?? false),
+            pdoTransactions: (bool) ($meta['pdo_transactions'] ?? $meta['db_transactions'] ?? false),
             workerCapture: $workerCapture,
             workerDtorLive: $workerDtorLive,
             workerDtorSkipped: $workerDtorSkipped,
             workerDtorPartial: $workerDtorPartial,
             workerDtorCalls: $workerDtorCalls,
+            totalRedis: (int) ($meta['total_redis'] ?? \count($redisEvents)),
+            totalRedisNs: (int) ($meta['total_redis_ns'] ?? array_sum(array_column($redisEvents, 'ns'))),
+            redisDropped: (int) ($meta['redis_dropped'] ?? 0),
+            redisEvents: $redisEvents,
+            redisTracked: $redisTracked,
         );
     }
 
@@ -292,6 +338,11 @@ final class ProfileLoader
         $totalHttp = 0;
         $httpDropped = 0;
         $totalHttpNs = 0;
+        $totalRedis = 0;
+        $redisDropped = 0;
+        $totalRedisNs = 0;
+        $allRedisTracked = true;
+        $allDbTx = true;
         $gcRuns = 0;
         $gcCollected = 0;
         $gcNs = 0;
@@ -341,6 +392,8 @@ final class ProfileLoader
 
             $batchSize = max(1, (int) ($meta['processes'] ?? 1));
             $allPdoTx = $allPdoTx && !empty($meta['pdo_transactions']);
+            $allDbTx = $allDbTx && !empty($meta['db_transactions']);
+            $allRedisTracked = $allRedisTracked && (\array_key_exists('redis', $data) || \array_key_exists('total_redis', $meta));
             $allSqlRedacted = $allSqlRedacted && !empty($meta['sql_redacted']);
             if ('sampled' === ($meta['peak_mem_mode'] ?? '')) {
                 $anySampledMem = true;
@@ -351,6 +404,7 @@ final class ProfileLoader
             $totalCalls += (int) ($meta['total_calls'] ?? 0);
             $sql = $data['sql'] ?? [];
             $http = $data['http'] ?? [];
+            $redis = \is_array($data['redis'] ?? null) ? $data['redis'] : [];
             $batchProcBase = $procCount;
             $procCount += $batchSize;
             $totalSql += (int) ($meta['total_sql'] ?? \count($sql));
@@ -359,6 +413,9 @@ final class ProfileLoader
             $totalHttp += (int) ($meta['total_http'] ?? \count($http));
             $httpDropped += (int) ($meta['http_dropped'] ?? 0);
             $totalHttpNs += (int) ($meta['total_http_ns'] ?? array_sum(array_column($http, 'ns')));
+            $totalRedis += (int) ($meta['total_redis'] ?? \count($redis));
+            $redisDropped += (int) ($meta['redis_dropped'] ?? 0);
+            $totalRedisNs += (int) ($meta['total_redis_ns'] ?? array_sum(array_column($redis, 'ns')));
             $gcRuns += (int) ($meta['gc_runs'] ?? 0);
             $gcCollected += (int) ($meta['gc_collected'] ?? 0);
             $gcNs += (int) ($meta['gc_ns'] ?? 0);
@@ -445,7 +502,7 @@ final class ProfileLoader
                     'incl_net_alloc' => (int) ($n['incl_net_alloc'] ?? 0),
                 ];
             }
-            $eventBatches[] = [$start, $sql, $http, $batchProcBase, $batchSize, $localToGlobalNode];
+            $eventBatches[] = [$start, $sql, $http, $redis, $batchProcBase, $batchSize, $localToGlobalNode];
         }
 
         if (0 === $procCount) {
@@ -455,7 +512,8 @@ final class ProfileLoader
         // All child clocks share the same monotonic origin. File order can differ from startup order.
         $mergedSql = [];
         $mergedHttp = [];
-        foreach ($eventBatches as [$start, $sql, $http, $base, $batchSize, $nodeMap]) {
+        $mergedRedis = [];
+        foreach ($eventBatches as [$start, $sql, $http, $redis, $base, $batchSize, $nodeMap]) {
             $offset = null === $start ? 0 : $start - $firstStart;
             foreach ($sql as $event) {
                 if ($procCount > 1) {
@@ -497,6 +555,26 @@ final class ProfileLoader
                     $event['start_ns'] += $offset;
                 }
                 $mergedHttp[] = $event;
+            }
+            foreach ($redis as $event) {
+                if ($procCount > 1) {
+                    if (1 === $batchSize || isset($event['process'])) {
+                        $event['process'] = $base + (int) ($event['process'] ?? 0);
+                    }
+                    unset($event['dtor_call']);
+                }
+                if (isset($event['node'])) {
+                    $mapped = $nodeMap[(int) $event['node']] ?? -1;
+                    if ($mapped >= 0) {
+                        $event['node'] = $mapped;
+                    } else {
+                        unset($event['node']);
+                    }
+                }
+                if ($offset && isset($event['start_ns'])) {
+                    $event['start_ns'] += $offset;
+                }
+                $mergedRedis[] = $event;
             }
         }
         unset($eventBatches);
@@ -562,20 +640,33 @@ final class ProfileLoader
         if ($allPdoTx) {
             $outMeta['pdo_transactions'] = true;
         }
+        if ($allDbTx) {
+            $outMeta['db_transactions'] = true;
+        }
+        if ($allRedisTracked || $totalRedis > 0 || $redisDropped > 0) {
+            $outMeta['total_redis'] = $totalRedis;
+            $outMeta['redis_dropped'] = $redisDropped;
+            $outMeta['total_redis_ns'] = $totalRedisNs;
+        }
         if (!empty($primaryMeta['http_method'])) {
             $outMeta['http_method'] = (string) $primaryMeta['http_method'];
             $outMeta['http_uri'] = self::requestPath((string) ($primaryMeta['http_uri'] ?? ''));
             $outMeta['http_status'] = (int) ($primaryMeta['http_status'] ?? 200);
         }
 
-        $json = json_encode([
+        $payload = [
             'version' => 1,
             'meta' => $outMeta,
             'funcs' => $mergedFuncs,
             'nodes' => $mergedNodes,
             'sql' => $mergedSql,
             'http' => $mergedHttp,
-        ], \JSON_THROW_ON_ERROR | \JSON_INVALID_UTF8_SUBSTITUTE);
+        ];
+        if ($allRedisTracked || [] !== $mergedRedis) {
+            $payload['redis'] = $mergedRedis;
+        }
+
+        $json = json_encode($payload, \JSON_THROW_ON_ERROR | \JSON_INVALID_UTF8_SUBSTITUTE);
 
         if ('' === $outPath || !is_dir(\dirname($outPath))) {
             return 0;

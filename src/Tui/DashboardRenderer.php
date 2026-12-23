@@ -10,6 +10,7 @@ use ZendTop\Profile\Diagnostic;
 use ZendTop\Profile\FunctionStat;
 use ZendTop\Profile\HttpGroup;
 use ZendTop\Profile\Profile;
+use ZendTop\Profile\RedisGroup;
 use ZendTop\Profile\SourceSnippet;
 use ZendTop\Profile\SqlGroup;
 
@@ -117,8 +118,8 @@ final class DashboardRenderer
     {
         $bg = Theme::BAR_BG;
         $p = $state->profile;
-        $ioAlerts = $p->nPlusOneCount() + $p->httpNPlusOneCount();
-        $ioLabel = $p->totalHttp > 0 ? 'I/O' : 'SQL';
+        $ioAlerts = $p->nPlusOneCount() + $p->httpNPlusOneCount() + $p->redisLoopCount();
+        $ioLabel = ($p->totalHttp > 0 || $p->totalRedis > 0) ? 'I/O' : 'SQL';
 
         $left = Ansi::style(Theme::BRAND, $bg, true).' zendtop '
             .Ansi::style(Theme::BORDER, $bg).'│ ';
@@ -179,13 +180,13 @@ final class DashboardRenderer
         $barW = $cols >= 104 ? 16 : 10;
         $bar = self::renderAnatomyBar($p, $barW);
 
-        $n1 = $p->nPlusOneCount() + $p->httpNPlusOneCount();
+        $n1 = $p->nPlusOneCount() + $p->httpNPlusOneCount() + $p->redisLoopCount();
         $cmpSignificant = $p->compileCount > 0 && ($p->compileNs / max(1, $p->durationNs())) >= 0.05;
 
         $items = [];
         $items[] = Ansi::style(Theme::MUTED, Theme::BG).'wall '.Ansi::style($p->wallNs >= 50_000_000 ? Theme::AMBER : Theme::TEXT_BRIGHT, Theme::BG, true).Format::ns($p->wallNs);
-        if ($p->sqlDropped || $p->httpDropped) {
-            $items[] = Ansi::style(Theme::AMBER, Theme::BG, true).self::compactCount($p->sqlDropped + $p->httpDropped).' dropped';
+        if ($p->sqlDropped || $p->httpDropped || $p->redisDropped) {
+            $items[] = Ansi::style(Theme::AMBER, Theme::BG, true).self::compactCount($p->sqlDropped + $p->httpDropped + $p->redisDropped).' dropped';
         }
         if ($p->processes > 1) {
             $items[] = Ansi::style(Theme::MUTED, Theme::BG).$p->processes.' procs';
@@ -198,6 +199,10 @@ final class DashboardRenderer
         if ($p->totalHttp > 0) {
             $items[] = Ansi::style(Theme::MUTED, Theme::BG).'http '.Ansi::style(Theme::HTTP, Theme::BG, true).Format::ns($p->httpWallNs())
                 .Ansi::style(Theme::MUTED, Theme::BG).' ('.self::compactCount($p->totalHttp).')';
+        }
+        if ($p->totalRedis > 0) {
+            $items[] = Ansi::style(Theme::MUTED, Theme::BG).'redis '.Ansi::style(Theme::AMBER, Theme::BG, true).Format::ns($p->totalRedisNs)
+                .Ansi::style(Theme::MUTED, Theme::BG).' ('.self::compactCount($p->totalRedis).')';
         }
         if ($p->sessionNs >= 10_000_000) {
             $items[] = Ansi::style(Theme::MUTED, Theme::BG).'sess '.Ansi::style(Theme::AMBER, Theme::BG, true).Format::ns($p->sessionNs);
@@ -247,9 +252,10 @@ final class DashboardRenderer
     {
         $sqlNs = max(0, $p->totalSqlNs);
         $httpNs = $p->httpWallNs();
+        $redisNs = max(0, $p->totalRedisNs);
         $gcNs = max(0, $p->gcNs);
         $cmpNs = max(0, $p->compileNs);
-        $subTotal = $sqlNs + $httpNs + $gcNs + $cmpNs;
+        $subTotal = $sqlNs + $httpNs + $redisNs + $gcNs + $cmpNs;
         $phpNs = max(0, $p->durationNs() - $subTotal);
         $denom = max(1, $phpNs + $subTotal);
 
@@ -257,6 +263,7 @@ final class DashboardRenderer
             ['ns' => $phpNs, 'rgb' => Theme::BRAND],
             ['ns' => $sqlNs, 'rgb' => Theme::TEAL],
             ['ns' => $httpNs, 'rgb' => Theme::HTTP],
+            ['ns' => $redisNs, 'rgb' => Theme::AMBER],
             ['ns' => $gcNs, 'rgb' => Theme::PURPLE],
             ['ns' => $cmpNs, 'rgb' => Theme::AMBER],
         ];
@@ -910,6 +917,16 @@ final class DashboardRenderer
             }
             $entries[] = ['kind' => 'http', 'group' => $hg];
         }
+        foreach ($p->redisGroups() as $rg) {
+            if ('' !== $query
+                && !str_contains(strtolower($rg->summaryLabel()), $query)
+                && !str_contains(strtolower($rg->caller), $query)
+                && !str_contains(strtolower($rg->tableLocation()), $query)
+            ) {
+                continue;
+            }
+            $entries[] = ['kind' => 'redis', 'group' => $rg];
+        }
 
         $lines = [
             self::renderAnatomyStrip($p, $cols),
@@ -930,16 +947,27 @@ final class DashboardRenderer
             $state->sqlScroll = $state->sqlCursor - $listH + 1;
         }
 
-        $n1 = $p->nPlusOneCount() + $p->httpNPlusOneCount();
+        $n1 = $p->nPlusOneCount() + $p->httpNPlusOneCount() + $p->redisLoopCount();
         $rightStatus = Ansi::style($n1 > 0 ? Theme::RED : Theme::GREEN, Theme::BG, $n1 > 0).self::loopLabel($p, $n1);
 
-        if ($p->totalHttp > 0 && $p->totalSql > 0) {
+        $ioParts = [];
+        if ($p->totalSql > 0) {
+            $ioParts[] = sprintf('%d sql (%s)', $p->totalSql, Format::ns($p->totalSqlNs));
+        }
+        if ($p->totalHttp > 0) {
+            $ioParts[] = sprintf('%d http (%s)', $p->totalHttp, Format::ns($p->httpWallNs()));
+        }
+        if ($p->totalRedis > 0) {
+            $ioParts[] = sprintf('%d redis (%s)', $p->totalRedis, Format::ns($p->totalRedisNs));
+        }
+        if (\count($ioParts) > 1) {
+            $headerTitle = 'I/O · '.implode(' · ', $ioParts);
+        } elseif ($p->totalRedis > 0) {
             $headerTitle = sprintf(
-                'I/O · %d sql (%s) · %d http (%s)',
-                $p->totalSql,
-                Format::ns($p->totalSqlNs),
-                $p->totalHttp,
-                Format::ns($p->httpWallNs()),
+                'Redis · %d groups · %s calls · %s',
+                \count($p->redisGroups()),
+                Format::count($p->totalRedis),
+                Format::ns($p->totalRedisNs),
             );
         } elseif ($p->totalHttp > 0) {
             $headerTitle = sprintf(
@@ -972,10 +1000,10 @@ final class DashboardRenderer
             .($showAvg ? ' '.sprintf('%9s', 'Avg') : '')
             .' '.sprintf('%6s', 'Share')
             .' '.Ansi::pad('Location', $locW)
-            .' '.Ansi::pad($p->totalHttp > 0 ? 'Query / Endpoint' : 'Normalized SQL', $stmtW);
+            .' '.Ansi::pad(($p->totalHttp > 0 || $p->totalRedis > 0) ? 'Query / Operation' : 'Normalized SQL', $stmtW);
 
         if (0 === $count) {
-            $lines[] = '  '.Ansi::style(Theme::MUTED, Theme::BG).('' === $query ? 'No SQL or HTTP calls captured.' : 'No matches.');
+            $lines[] = '  '.Ansi::style(Theme::MUTED, Theme::BG).('' === $query ? 'No SQL, HTTP, or Redis calls captured.' : 'No matches.');
             for ($i = 1; $i < $listH; $i++) {
                 $lines[] = '';
             }
@@ -1010,7 +1038,7 @@ final class DashboardRenderer
                     $avgNs = $g->avgNs();
                     $locStr = $g->tableLocation();
                     $stmtStr = ($g->async ? 'async ' : '').$g->normalizedSql;
-                } else {
+                } elseif ('http' === $entry['kind']) {
                     /** @var HttpGroup $hg */
                     $hg = $entry['group'];
                     [$flag, $flagColor] = match ($hg->severity) {
@@ -1025,6 +1053,24 @@ final class DashboardRenderer
                     $avgNs = $hg->avgNs();
                     $locStr = $hg->tableLocation();
                     $stmtStr = $hg->normalizedUrl;
+                } else {
+                    /** @var RedisGroup $rg */
+                    $rg = $entry['group'];
+                    [$flag, $flagColor] = match (true) {
+                        RedisGroup::SEVERITY_LOOP === $rg->severity => ['LOOP', Theme::RED],
+                        RedisGroup::SEVERITY_FAIL === $rg->severity => ['FAIL', Theme::RED],
+                        RedisGroup::SEVERITY_SLOW === $rg->severity => ['SLOW', Theme::AMBER],
+                        'pipeline' === $rg->mode => ['PIPE', Theme::GREEN],
+                        'multi' === $rg->mode => ['MLTI', Theme::PURPLE],
+                        default => ['RDS ', Theme::AMBER],
+                    };
+                    $isHot = RedisGroup::SEVERITY_LOOP === $rg->severity || RedisGroup::SEVERITY_FAIL === $rg->severity;
+                    $locColor = $sel ? Theme::TEXT_BRIGHT : Theme::AMBER;
+                    $cnt = $rg->count;
+                    $totNs = $rg->totalNs;
+                    $avgNs = $rg->avgNs();
+                    $locStr = $rg->tableLocation();
+                    $stmtStr = $rg->summaryLabel();
                 }
 
                 $lines[] = $gutter.' '
@@ -1116,7 +1162,7 @@ final class DashboardRenderer
                     SqlGroup::SEVERITY_N_PLUS_ONE === $g->severity ? Theme::HOT_LINE_BG : Theme::HOT_LINE_AMBER_BG,
                 ),
             );
-        } else {
+        } elseif ('http' === $selected['kind']) {
             /** @var HttpGroup $hg */
             $hg = $selected['group'];
             $locTag = $hg->tableLocation();
@@ -1159,6 +1205,64 @@ final class DashboardRenderer
                     HttpGroup::SEVERITY_N_PLUS_ONE === $hg->severity ? Theme::HOT_LINE_BG : Theme::HOT_LINE_AMBER_BG,
                 ),
             );
+        } else {
+            /** @var RedisGroup $rg */
+            $rg = $selected['group'];
+            $locTag = $rg->tableLocation();
+            $pattern = match (true) {
+                RedisGroup::SEVERITY_LOOP === $rg->severity => sprintf('direct Redis loop (%dx)', $rg->count),
+                $rg->discarded => 'discarded batch',
+                $rg->failed => 'failed execution',
+                RedisGroup::SEVERITY_SLOW === $rg->severity => 'slow Redis (>10ms)',
+                'pipeline' === $rg->mode => 'pipelined batch',
+                'multi' === $rg->mode => 'MULTI/EXEC transaction',
+                default => 'direct command',
+            };
+
+            $title = 'Redis · '.$rg->mode;
+            $detailRows = [
+                UiBox::sectionHeader($title, $leftW, Format::truncate($locTag, max(8, $leftW - Format::strLen($title) - 4)), Theme::TEXT_BRIGHT),
+            ];
+            $detailRows = array_merge($detailRows, self::renderMetricGrid([
+                ['Calls', Format::count($rg->count).'x ('.Format::count($rg->totalCmds).' cmds)'],
+                ['Client', Format::ns($rg->totalNs).' ('.Format::pct($rg->totalNs, $duration).')'],
+                ['Keys', Format::count($rg->totalKeys)],
+                ['Avg / Max', Format::ns($rg->avgNs()).' / '.Format::ns($rg->maxNs)],
+            ], $leftW, $compactBottom));
+            $detailRows[] = Ansi::style(Theme::MUTED, Theme::BG).'Caller   '
+                .Ansi::style(Theme::AMBER, Theme::BG, true).Format::truncate($rg->displayCaller(), max(10, $leftW - 9));
+            $detailRows[] = Ansi::style(Theme::MUTED, Theme::BG).'Pattern  '
+                .Ansi::style(RedisGroup::SEVERITY_LOOP === $rg->severity || RedisGroup::SEVERITY_FAIL === $rg->severity ? Theme::RED : Theme::TEXT, Theme::BG).Format::truncate($pattern, max(10, $leftW - 9));
+            $dtorNote = $p->redisGroupDtorSummary($rg);
+            if (null !== $dtorNote) {
+                $dtorW = max(10, $leftW - 9);
+                $dtorLines = Ansi::wrapText($dtorNote, $dtorW, $compactBottom ? 1 : 2);
+                foreach ($dtorLines as $idx => $dl) {
+                    $prefix = 0 === $idx ? 'Destruct ' : '         ';
+                    $detailRows[] = Ansi::style(Theme::MUTED, Theme::BG).$prefix
+                        .Ansi::style(Theme::AMBER, Theme::BG).Format::truncate($dl, $dtorW);
+                }
+            }
+
+            if (!$compactBottom && \count($detailRows) + 3 <= $bottomH) {
+                $detailRows[] = '';
+            }
+            $opBudget = max(1, $bottomH - \count($detailRows) - 1);
+            $detailRows[] = UiBox::sectionHeader('Operation', $leftW);
+            foreach (Ansi::wrapText($rg->summaryLabel(), $leftW, $opBudget) as $opLine) {
+                $detailRows[] = Ansi::style(Theme::AMBER, Theme::BG).$opLine;
+            }
+
+            $srcRows = array_merge(
+                [UiBox::sectionHeader('Source', $rightW, $locTag)],
+                self::renderSourceBlock(
+                    $rg->file,
+                    $rg->line,
+                    $rightW,
+                    max(1, $bottomH - 1),
+                    RedisGroup::SEVERITY_LOOP === $rg->severity || RedisGroup::SEVERITY_FAIL === $rg->severity ? Theme::HOT_LINE_BG : Theme::HOT_LINE_AMBER_BG,
+                ),
+            );
         }
 
         return array_merge($lines, UiBox::vsplit($detailRows, $leftW, $srcRows, $rightW, $bottomH));
@@ -1178,8 +1282,8 @@ final class DashboardRenderer
         $a = $diff->after;
         $speedup = $diff->wallSpeedup();
         $faster = $a->wallNs < $b->wallNs;
-        $bN1 = $b->nPlusOneCount() + $b->httpNPlusOneCount();
-        $aN1 = $a->nPlusOneCount() + $a->httpNPlusOneCount();
+        $bN1 = $b->nPlusOneCount() + $b->httpNPlusOneCount() + $b->redisLoopCount();
+        $aN1 = $a->nPlusOneCount() + $a->httpNPlusOneCount() + $a->redisLoopCount();
 
         $wallColor = $a->wallNs === $b->wallNs ? Theme::TEXT : ($faster ? Theme::GREEN : Theme::RED);
         $speedStr = match (true) {
@@ -1239,6 +1343,10 @@ final class DashboardRenderer
         if ($b->totalHttp > 0 || $a->totalHttp > 0) {
             $metrics[] = ['HTTP Calls', $b->totalHttp, $a->totalHttp, Format::count($b->totalHttp), Format::count($a->totalHttp)];
             $metrics[] = ['HTTP Time', $b->httpWallNs(), $a->httpWallNs(), Format::ns($b->httpWallNs()), Format::ns($a->httpWallNs())];
+        }
+        if ($b->totalRedis > 0 || $a->totalRedis > 0) {
+            $metrics[] = ['Redis Calls', $b->totalRedis, $a->totalRedis, Format::count($b->totalRedis), Format::count($a->totalRedis)];
+            $metrics[] = ['Redis Time', $b->totalRedisNs, $a->totalRedisNs, Format::ns($b->totalRedisNs), Format::ns($a->totalRedisNs)];
         }
 
         foreach ($metrics as [$label, $bv, $av, $bStr, $aStr]) {
@@ -1608,7 +1716,7 @@ final class DashboardRenderer
             Diagnostic::KIND_N_PLUS_ONE, Diagnostic::KIND_SQL_DUP, Diagnostic::KIND_TX_HTTP => Theme::RED,
             Diagnostic::KIND_SQL_SLOW => Theme::TEAL,
             Diagnostic::KIND_HTTP, Diagnostic::KIND_HTTP_SEQ => Theme::HTTP,
-            Diagnostic::KIND_SESSION, Diagnostic::KIND_COMPILE => Theme::AMBER,
+            Diagnostic::KIND_REDIS, Diagnostic::KIND_SESSION, Diagnostic::KIND_COMPILE => Theme::AMBER,
             Diagnostic::KIND_GC, Diagnostic::KIND_MEMORY => Theme::PURPLE,
             default => Theme::BRAND,
         };
@@ -1665,7 +1773,7 @@ final class DashboardRenderer
 
     private static function loopLabel(Profile $p, int $count): string
     {
-        return $count.' '.($p->totalHttp > 0 ? (1 === $count ? 'loop' : 'loops') : 'N+1');
+        return $count.' '.(($p->totalHttp > 0 || $p->totalRedis > 0) ? (1 === $count ? 'loop' : 'loops') : 'N+1');
     }
 
     private static function compactBytes(int $b): string

@@ -12,6 +12,7 @@ final readonly class Diagnostic
     public const KIND_HTTP = 'http';
     public const KIND_HTTP_SEQ = 'http_seq';
     public const KIND_TX_HTTP = 'tx_http';
+    public const KIND_REDIS = 'redis';
     public const KIND_SESSION = 'session';
     public const KIND_GC = 'gc';
     public const KIND_COMPILE = 'compile';
@@ -39,6 +40,7 @@ final readonly class Diagnostic
         public ?int $funcId = null,
         public ?int $httpGroupIndex = null,
         public array $endpoints = [],
+        public ?int $redisGroupIndex = null,
     ) {}
 
     public function shortLocation(): string
