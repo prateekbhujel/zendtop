@@ -22,14 +22,23 @@ final class QueryNormalizer
 
     private const COMMENT = '/\*(?!\!)[\s\S]*?(?:\*/|\z)|--[^\r\n]*';
 
+    private const MAX_ANALYSIS_CACHE = 4096;
+
+    /** @var array<string, string> */
+    private static array $normalizePatterns = [];
+
     public static function normalize(string $sql, string $driver = ''): string
     {
         // Double quotes can enclose values on MySQL and SQLite. Keep SQLite table
         // names for grouping and write diffs, but suppress ambiguous expressions.
-        $quoted = 'sqlite' === $driver ? self::SQLITE_QUOTED : self::QUOTED;
-        $table = 'pgsql' !== $driver ? '(?i:\b(?<keyword>FROM|JOIN|INTO|UPDATE|TABLE))\s+("[a-zA-Z_]\w*")|' : '';
-        $comment = 'pgsql' !== $driver && 'sqlite' !== $driver ? '#[^\r\n]*|' : '';
-        $pattern = '~'.$table.$quoted.'|'.$comment.self::COMMENT.'|\b0[xX][0-9a-fA-F]+\b|(?<![$?])\b\d+(?:\.\d+)?(?:[eE][+-]?\d+)?\b|\s+~';
+        $driverKey = 'sqlite' === $driver || 'pgsql' === $driver ? $driver : '';
+        if (!isset(self::$normalizePatterns[$driverKey])) {
+            $quoted = 'sqlite' === $driverKey ? self::SQLITE_QUOTED : self::QUOTED;
+            $table = 'pgsql' !== $driverKey ? '(?i:\b(?<keyword>FROM|JOIN|INTO|UPDATE|TABLE))\s+("[a-zA-Z_]\w*")|' : '';
+            $comment = 'pgsql' !== $driverKey && 'sqlite' !== $driverKey ? '#[^\r\n]*|' : '';
+            self::$normalizePatterns[$driverKey] = '~'.$table.$quoted.'|'.$comment.self::COMMENT.'|\b0[xX][0-9a-fA-F]+\b|(?<![$?])\b\d+(?:\.\d+)?(?:[eE][+-]?\d+)?\b|\s+~';
+        }
+        $pattern = self::$normalizePatterns[$driverKey];
 
         $s = preg_replace_callback($pattern, static function (array $m) use ($driver): string {
             $tok = $m[0];
@@ -83,10 +92,29 @@ final class QueryNormalizer
     {
         /** @var array<string, array{normalized: string, sample: string, caller: string, file: string, line: int, driver: string, async: bool, count: int, totalNs: int, maxNs: int, totalAlloc: int, perProc: array<int, array{count: int, sample: string, identical: bool}>, nodeNs: array<int, int>}> $buckets */
         $buckets = [];
+        /** @var array<string, string> $normCache */
+        $normCache = [];
+        /** @var array<string, string> $collapsedCache */
+        $collapsedCache = [];
+        $collapsePattern = '~(?:'.self::QUOTED.')(*SKIP)(*F)|\s+~';
 
         foreach ($events as $ev) {
-            $norm = self::normalize($ev->sql, $ev->driver);
-            $rawCollapsed = trim(preg_replace('~(?:'.self::QUOTED.')(*SKIP)(*F)|\s+~', ' ', $ev->sql) ?? $ev->sql);
+            $normKey = $ev->driver."\0".$ev->sql;
+            $norm = $normCache[$normKey] ?? null;
+            if (null === $norm) {
+                $norm = self::normalize($ev->sql, $ev->driver);
+                if (\count($normCache) < self::MAX_ANALYSIS_CACHE) {
+                    $normCache[$normKey] = $norm;
+                }
+            }
+
+            $rawCollapsed = $collapsedCache[$ev->sql] ?? null;
+            if (null === $rawCollapsed) {
+                $rawCollapsed = trim(preg_replace($collapsePattern, ' ', $ev->sql) ?? $ev->sql);
+                if (\count($collapsedCache) < self::MAX_ANALYSIS_CACHE) {
+                    $collapsedCache[$ev->sql] = $rawCollapsed;
+                }
+            }
             $key = $ev->driver."\0".($ev->async ? '1' : '0')."\0".$norm."\0".$ev->caller."\0".$ev->file."\0".$ev->line;
 
             if (!isset($buckets[$key])) {

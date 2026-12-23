@@ -19,16 +19,29 @@ final class HtmlFlamegraphExporter
     {
         // Emit flat nodes (constant JSON depth = 3) so arbitrarily deep recursion (300+ / 5000+)
         // never hits PHP's json_encode depth limit or PHP/JS call-stack recursion limits.
+        $funcMeta = [];
         $nodes = [];
         foreach ($profile->nodes as $n) {
+            $fid = $n->funcId;
+            if (!isset($funcMeta[$fid])) {
+                $f = $n->func;
+                $funcMeta[$fid] = [
+                    'name' => Format::cleanFuncName($f->name),
+                    'short' => Format::shortName($f->name, 42),
+                    'loc' => $f->shortLocation(),
+                    'internal' => $f->internal,
+                    'vendor' => $f->isVendorOrCore(),
+                ];
+            }
+            $fm = $funcMeta[$fid];
             $nodes[] = [
                 'id' => $n->id,
                 'parent' => $n->parentId,
-                'name' => Format::cleanFuncName($n->func->name),
-                'short' => Format::shortName($n->func->name, 42),
-                'loc' => $n->func->shortLocation(),
-                'internal' => $n->func->internal,
-                'vendor' => $n->func->isVendorOrCore(),
+                'name' => $fm['name'],
+                'short' => $fm['short'],
+                'loc' => $fm['loc'],
+                'internal' => $fm['internal'],
+                'vendor' => $fm['vendor'],
                 'calls' => $n->calls,
                 'selfNs' => $n->selfNs,
                 'inclNs' => $n->inclNs,
@@ -88,19 +101,53 @@ final class HtmlFlamegraphExporter
         }
 
         // Older captures have no offsets. Only format rows the viewer can display.
-        $events = array_filter(
-            [...$profile->sqlEvents, ...$profile->httpEvents],
-            static fn (SqlEvent|HttpEvent $event): bool => null !== $event->startNs,
-        );
-        usort($events, static fn ($a, $b): int => ($a->startNs <=> $b->startNs) ?: ($b->ns <=> $a->ns));
+        $events = [];
+        $startKeys = [];
+        $negDurKeys = [];
+        $orderKeys = [];
+        $order = 0;
+        foreach ($profile->sqlEvents as $ev) {
+            if (null === $ev->startNs) {
+                continue;
+            }
+            $events[] = $ev;
+            $startKeys[] = $ev->startNs;
+            $negDurKeys[] = -$ev->ns;
+            $orderKeys[] = $order++;
+        }
+        foreach ($profile->httpEvents as $ev) {
+            if (null === $ev->startNs) {
+                continue;
+            }
+            $events[] = $ev;
+            $startKeys[] = $ev->startNs;
+            $negDurKeys[] = -$ev->ns;
+            $orderKeys[] = $order++;
+        }
+        if (\count($events) > 1) {
+            array_multisort(
+                $startKeys, \SORT_ASC, \SORT_NUMERIC,
+                $negDurKeys, \SORT_ASC, \SORT_NUMERIC,
+                $orderKeys, \SORT_ASC, \SORT_NUMERIC,
+                $events,
+            );
+        }
+
         $timeline = [];
+        $sqlNormCache = [];
         foreach (\array_slice($events, 0, self::MAX_WATERFALL_EVENTS) as $ev) {
+            if ($ev instanceof SqlEvent) {
+                $nk = $ev->driver."\0".$ev->sql;
+                $label = $sqlNormCache[$nk] ??= QueryNormalizer::normalize($ev->sql, $ev->driver);
+            } else {
+                $label = $ev->url;
+            }
             $timeline[] = [
                 'kind' => $ev instanceof SqlEvent ? 'sql' : 'http',
                 'inPdoTx' => $ev instanceof HttpEvent && $ev->inPdoTx,
                 'startNs' => max(0, $ev->startNs),
                 'ns' => max(0, $ev->ns),
-                'label' => $ev instanceof SqlEvent ? QueryNormalizer::normalize($ev->sql, $ev->driver) : $ev->url,
+                'label' => $label,
                 'loc' => '' !== $ev->file ? basename($ev->file).($ev->line > 0 ? ':'.$ev->line : '') : Format::cleanFuncName($ev->caller),
             ];
         }

@@ -171,6 +171,11 @@ final class Application
                 $inCmd = true;
                 continue;
             }
+            if ('-h' === $a || '--help' === $a) {
+                fwrite(\STDOUT, "Usage: zendtop run [-o saved.ztp] [--summary] [--html=flame.html] [--tab=overview|flame|sql] [--internals=fn*] [--all-internals] [--] <script.php | php ...>\n");
+
+                return 0;
+            }
             if ('-o' === $a || '--out' === $a) {
                 $outPath = $args[++$i] ?? null;
                 continue;
@@ -374,6 +379,11 @@ final class Application
 
         for ($i = 0, $n = \count($args); $i < $n; $i++) {
             $a = $args[$i];
+            if ('-h' === $a || '--help' === $a) {
+                fwrite(\STDOUT, "Usage: zendtop serve [--host=127.0.0.1] [--port=8000] [--docroot=public] [--internals=fn*] [--all-internals] [router.php]\n");
+
+                return 0;
+            }
             if ('--host' === $a) {
                 $host = $args[++$i] ?? $host;
             } elseif (str_starts_with($a, '--host=')) {
@@ -596,6 +606,13 @@ final class Application
     /** @param list<string> $args */
     private function cmdWatch(array $args): int
     {
+        foreach ($args as $a) {
+            if ('-h' === $a || '--help' === $a) {
+                fwrite(\STDOUT, "Usage: zendtop watch [dir...]\n");
+
+                return 0;
+            }
+        }
         $dirs = array_values(array_filter($args, static fn (string $a): bool => '' !== $a && !str_starts_with($a, '-')));
         if ([] === $dirs) {
             $dirs = [sys_get_temp_dir().'/zendtop-watch'];
@@ -638,6 +655,11 @@ final class Application
         $initialTab = null;
 
         foreach ($args as $a) {
+            if ('-h' === $a || '--help' === $a) {
+                fwrite(\STDOUT, "Usage: zendtop view <profile.ztp> [--tab=overview|flame|sql] [--summary]\n");
+
+                return 0;
+            }
             if ('--summary' === $a) {
                 $summaryOnly = true;
             } elseif (str_starts_with($a, '--tab=')) {
@@ -679,6 +701,11 @@ final class Application
         $markdown = false;
         $files = [];
         foreach ($args as $a) {
+            if ('-h' === $a || '--help' === $a) {
+                fwrite(\STDOUT, "Usage: zendtop diff <before.ztp> <after.ztp> [--markdown]\n");
+
+                return 0;
+            }
             if ('--markdown' === $a || '--md' === $a) {
                 $markdown = true;
             } else {
@@ -1011,6 +1038,11 @@ TEXT;
         $out = null;
         for ($i = 0, $n = \count($args); $i < $n; $i++) {
             $a = $args[$i];
+            if ('-h' === $a || '--help' === $a) {
+                fwrite(\STDOUT, "Usage: zendtop html <profile.ztp> [-o flamegraph.html]\n");
+
+                return 0;
+            }
             if ('-o' === $a || '--out' === $a) {
                 $out = $args[++$i] ?? '';
             } elseif (str_starts_with($a, '--out=')) {
@@ -1063,6 +1095,11 @@ TEXT;
             if ('--' === $a) {
                 $inCmd = true;
                 continue;
+            }
+            if ('-h' === $a || '--help' === $a) {
+                fwrite(\STDOUT, "Usage: zendtop bench [--runs=5] -- php <script.php>\n");
+
+                return 0;
             }
             if (str_starts_with($a, '--runs=')) {
                 $runs = max(1, (int) substr($a, 7));
