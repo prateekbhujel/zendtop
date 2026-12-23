@@ -712,4 +712,47 @@ PHP,
         $remaining = glob($ringDir.'/*.ztp') ?: [];
         $this->assertCount(2, $remaining);
     }
+
+    public function testUserFastPathHandlesLoopsExceptionsAndExactTreeMath(): void
+    {
+        $out = $this->tmpDir().'/user_fast_path.ztp';
+        [$rc, $stdout, $stderr] = self::runShell([
+            PHP_BINARY, '-d', 'extension='.self::extPath(), '-r', <<<'PHP'
+function leafA(int $n): int { return $n + 1; }
+function leafB(int $n): int {
+    if ($n === 3) {
+        throw new RuntimeException('boom');
+    }
+    return leafA($n) * 2;
+}
+function runner(): int {
+    $sum = 0;
+    for ($i = 0; $i < 50; ++$i) {
+        $sum += leafA($i);
+    }
+    for ($i = 0; $i < 5; ++$i) {
+        try {
+            $sum += leafB($i);
+        } catch (RuntimeException) {
+            $sum += 1000;
+        }
+    }
+    return $sum;
+}
+echo runner();
+PHP,
+        ], ['ZENDTOP_OUT' => $out]);
+        $this->assertSame(0, $rc, $stderr);
+        $this->assertSame('2297', $stdout);
+
+        $profile = ProfileLoader::loadFile($out);
+        $calls = array_column($profile->funcs, 'calls', 'name');
+        $this->assertSame(1, $calls['runner']);
+        $this->assertSame(5, $calls['leafB']);
+        $this->assertSame(54, $calls['leafA']);
+        foreach ($profile->nodes as $node) {
+            $this->assertSame($node->selfNs + array_sum(array_column($node->children, 'inclNs')), $node->inclNs);
+            $this->assertSame($node->selfNetAlloc + array_sum(array_column($node->children, 'inclNetAlloc')), $node->inclNetAlloc);
+        }
+    }
 }

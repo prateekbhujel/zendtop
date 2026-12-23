@@ -58,21 +58,31 @@
 
 #ifdef __APPLE__
 static mach_timebase_info_data_t zt_timebase;
+static uint8_t zt_timebase_mode = 0; /* 1: 1:1 (Intel), 2: 125/3 (Apple Silicon), 0: general */
 
 static inline uint64_t zt_now_ns(void) {
     uint64_t t = mach_absolute_time();
-    if (zt_timebase.numer == zt_timebase.denom) {
+    if (EXPECTED(zt_timebase_mode == 2)) {
+        /* 125/3 = 41 + 2/3; avoids a 128-bit __udivti3 call on Apple Silicon. */
+        return t * 41ULL + (t * 2ULL) / 3ULL;
+    }
+    if (EXPECTED(zt_timebase_mode == 1)) {
         return t;
     }
     return (uint64_t)((__uint128_t)t * zt_timebase.numer / zt_timebase.denom);
 }
 #elif defined(PHP_WIN32)
 static LARGE_INTEGER zt_qpc_freq;
+static double zt_qpc_scale = 0.0;
+static bool zt_qpc_10mhz = false;
 
 static inline uint64_t zt_now_ns(void) {
     LARGE_INTEGER now;
     QueryPerformanceCounter(&now);
-    return (uint64_t)((double)now.QuadPart * (1000000000.0 / (double)zt_qpc_freq.QuadPart));
+    if (EXPECTED(zt_qpc_10mhz)) {
+        return (uint64_t)now.QuadPart * 100ULL;
+    }
+    return (uint64_t)((double)now.QuadPart * zt_qpc_scale);
 }
 #else
 static inline uint64_t zt_now_ns(void) {
@@ -215,6 +225,8 @@ typedef struct {
     zend_execute_data *ex;
     uint32_t func_id;
     uint32_t node_id;
+    uint32_t last_child_func_id;
+    uint32_t last_child_node_id;
     uint64_t start_ns;
     uint64_t child_ns;
     uint64_t paused_at_entry;
@@ -396,6 +408,8 @@ ZEND_BEGIN_MODULE_GLOBALS(zendtop)
     zt_func_slot_t *func_map;
     uint32_t func_map_cap;
     uint32_t func_map_used;
+    const zend_function *last_stable_func;
+    uint32_t last_stable_func_id;
 
     zt_id_slot_t *id_map;
     uint32_t id_map_cap;
@@ -821,6 +835,10 @@ static void zt_func_map_grow(void) {
 }
 
 static inline bool zt_func_map_lookup(const zend_function *func, uint32_t *out_id) {
+    if (EXPECTED(ZTG(last_stable_func) == func)) {
+        *out_id = ZTG(last_stable_func_id);
+        return true;
+    }
     if (UNEXPECTED(!ZTG(func_map_cap))) return false;
     uintptr_t ptr = (uintptr_t)func;
     uint32_t mask = ZTG(func_map_cap) - 1;
@@ -830,6 +848,8 @@ static inline bool zt_func_map_lookup(const zend_function *func, uint32_t *out_i
         if (map[idx].func_ptr == ptr) {
             zt_func_slot_t *slot = &map[idx];
             if (EXPECTED(slot->is_stable_ptr && zt_has_stable_ptr(func))) {
+                ZTG(last_stable_func) = func;
+                ZTG(last_stable_func_id) = slot->func_id;
                 *out_id = slot->func_id;
                 return true;
             }
@@ -1157,7 +1177,7 @@ static zt_stack_t *zt_find_or_create_stack(zend_fiber_context *fiber) {
     return st;
 }
 
-static zt_frame_t *zt_stack_push(zt_stack_t *st) {
+static inline zt_frame_t *zt_stack_push(zt_stack_t *st) {
     if (UNEXPECTED(st->depth >= st->capacity)) {
         uint32_t new_cap = st->capacity ? st->capacity * 2 : 64;
         zt_frame_t *next = (zt_frame_t *)realloc(st->frames, new_cap * sizeof(zt_frame_t));
@@ -1712,22 +1732,33 @@ static bool zt_push_frame(uint32_t func_id, void *marker, bool is_gen_resume) {
     }
     int32_t parent_node_id = -1;
     bool parent_dropped = false;
+    zt_frame_t *parent = NULL;
+    uint32_t node_id = UINT32_MAX;
+    bool hit_child_cache = false;
     if (st->depth > 0) {
-        zt_frame_t *parent = &st->frames[st->depth - 1];
+        parent = &st->frames[st->depth - 1];
         zt_account_memory(parent, mem);
         if (parent->node_id == UINT32_MAX) {
             parent_dropped = true;
+        } else if (parent->last_child_func_id == func_id) {
+            node_id = parent->last_child_node_id;
+            hit_child_cache = true;
         } else {
             parent_node_id = (int32_t)parent->node_id;
         }
     }
 
-    uint32_t node_id;
-    if (UNEXPECTED(parent_dropped)) {
-        ZTG(nodes_dropped)++;
-        node_id = UINT32_MAX;
-    } else {
-        node_id = zt_trie_get_or_create(parent_node_id, func_id);
+    if (!hit_child_cache) {
+        if (UNEXPECTED(parent_dropped)) {
+            ZTG(nodes_dropped)++;
+            node_id = UINT32_MAX;
+        } else {
+            node_id = zt_trie_get_or_create(parent_node_id, func_id);
+            if (parent && EXPECTED(node_id != UINT32_MAX)) {
+                parent->last_child_func_id = func_id;
+                parent->last_child_node_id = node_id;
+            }
+        }
     }
     if (UNEXPECTED(node_id == UINT32_MAX)) {
         zt_func_t *f = &ZTG(funcs)[func_id];
@@ -1747,6 +1778,8 @@ static bool zt_push_frame(uint32_t func_id, void *marker, bool is_gen_resume) {
     frame->ex = (zend_execute_data *)marker;
     frame->func_id = func_id;
     frame->node_id = node_id;
+    frame->last_child_func_id = UINT32_MAX;
+    frame->last_child_node_id = UINT32_MAX;
     frame->start_ns = zt_now_ns();
     frame->child_ns = 0;
     frame->paused_at_entry = st->paused_ns;
@@ -3009,6 +3042,147 @@ static void zt_handle_sql(
 
 /* ---- Observer callbacks ---- */
 
+static void zendtop_user_fcall_begin(zend_execute_data *execute_data) {
+    if (UNEXPECTED(!ZTG(active) || ZTG(reading_curl_info))) {
+        return;
+    }
+
+    zend_function *func = execute_data->func;
+    uint32_t func_id;
+    if (EXPECTED(ZTG(last_stable_func) == func)) {
+        func_id = ZTG(last_stable_func_id);
+    } else if (UNEXPECTED(!zt_func_map_lookup(func, &func_id))) {
+        func_id = zt_register_func(func);
+        if (UNEXPECTED(func_id == UINT32_MAX)) {
+            return;
+        }
+    }
+
+    zt_stack_t *st = ZTG(current_stack);
+    if (UNEXPECTED(!st)) {
+        st = zt_find_or_create_stack(EG(current_fiber_context));
+        ZTG(current_stack) = st;
+        if (UNEXPECTED(!st)) {
+            return;
+        }
+    }
+
+    size_t mem = zend_memory_usage(0);
+    if (mem > ZTG(session_peak_mem)) {
+        ZTG(session_peak_mem) = mem;
+    }
+
+    uint32_t node_id;
+    if (EXPECTED(st->depth > 0)) {
+        zt_frame_t *parent = &st->frames[st->depth - 1];
+        zt_account_memory(parent, mem);
+        if (UNEXPECTED(parent->node_id == UINT32_MAX)) {
+            ZTG(nodes_dropped)++;
+            return;
+        }
+        if (EXPECTED(parent->last_child_func_id == func_id)) {
+            node_id = parent->last_child_node_id;
+        } else {
+            node_id = zt_trie_get_or_create((int32_t)parent->node_id, func_id);
+            if (UNEXPECTED(node_id == UINT32_MAX)) {
+                return;
+            }
+            parent->last_child_func_id = func_id;
+            parent->last_child_node_id = node_id;
+        }
+    } else {
+        node_id = zt_trie_get_or_create(-1, func_id);
+        if (UNEXPECTED(node_id == UINT32_MAX)) {
+            return;
+        }
+    }
+
+    zt_frame_t *frame = zt_stack_push(st);
+    if (UNEXPECTED(!frame)) {
+        return;
+    }
+
+    frame->ex = execute_data;
+    frame->func_id = func_id;
+    frame->node_id = node_id;
+    frame->last_child_func_id = UINT32_MAX;
+    frame->last_child_node_id = UINT32_MAX;
+    frame->start_ns = zt_now_ns();
+    frame->child_ns = 0;
+    frame->paused_at_entry = st->paused_ns;
+    frame->child_alloc = 0;
+    frame->self_alloc_acc = 0;
+    frame->child_net_alloc = 0;
+    frame->self_net_acc = 0;
+    frame->last_mem = mem;
+    frame->is_gen_resume = false;
+    frame->in_pdo_tx = false;
+    ZTG(total_calls)++;
+}
+
+static void zendtop_user_fcall_end(zend_execute_data *execute_data, zval *retval) {
+    (void)retval;
+    if (UNEXPECTED(!ZTG(active) || ZTG(reading_curl_info))) {
+        return;
+    }
+
+    zt_stack_t *st = ZTG(current_stack);
+    if (UNEXPECTED(!st || st->depth == 0)) {
+        return;
+    }
+
+    uint32_t top = st->depth - 1;
+    if (EXPECTED(st->frames[top].ex == execute_data)) {
+        uint64_t end_ns = zt_now_ns();
+        size_t end_mem = zend_memory_usage(0);
+        if (end_mem > ZTG(session_peak_mem)) {
+            ZTG(session_peak_mem) = end_mem;
+        }
+
+        st->depth = top;
+        zt_frame_t *frame = &st->frames[top];
+        uint64_t paused = st->paused_ns - frame->paused_at_entry;
+        uint64_t start = frame->start_ns + paused;
+        uint64_t elapsed = end_ns >= start ? end_ns - start : 0;
+        uint64_t self_ns = elapsed >= frame->child_ns ? elapsed - frame->child_ns : 0;
+        zt_account_memory(frame, end_mem);
+        uint64_t incl_alloc = frame->self_alloc_acc + frame->child_alloc;
+        int64_t incl_net = frame->self_net_acc + frame->child_net_alloc;
+
+        zt_node_t *node = &ZTG(nodes)[frame->node_id];
+        node->calls++;
+        node->self_ns += self_ns;
+        node->incl_ns += elapsed;
+        node->self_alloc += frame->self_alloc_acc;
+        node->incl_alloc += incl_alloc;
+        node->self_net_alloc += frame->self_net_acc;
+        node->incl_net_alloc += incl_net;
+
+        zt_func_t *f = &ZTG(funcs)[frame->func_id];
+        f->calls++;
+        f->self_ns += self_ns;
+        f->self_alloc += frame->self_alloc_acc;
+        f->self_net_alloc += frame->self_net_acc;
+        if (!node->recursive) {
+            f->incl_ns += elapsed;
+            f->incl_alloc += incl_alloc;
+            f->incl_net_alloc += incl_net;
+        }
+
+        if (top > 0) {
+            zt_frame_t *parent = &st->frames[top - 1];
+            parent->child_ns += elapsed;
+            parent->child_alloc += incl_alloc;
+            parent->child_net_alloc += incl_net;
+            parent->last_mem = end_mem;
+        }
+        return;
+    }
+
+    uint64_t elapsed;
+    zt_finish_frame(execute_data, &elapsed);
+}
+
 static void zendtop_fcall_begin(zend_execute_data *execute_data) {
     if (UNEXPECTED(!ZTG(active) || ZTG(reading_curl_info))) {
         return;
@@ -3100,6 +3274,11 @@ static zend_observer_fcall_handlers zendtop_fcall_init(zend_execute_data *execut
     if (ZTG(active) && !ZTG(reading_curl_info) && UNEXPECTED(zt_register_func(func) == UINT32_MAX)) {
         return handlers;
     }
+    if (ZEND_USER_CODE(func->type) && !(func->common.fn_flags & ZEND_ACC_GENERATOR)) {
+        handlers.begin = zendtop_user_fcall_begin;
+        handlers.end = zendtop_user_fcall_end;
+        return handlers;
+    }
     handlers.begin = zendtop_fcall_begin;
     handlers.end = zendtop_fcall_end;
     if (ZTG(worker_armed) && func->type == ZEND_INTERNAL_FUNCTION) {
@@ -3178,6 +3357,21 @@ static void zt_json_write_escaped_len(FILE *fp, const char *s, size_t len) {
         const unsigned char *p = (const unsigned char *)s;
         size_t i = 0;
         while (i < len) {
+            size_t run_start = i;
+            while (i < len) {
+                unsigned char c = p[i];
+                if (c < 0x20 || c >= 0x7f || c == '"' || c == '\\') {
+                    break;
+                }
+                i++;
+            }
+            if (i > run_start) {
+                fwrite(p + run_start, 1, i - run_start, fp);
+                if (i >= len) {
+                    break;
+                }
+            }
+
             unsigned char c = p[i];
             if (c < 0x80) {
                 switch (c) {
@@ -3189,11 +3383,7 @@ static void zt_json_write_escaped_len(FILE *fp, const char *s, size_t len) {
                     case '\r': fputs("\\r", fp); break;
                     case '\t': fputs("\\t", fp); break;
                     default:
-                        if (c < 0x20 || c == 0x7f) {
-                            fprintf(fp, "\\u%04x", c);
-                        } else {
-                            fputc(c, fp);
-                        }
+                        fprintf(fp, "\\u%04x", c);
                         break;
                 }
                 i++;
@@ -3430,6 +3620,10 @@ static bool zt_flush_profile(void) {
         php_log_err("zendtop: cannot open profile output. Check the directory and permissions.");
         return false;
     }
+    char *io_buf = (char *)malloc(65536);
+    if (io_buf) {
+        setvbuf(fp, io_buf, _IOFBF, 65536);
+    }
 
     size_t peak_mem;
     if (ZTG(programmatic)) {
@@ -3652,6 +3846,7 @@ static bool zt_flush_profile(void) {
     if (fclose(fp) != 0) {
         write_ok = false;
     }
+    free(io_buf);
     free(env_script);
     free(env_uri);
 
@@ -3684,6 +3879,8 @@ static void zt_cleanup_session(void) {
     ZTG(func_map) = NULL;
     ZTG(func_map_cap) = 0;
     ZTG(func_map_used) = 0;
+    ZTG(last_stable_func) = NULL;
+    ZTG(last_stable_func_id) = UINT32_MAX;
 
     free(ZTG(id_map));
     ZTG(id_map) = NULL;
@@ -3968,6 +4165,8 @@ static bool zt_start_session(
     ZTG(gc_func_id) = UINT32_MAX;
     ZTG(compile_func_id) = UINT32_MAX;
     ZTG(curlopt_url) = 0;
+    ZTG(last_stable_func) = NULL;
+    ZTG(last_stable_func_id) = UINT32_MAX;
     ZTG(current_stack) = NULL;
     ZTG(programmatic) = programmatic;
     if (has_ini_scope) {
@@ -4186,8 +4385,17 @@ static PHP_MINIT_FUNCTION(zendtop) {
     /* Initialize shared clock settings once, before any ZTS request threads run. */
 #ifdef __APPLE__
     mach_timebase_info(&zt_timebase);
+    if (zt_timebase.numer == zt_timebase.denom) {
+        zt_timebase_mode = 1;
+    } else if (zt_timebase.numer == 125 && zt_timebase.denom == 3) {
+        zt_timebase_mode = 2;
+    } else {
+        zt_timebase_mode = 0;
+    }
 #elif defined(PHP_WIN32)
     QueryPerformanceFrequency(&zt_qpc_freq);
+    zt_qpc_10mhz = (zt_qpc_freq.QuadPart == 10000000LL);
+    zt_qpc_scale = 1000000000.0 / (double)zt_qpc_freq.QuadPart;
 #endif
     REGISTER_INI_ENTRIES();
     zend_observer_fcall_register(zendtop_fcall_init);

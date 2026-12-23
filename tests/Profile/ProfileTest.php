@@ -501,4 +501,46 @@ PHP);
             \ZendTop\Format::shortName('OrderItemRepository::findForOrder', 24),
         );
     }
+
+    public function testHtmlExporterWaterfallTieBreakingAndCachedFuncMeta(): void
+    {
+        $profile = ProfileLoader::fromJson(json_encode([
+            'version' => 1,
+            'meta' => ['php_version' => '8.4.0', 'sapi' => 'cli', 'script' => 'app.php', 'wall_ns' => 10_000_000, 'peak_mem_bytes' => 1024, 'total_calls' => 10],
+            'funcs' => [
+                ['id' => 0, 'name' => '{main}', 'file' => '/app/app.php', 'line' => 1, 'internal' => false, 'calls' => 1, 'self_ns' => 1000, 'incl_ns' => 5000],
+                ['id' => 1, 'name' => 'App\\Repo::load', 'file' => '/app/Repo.php', 'line' => 12, 'internal' => false, 'calls' => 3, 'self_ns' => 4000, 'incl_ns' => 4000],
+            ],
+            'nodes' => [
+                ['id' => 0, 'parent' => -1, 'func' => 0, 'calls' => 1, 'self_ns' => 1000, 'incl_ns' => 5000],
+                ['id' => 1, 'parent' => 0, 'func' => 1, 'calls' => 2, 'self_ns' => 3000, 'incl_ns' => 3000],
+                ['id' => 2, 'parent' => 1, 'func' => 1, 'calls' => 1, 'self_ns' => 1000, 'incl_ns' => 1000],
+            ],
+            'sql' => [
+                ['sql' => 'SELECT * FROM a WHERE id = 1', 'ns' => 100, 'alloc' => 0, 'caller' => 'App\\Repo::load', 'file' => '/app/Repo.php', 'line' => 15, 'start_ns' => 500, 'driver' => 'sqlite'],
+                ['sql' => 'SELECT * FROM b WHERE id = 2', 'ns' => 400, 'alloc' => 0, 'caller' => 'App\\Repo::load', 'file' => '/app/Repo.php', 'line' => 16, 'start_ns' => 500, 'driver' => 'sqlite'],
+                ['sql' => 'SELECT * FROM c WHERE id = 3', 'ns' => 50, 'alloc' => 0, 'caller' => 'App\\Repo::load', 'file' => '/app/Repo.php', 'line' => 17, 'start_ns' => 200, 'driver' => 'sqlite'],
+            ],
+            'http' => [
+                ['url' => 'https://api.example/x', 'ns' => 400, 'alloc' => 0, 'caller' => 'App\\Repo::load', 'file' => '/app/Repo.php', 'line' => 18, 'start_ns' => 500],
+            ],
+        ], \JSON_THROW_ON_ERROR));
+
+        $html = HtmlFlamegraphExporter::export($profile);
+        $this->assertTrue(1 === preg_match('/const DATA = (\{.*?\});/s', $html, $m));
+        $data = json_decode($m[1], true, 512, \JSON_THROW_ON_ERROR);
+
+        $this->assertCount(3, $data['nodes']);
+        $this->assertSame('App\\Repo::load', $data['nodes'][1]['name']);
+        $this->assertSame($data['nodes'][1]['short'], $data['nodes'][2]['short']);
+        $this->assertSame($data['nodes'][1]['loc'], $data['nodes'][2]['loc']);
+
+        // Order: startNs asc (200 first), then ns desc (400 SQL before 400 HTTP by original order), then 100 SQL
+        $this->assertSame([
+            'SELECT * FROM c WHERE id = ?',
+            'SELECT * FROM b WHERE id = ?',
+            'https://api.example/x',
+            'SELECT * FROM a WHERE id = ?',
+        ], array_column($data['timeline'], 'label'));
+    }
 }

@@ -34,12 +34,36 @@ final class ProfileLoader
         }
 
         $meta = $data['meta'] ?? [];
+        if (!\is_array($meta)) {
+            throw new \RuntimeException(sprintf('Invalid profile "%s": meta must be an object.', $sourcePath));
+        }
+
+        $sanitizeCache = [];
+        $sanitize = static function (string $s) use (&$sanitizeCache): string {
+            if (isset($sanitizeCache[$s])) {
+                return $sanitizeCache[$s];
+            }
+            $clean = Format::sanitizeText($s);
+            if (\count($sanitizeCache) < 4096) {
+                $sanitizeCache[$s] = $clean;
+            }
+
+            return $clean;
+        };
+
         $funcs = [];
-        foreach ($data['funcs'] ?? [] as $f) {
+        $rawFuncs = $data['funcs'] ?? [];
+        if (!\is_array($rawFuncs)) {
+            throw new \RuntimeException(sprintf('Invalid profile "%s": funcs must be a list.', $sourcePath));
+        }
+        foreach ($rawFuncs as $f) {
+            if (!\is_array($f) || !isset($f['id'], $f['name'])) {
+                throw new \RuntimeException(sprintf('Invalid profile "%s": func entry is missing required id or name.', $sourcePath));
+            }
             $stat = new FunctionStat(
                 id: (int) $f['id'],
-                name: Format::sanitizeText((string) $f['name']),
-                file: Format::sanitizeText((string) ($f['file'] ?? '')),
+                name: $sanitize((string) $f['name']),
+                file: $sanitize((string) ($f['file'] ?? '')),
                 line: (int) ($f['line'] ?? 0),
                 internal: (bool) ($f['internal'] ?? false),
                 calls: (int) ($f['calls'] ?? 0),
@@ -54,7 +78,14 @@ final class ProfileLoader
         }
 
         $nodes = [];
-        foreach ($data['nodes'] ?? [] as $n) {
+        $rawNodes = $data['nodes'] ?? [];
+        if (!\is_array($rawNodes)) {
+            throw new \RuntimeException(sprintf('Invalid profile "%s": nodes must be a list.', $sourcePath));
+        }
+        foreach ($rawNodes as $n) {
+            if (!\is_array($n) || !isset($n['id'], $n['parent'], $n['func'])) {
+                throw new \RuntimeException(sprintf('Invalid profile "%s": node entry is missing required id, parent, or func.', $sourcePath));
+            }
             $fid = (int) $n['func'];
             $func = $funcs[$fid] ?? new FunctionStat($fid, '{unknown}', '', 0, false, 0, 0, 0, 0, 0);
             $node = new CallNode(
@@ -84,16 +115,23 @@ final class ProfileLoader
 
         $processes = max(1, (int) ($meta['processes'] ?? 1));
         $sqlEvents = [];
-        foreach ($data['sql'] ?? [] as $s) {
+        $rawSql = $data['sql'] ?? [];
+        if (!\is_array($rawSql)) {
+            throw new \RuntimeException(sprintf('Invalid profile "%s": sql must be a list.', $sourcePath));
+        }
+        foreach ($rawSql as $s) {
+            if (!\is_array($s)) {
+                throw new \RuntimeException(sprintf('Invalid profile "%s": sql entry must be an object.', $sourcePath));
+            }
             $sqlEvents[] = new SqlEvent(
                 sql: (string) ($s['sql'] ?? ''),
                 ns: (int) ($s['ns'] ?? 0),
                 alloc: (int) ($s['alloc'] ?? 0),
-                caller: Format::sanitizeText((string) ($s['caller'] ?? '{main}')),
-                file: Format::sanitizeText((string) ($s['file'] ?? '')),
+                caller: $sanitize((string) ($s['caller'] ?? '{main}')),
+                file: $sanitize((string) ($s['file'] ?? '')),
                 line: (int) ($s['line'] ?? 0),
                 startNs: isset($s['start_ns']) ? (int) $s['start_ns'] : null,
-                driver: Format::sanitizeText((string) ($s['driver'] ?? '')),
+                driver: $sanitize((string) ($s['driver'] ?? '')),
                 async: (bool) ($s['async'] ?? false),
                 nodeId: isset($s['node']) ? (int) $s['node'] : -1,
                 process: isset($s['process']) ? (int) $s['process'] : ($processes > 1 ? null : 0),
@@ -101,13 +139,20 @@ final class ProfileLoader
         }
 
         $httpEvents = [];
-        foreach ($data['http'] ?? [] as $h) {
+        $rawHttp = $data['http'] ?? [];
+        if (!\is_array($rawHttp)) {
+            throw new \RuntimeException(sprintf('Invalid profile "%s": http must be a list.', $sourcePath));
+        }
+        foreach ($rawHttp as $h) {
+            if (!\is_array($h)) {
+                throw new \RuntimeException(sprintf('Invalid profile "%s": http entry must be an object.', $sourcePath));
+            }
             $httpEvents[] = new HttpEvent(
-                url: Format::sanitizeText((string) ($h['url'] ?? '')),
+                url: $sanitize((string) ($h['url'] ?? '')),
                 ns: (int) ($h['ns'] ?? 0),
                 alloc: (int) ($h['alloc'] ?? 0),
-                caller: Format::sanitizeText((string) ($h['caller'] ?? '{main}')),
-                file: Format::sanitizeText((string) ($h['file'] ?? '')),
+                caller: $sanitize((string) ($h['caller'] ?? '{main}')),
+                file: $sanitize((string) ($h['file'] ?? '')),
                 line: (int) ($h['line'] ?? 0),
                 startNs: isset($h['start_ns']) ? (int) $h['start_ns'] : null,
                 process: isset($h['process']) ? (int) $h['process'] : ($processes > 1 ? null : 0),

@@ -293,4 +293,49 @@ PHP;
             $this->assertFileExists($marker);
         }
     }
+
+    public function testSubcommandHelpFlagsPrintUsageAndExitZero(): void
+    {
+        foreach (['run', 'serve', 'watch', 'view', 'diff', 'html', 'bench'] as $cmd) {
+            foreach (['--help', '-h'] as $flag) {
+                [$rc, $out, $err] = self::runShell([PHP_BINARY, self::binPath(), $cmd, $flag]);
+                $this->assertSame(0, $rc, "{$cmd} {$flag}: {$err}");
+                $this->assertStringContainsString("Usage: zendtop {$cmd}", $out);
+                $this->assertSame('', $err);
+            }
+        }
+    }
+
+    public function testMalformedProfileEntriesFailCleanlyWithoutWarnings(): void
+    {
+        $badFunc = $this->tmpDir().'/bad_func.ztp';
+        file_put_contents($badFunc, json_encode([
+            'version' => 1,
+            'meta' => [],
+            'funcs' => [['name' => 'missing_id']],
+            'nodes' => [],
+            'sql' => [],
+            'http' => [],
+        ]));
+
+        [$rc, , $err] = self::runShell([PHP_BINARY, self::binPath(), 'view', '--summary', $badFunc]);
+        $this->assertSame(1, $rc);
+        $this->assertStringNotContainsString('Warning:', $err);
+        $this->assertStringContainsString('missing required id or name', $err);
+
+        $badNode = $this->tmpDir().'/bad_node.ztp';
+        file_put_contents($badNode, json_encode([
+            'version' => 1,
+            'meta' => [],
+            'funcs' => [['id' => 0, 'name' => '{main}']],
+            'nodes' => [['id' => 0, 'parent' => -1]],
+            'sql' => [],
+            'http' => [],
+        ]));
+
+        [$rc2, , $err2] = self::runShell([PHP_BINARY, self::binPath(), 'view', '--summary', $badNode]);
+        $this->assertSame(1, $rc2);
+        $this->assertStringNotContainsString('Warning:', $err2);
+        $this->assertStringContainsString('missing required id, parent, or func', $err2);
+    }
 }
