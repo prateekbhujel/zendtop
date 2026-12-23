@@ -1543,7 +1543,14 @@ TEXT);
 
             return true;
         }
-        if (\in_array($cmd, ['run', 'serve', 'watch', 'view', 'diff'], true)) {
+        if ('run' === $cmd) {
+            if (\in_array('--summary', $args, true) && self::runArgsHaveCommand($args)) {
+                return false;
+            }
+
+            return true;
+        }
+        if (\in_array($cmd, ['serve', 'watch', 'view', 'diff'], true)) {
             if (\in_array('--summary', $args, true) || \in_array('--markdown', $args, true) || \in_array('--md', $args, true)) {
                 return false;
             }
@@ -1552,6 +1559,28 @@ TEXT);
         }
         if (!\in_array($cmd, ['html', 'bench', 'build', 'doctor', '-v', '--version', 'version', 'help', '-h', '--help'], true)) {
             return null !== self::suggestCommand($cmd);
+        }
+
+        return false;
+    }
+
+    /** @param list<string> $args */
+    private static function runArgsHaveCommand(array $args): bool
+    {
+        for ($i = 0, $n = \count($args); $i < $n; $i++) {
+            $a = $args[$i];
+            if ('--' === $a) {
+                return $i + 1 < $n;
+            }
+            if (\in_array($a, ['-o', '--out', '--html', '--internals'], true)) {
+                $i++;
+                continue;
+            }
+            if (str_starts_with($a, '-')) {
+                continue;
+            }
+
+            return true;
         }
 
         return false;
