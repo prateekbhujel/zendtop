@@ -30,6 +30,7 @@ final class WatchApp
     public int $cursor = 0;
     public int $scroll = 0;
     public ?WatchEntry $baseline = null;
+    public ?Profile $baselineProfile = null;
     public ?string $appFilter = null;
     public ?string $flashMessage = null;
 
@@ -108,7 +109,7 @@ final class WatchApp
                         $clearNext = true;
                     }
                 } elseif ('diff' === $action && null !== $this->baseline && isset($visible[$this->cursor])) {
-                    $baseProfile = $this->loadFullProfile($this->baseline);
+                    $baseProfile = $this->resolveBaselineProfile();
                     $selProfile = null !== $baseProfile ? $this->loadFullProfile($visible[$this->cursor]) : null;
                     if (null !== $baseProfile && null !== $selProfile) {
                         $diff = ProfileDiff::compare($baseProfile, $selProfile);
@@ -225,6 +226,15 @@ final class WatchApp
         }
     }
 
+    public function resolveBaselineProfile(): ?Profile
+    {
+        if (null !== $this->baselineProfile) {
+            return $this->baselineProfile;
+        }
+
+        return null !== $this->baseline ? $this->loadFullProfile($this->baseline) : null;
+    }
+
     public function handleKey(string $key): string
     {
         $this->flashMessage = null;
@@ -268,7 +278,13 @@ final class WatchApp
             $this->scroll = 0;
         } elseif ('b' === $key) {
             if (isset($visible[$this->cursor])) {
-                $this->baseline = $visible[$this->cursor];
+                $entry = $visible[$this->cursor];
+                $snapshot = $this->loadFullProfile($entry);
+                if (null === $snapshot) {
+                    return 'stay';
+                }
+                $this->baseline = $entry;
+                $this->baselineProfile = $snapshot;
                 $this->flashMessage = 'Baseline: '.$this->baseline->displayScript().' ('.Format::ns($this->baseline->wallNs).') · press d on another request to diff';
             }
         } elseif ('d' === $key) {
@@ -284,6 +300,7 @@ final class WatchApp
             $this->cursor = 0;
             $this->scroll = 0;
             $this->baseline = null;
+            $this->baselineProfile = null;
             $this->appFilter = null;
             $this->flashMessage = 'Cleared.';
         }

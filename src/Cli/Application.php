@@ -158,6 +158,7 @@ final class Application
         $allInternals = false;
         $extraInternals = [];
         $initialTab = null;
+        $initialTabRaw = null;
         $cmdTokens = [];
 
         $inCmd = false;
@@ -215,7 +216,8 @@ final class Application
                 continue;
             }
             if (str_starts_with($a, '--tab=')) {
-                $initialTab = $this->parseTab(substr($a, 6));
+                $initialTabRaw = substr($a, 6);
+                $initialTab = $this->parseTab($initialTabRaw);
                 continue;
             }
             $cmdTokens[] = $a;
@@ -224,13 +226,34 @@ final class Application
 
         $internalsSpec = implode(',', $extraInternals);
 
-        if ([] === $cmdTokens && null === $outPath && null === $htmlPath && $this->isInteractiveTty()) {
-            $picked = $this->pickInteractiveRunArgs();
+        if ([] === $cmdTokens && '' !== $outPath && '' !== $htmlPath && $this->isInteractiveTty()) {
+            $askOutput = !$summaryOnly && null === $outPath && null === $htmlPath && null === $initialTab;
+            $picked = $this->pickInteractiveRunArgs($askOutput);
             if (null === $picked) {
                 return 0;
             }
 
-            return $this->cmdRun($picked);
+            $preserved = [];
+            if ($summaryOnly) {
+                $preserved[] = '--summary';
+            }
+            if ($allInternals) {
+                $preserved[] = '--all-internals';
+            }
+            foreach ($extraInternals as $pat) {
+                $preserved[] = '--internals='.$pat;
+            }
+            if (null !== $outPath) {
+                $preserved[] = '--out='.$outPath;
+            }
+            if (null !== $htmlPath) {
+                $preserved[] = '--html='.$htmlPath;
+            }
+            if (null !== $initialTabRaw) {
+                $preserved[] = '--tab='.$initialTabRaw;
+            }
+
+            return $this->cmdRun([...$preserved, ...$picked]);
         }
 
         if ([] === $cmdTokens || '' === $outPath || '' === $htmlPath) {
@@ -1628,7 +1651,7 @@ TEXT);
     }
 
     /** @return list<string>|null */
-    private function pickInteractiveRunArgs(): ?array
+    private function pickInteractiveRunArgs(bool $askOutput = true): ?array
     {
         $cwd = getcwd() ?: '.';
         $scripts = self::discoverPhpScripts($cwd);
@@ -1669,6 +1692,10 @@ TEXT);
             }
         } else {
             $cmdTokens = [$val[1]];
+        }
+
+        if (!$askOutput) {
+            return ['--', ...$cmdTokens];
         }
 
         $outMenu = new ChoiceMenu(
@@ -1811,11 +1838,41 @@ TEXT);
     public static function discoverPhpScripts(string $dir, int $limit = 6): array
     {
         $found = [];
-        $priority = ['artisan', 'bin/console', 'index.php', 'public/index.php'];
-        foreach ($priority as $rel) {
-            $full = $dir.\DIRECTORY_SEPARATOR.str_replace('/', \DIRECTORY_SEPARATOR, $rel);
-            if (is_file($full)) {
-                $found[] = $rel;
+        $addIfPhp = static function (string $rel, bool $requirePhpCheck = false) use ($dir, &$found): void {
+            $clean = ltrim(str_replace('\\', '/', $rel), '/');
+            while (str_starts_with($clean, './')) {
+                $clean = substr($clean, 2);
+            }
+            if ('' === $clean || str_contains($clean, '..') || \in_array($clean, $found, true)) {
+                return;
+            }
+            $full = $dir.\DIRECTORY_SEPARATOR.str_replace('/', \DIRECTORY_SEPARATOR, $clean);
+            if (!is_file($full)) {
+                return;
+            }
+            if ($requirePhpCheck && !self::looksLikePhpScript($full)) {
+                return;
+            }
+            $found[] = $clean;
+        };
+
+        foreach (['artisan', 'bin/console', 'index.php', 'public/index.php'] as $rel) {
+            $addIfPhp($rel);
+        }
+
+        $composerFile = $dir.\DIRECTORY_SEPARATOR.'composer.json';
+        if (is_file($composerFile) && is_readable($composerFile)) {
+            $raw = @file_get_contents($composerFile);
+            if (\is_string($raw) && '' !== $raw) {
+                $json = json_decode($raw, true);
+                if (\is_array($json) && isset($json['bin'])) {
+                    $bins = \is_string($json['bin']) ? [$json['bin']] : (\is_array($json['bin']) ? $json['bin'] : []);
+                    foreach ($bins as $bin) {
+                        if (\is_string($bin)) {
+                            $addIfPhp($bin, true);
+                        }
+                    }
+                }
             }
         }
 
@@ -1828,13 +1885,31 @@ TEXT);
             if (!str_ends_with(strtolower($entry), '.php')) {
                 continue;
             }
-            if (!is_file($dir.\DIRECTORY_SEPARATOR.$entry) || \in_array($entry, $found, true)) {
-                continue;
-            }
-            $found[] = $entry;
+            $addIfPhp($entry);
+        }
+
+        foreach (['phpunit', 'vendor/bin/phpunit', 'vendor/bin/simple-phpunit', 'vendor/bin/pest'] as $runner) {
+            $addIfPhp($runner, true);
         }
 
         return \array_slice($found, 0, $limit);
+    }
+
+    private static function looksLikePhpScript(string $path): bool
+    {
+        if (str_ends_with(strtolower($path), '.php')) {
+            return true;
+        }
+        $head = @file_get_contents($path, false, null, 0, 128);
+        if (!\is_string($head) || '' === $head) {
+            return false;
+        }
+        if (str_contains($head, '<?php')) {
+            return true;
+        }
+        $firstLine = strtok($head, "\r\n");
+
+        return \is_string($firstLine) && 1 === preg_match('/^#!.*\bphp(?:\d+(?:\.\d+)*)?(?:\s|$)/i', $firstLine);
     }
 
     /** @return list<string> */
