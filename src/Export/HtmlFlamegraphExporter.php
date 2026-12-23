@@ -66,6 +66,7 @@ final class HtmlFlamegraphExporter
                 'loc' => $g->tableLocation(),
                 'caller' => $g->displayCaller(),
                 'sql' => $g->normalizedSql,
+                'dtorNote' => $profile->sqlGroupDtorSummary($g),
             ];
         }
 
@@ -585,7 +586,8 @@ function renderIoTables() {
       const label = (g.severity === 'n+1' && g.identical) ? 'DUP' : g.severity.toUpperCase();
       const cls = g.severity === 'n+1' ? 'flag-n1' : g.severity === 'slow' ? 'flag-slow' : g.severity === 'dup' ? 'flag-dup' : 'flag-ok';
       const prefix = (g.driver ? `[${g.driver}${g.async ? ' async' : ''}] ` : (g.async ? '[async] ' : ''));
-      return `<tr><td class="flag ${cls}">${esc(label)}</td><td class="num">${g.count}x</td><td class="num">${fmtNs(g.totalNs)}</td><td class="num">${fmtNs(g.avgNs)}</td><td class="loc" title="${esc(g.caller)}">${esc(g.loc)}</td><td class="stmt">${esc(prefix + g.sql)}</td></tr>`;
+      const dtorHtml = g.dtorNote ? `<div style="margin-top:2px;font-size:11px;color:var(--amber)">${esc(g.dtorNote)}</div>` : '';
+      return `<tr><td class="flag ${cls}">${esc(label)}</td><td class="num">${g.count}x</td><td class="num">${fmtNs(g.totalNs)}</td><td class="num">${fmtNs(g.avgNs)}</td><td class="loc" title="${esc(g.caller)}">${esc(g.loc)}</td><td class="stmt">${esc(prefix + g.sql)}${dtorHtml}</td></tr>`;
     }).join('');
     html += `<div class="section-title"><span>SQL Queries (${DATA.sql.length} unique)</span><span>${DATA.meta.sql} total &middot; ${fmtNs(DATA.meta.sqlNs)}</span></div>`
       + `<table><thead><tr><th>Flag</th><th class="num">Count</th><th class="num">Total</th><th class="num">Avg</th><th>Location</th><th>Normalized SQL</th></tr></thead><tbody>${rows}</tbody></table>`;

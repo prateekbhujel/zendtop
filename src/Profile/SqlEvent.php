@@ -18,6 +18,7 @@ final readonly class SqlEvent
         public bool $async = false,
         public int $nodeId = -1,
         public ?int $process = 0,
+        public int $dtorCall = 0,
     ) {}
 
     public function shortCallsite(): string

@@ -135,6 +135,7 @@ final class ProfileLoader
                 async: (bool) ($s['async'] ?? false),
                 nodeId: isset($s['node']) ? (int) $s['node'] : -1,
                 process: isset($s['process']) ? (int) $s['process'] : ($processes > 1 ? null : 0),
+                dtorCall: isset($s['dtor_call']) ? max(0, (int) $s['dtor_call']) : 0,
             );
         }
 
@@ -158,7 +159,40 @@ final class ProfileLoader
                 process: isset($h['process']) ? (int) $h['process'] : ($processes > 1 ? null : 0),
                 nodeId: isset($h['node']) ? (int) $h['node'] : -1,
                 inPdoTx: (bool) ($h['in_pdo_tx'] ?? false),
+                dtorCall: isset($h['dtor_call']) ? max(0, (int) $h['dtor_call']) : 0,
             );
+        }
+
+        $workerCapture = 0;
+        $workerDtorLive = 0;
+        $workerDtorSkipped = 0;
+        $workerDtorPartial = false;
+        /** @var array<int, WorkerDtorCall> $workerDtorCalls */
+        $workerDtorCalls = [];
+        if (1 === $processes && \is_array($meta['worker_dtors'] ?? null)) {
+            $wd = $meta['worker_dtors'];
+            $workerCapture = max(0, (int) ($wd['capture'] ?? 0));
+            $workerDtorLive = max(0, (int) ($wd['live'] ?? 0));
+            $workerDtorSkipped = max(0, (int) ($wd['skipped'] ?? 0));
+            $workerDtorPartial = (bool) ($wd['partial'] ?? false);
+            if (\is_array($wd['calls'] ?? null)) {
+                foreach ($wd['calls'] as $dc) {
+                    if (!\is_array($dc)) {
+                        continue;
+                    }
+                    $dcId = (int) ($dc['id'] ?? 0);
+                    if ($dcId <= 0) {
+                        continue;
+                    }
+                    $workerDtorCalls[$dcId] = new WorkerDtorCall(
+                        id: $dcId,
+                        nodeId: isset($dc['node']) ? (int) $dc['node'] : -1,
+                        firstCtorCapture: isset($dc['first_ctor']) && \is_int($dc['first_ctor']) && $dc['first_ctor'] > 0
+                            ? $dc['first_ctor']
+                            : null,
+                    );
+                }
+            }
         }
 
         $extraInternals = [];
@@ -217,6 +251,11 @@ final class ProfileLoader
             peakMemMode: Format::sanitizeText((string) ($meta['peak_mem_mode'] ?? 'exact')),
             sqlRedacted: (bool) ($meta['sql_redacted'] ?? false),
             pdoTransactions: (bool) ($meta['pdo_transactions'] ?? false),
+            workerCapture: $workerCapture,
+            workerDtorLive: $workerDtorLive,
+            workerDtorSkipped: $workerDtorSkipped,
+            workerDtorPartial: $workerDtorPartial,
+            workerDtorCalls: $workerDtorCalls,
         );
     }
 
@@ -419,8 +458,11 @@ final class ProfileLoader
         foreach ($eventBatches as [$start, $sql, $http, $base, $batchSize, $nodeMap]) {
             $offset = null === $start ? 0 : $start - $firstStart;
             foreach ($sql as $event) {
-                if ($procCount > 1 && (1 === $batchSize || isset($event['process']))) {
-                    $event['process'] = $base + (int) ($event['process'] ?? 0);
+                if ($procCount > 1) {
+                    if (1 === $batchSize || isset($event['process'])) {
+                        $event['process'] = $base + (int) ($event['process'] ?? 0);
+                    }
+                    unset($event['dtor_call']);
                 }
                 if (isset($event['node'])) {
                     $mapped = $nodeMap[(int) $event['node']] ?? -1;
@@ -437,8 +479,11 @@ final class ProfileLoader
             }
             foreach ($http as $event) {
                 // Anatomy uses aggregate process time. Collapse overlap only within each process.
-                if ($procCount > 1 && (1 === $batchSize || isset($event['process']))) {
-                    $event['process'] = $base + (int) ($event['process'] ?? 0);
+                if ($procCount > 1) {
+                    if (1 === $batchSize || isset($event['process'])) {
+                        $event['process'] = $base + (int) ($event['process'] ?? 0);
+                    }
+                    unset($event['dtor_call']);
                 }
                 if (isset($event['node'])) {
                     $mapped = $nodeMap[(int) $event['node']] ?? -1;
