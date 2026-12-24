@@ -287,6 +287,7 @@ final class HtmlFlamegraphExporter
                 'timelineTotal' => \count($events),
             ],
             'nodes' => $nodes,
+            'classes' => self::buildClasses($profile),
             'sql' => $sqlGroups,
             'http' => $httpGroups,
             'redis' => $redisGroups,
@@ -294,6 +295,100 @@ final class HtmlFlamegraphExporter
             'timeline' => $timeline,
             'diff' => $diffData,
         ];
+    }
+
+    /**
+     * Groups methods by fully qualified class name, summing additive self time and signed net memory only.
+     * Plain functions, standalone closures, anonymous classes, and engine frames keep explicit buckets without invented owners.
+     *
+     * @return list<array<string, mixed>>
+     */
+    public static function buildClasses(Profile $profile): array
+    {
+        $nodeCounts = [];
+        $hottestNode = [];
+        foreach ($profile->nodes as $n) {
+            $fid = $n->funcId;
+            $nodeCounts[$fid] = ($nodeCounts[$fid] ?? 0) + 1;
+            if (!isset($hottestNode[$fid]) || $n->inclNs > $hottestNode[$fid]->inclNs) {
+                $hottestNode[$fid] = $n;
+            }
+        }
+
+        /** @var array<string, array{name: string, kind: string, selfNs: int, selfAlloc: int, selfNet: int, calls: int, vendor: bool, methods: list<array<string, mixed>>}> $groups */
+        $groups = [];
+        foreach ($profile->funcs as $f) {
+            $clean = Format::cleanFuncName($f->name);
+            if ($f->isEngineSynthetic() || '{main}' === $clean) {
+                $owner = '{runtime / scripts}';
+                $kind = 'runtime';
+                $method = $clean;
+            } elseif (str_contains($clean, '@anonymous')) {
+                $sep = strpos($clean, '::');
+                $owner = false !== $sep ? substr($clean, 0, $sep) : $clean;
+                $method = false !== $sep ? substr($clean, $sep + 2) : $clean;
+                $kind = 'anonymous';
+            } elseif (str_starts_with($clean, '{closure') || str_contains($clean, '\\{closure')) {
+                $owner = '(closures)';
+                $kind = 'closure';
+                $method = $clean;
+            } elseif (false !== ($sep = strpos($clean, '::'))) {
+                $owner = substr($clean, 0, $sep);
+                $method = substr($clean, $sep + 2);
+                $kind = 'class';
+            } else {
+                $owner = '(functions)';
+                $kind = 'function';
+                $method = $clean;
+            }
+
+            $key = $kind."\0".$owner;
+            if (!isset($groups[$key])) {
+                $groups[$key] = [
+                    'name' => $owner,
+                    'kind' => $kind,
+                    'selfNs' => 0,
+                    'selfAlloc' => 0,
+                    'selfNet' => 0,
+                    'calls' => 0,
+                    'vendor' => true,
+                    'methods' => [],
+                ];
+            }
+
+            $groups[$key]['selfNs'] += $f->selfNs;
+            $groups[$key]['selfAlloc'] += $f->selfAlloc;
+            $groups[$key]['selfNet'] += $f->selfNetAlloc;
+            $groups[$key]['calls'] += $f->calls;
+            $groups[$key]['vendor'] = $groups[$key]['vendor'] && $f->isVendorOrCore();
+            $groups[$key]['methods'][] = [
+                'name' => $method,
+                'fullName' => $clean,
+                'loc' => $f->shortLocation(),
+                'calls' => $f->calls,
+                'selfNs' => $f->selfNs,
+                'selfAlloc' => $f->selfAlloc,
+                'selfNet' => $f->selfNetAlloc,
+                'nodeId' => isset($hottestNode[$f->id]) ? $hottestNode[$f->id]->id : null,
+                'nodeCount' => $nodeCounts[$f->id] ?? 0,
+                'internal' => $f->internal,
+            ];
+        }
+
+        $out = array_values($groups);
+        foreach ($out as &$g) {
+            usort($g['methods'], static fn (array $a, array $b): int => ($b['selfNs'] <=> $a['selfNs'])
+                ?: (abs($b['selfNet']) <=> abs($a['selfNet']))
+                ?: ($b['calls'] <=> $a['calls'])
+                ?: strcmp($a['name'], $b['name']));
+        }
+        unset($g);
+
+        usort($out, static fn (array $a, array $b): int => ($b['selfNs'] <=> $a['selfNs'])
+            ?: (abs($b['selfNet']) <=> abs($a['selfNet']))
+            ?: strcmp($a['name'], $b['name']));
+
+        return \array_slice($out, 0, 200);
     }
 
     public static function sharedCss(): string
@@ -364,11 +459,12 @@ final class HtmlFlamegraphExporter
   .crumb-btn:hover, .crumb-btn:focus-visible { border-color:var(--border); text-decoration:underline; }
   .zt-chart {
     background:var(--panel); border:1px solid var(--border); border-radius:4px;
-    padding:10px; overflow-x:auto; min-height:180px;
+    padding:10px; overflow-x:auto; min-height:180px; scroll-margin-top:64px;
   }
   .zt-details {
     margin-top:8px; background:var(--panel); border:1px solid var(--border);
     border-radius:4px; padding:8px 12px; color:var(--muted); font-size:12px; overflow-wrap:anywhere;
+    scroll-margin-top:64px;
   }
   .zt-details b { color:var(--fg-bright); }
   .zt-details .notice-warn { color:var(--ochre); }
@@ -417,6 +513,31 @@ final class HtmlFlamegraphExporter
   .frame:focus, .frame:focus-visible { outline:none; }
   .frame:focus rect, .frame:focus-visible rect { stroke:var(--fg-bright); stroke-width:2; }
   .frame.is-selected rect { stroke:var(--copper); stroke-width:2; }
+  .class-controls { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:6px 12px; margin-bottom:8px; font-size:12px; color:var(--muted); }
+  .class-sort-group { display:flex; flex-wrap:wrap; gap:6px; align-items:center; }
+  .class-sort-group button { padding:3px 8px; font-size:11px; }
+  .class-list { background:var(--panel); border:1px solid var(--border); border-radius:4px; overflow:hidden; }
+  .class-item { border-bottom:1px solid var(--border); }
+  .class-item:last-child { border-bottom:0; }
+  .class-summary {
+    display:grid; grid-template-columns:minmax(0, 1fr) 70px 128px 96px; gap:8px; align-items:center;
+    padding:7px 10px; font-size:12px; list-style:none;
+  }
+  .class-summary::-webkit-details-marker { display:none; }
+  .class-summary:hover { background:var(--surface); }
+  .class-name { color:var(--fg-bright); font-weight:600; overflow-wrap:anywhere; }
+  .class-name .class-meta { color:var(--muted); font-weight:400; font-size:11px; margin-left:6px; }
+  .class-item.is-vendor .class-name { color:var(--muted); font-weight:500; }
+  .class-metric { text-align:right; white-space:nowrap; font-variant-numeric:tabular-nums; }
+  .class-methods { padding:0 10px 8px 18px; background:var(--bg); border-top:1px solid var(--surface); }
+  .class-method-row {
+    display:grid; grid-template-columns:minmax(0, 1fr) minmax(110px, 190px) 64px 82px 88px; gap:6px 10px;
+    align-items:baseline; padding:5px 0; font-size:12px; border-bottom:1px solid var(--surface);
+  }
+  .class-method-row:last-child { border-bottom:0; }
+  .class-method-name { color:var(--fg); overflow-wrap:anywhere; }
+  .class-method-loc { color:var(--teal); overflow-wrap:anywhere; }
+  .class-more { margin-top:8px; }
   @media (max-width:680px) {
     .wf-row { grid-template-columns:34px minmax(0, 1fr) minmax(60px, 1fr) 62px; gap:5px; }
     .wf-wrap { padding:6px; }
@@ -427,8 +548,16 @@ final class HtmlFlamegraphExporter
     table.diff-table td.diff-metric { width:100%; font-weight:600; color:var(--fg-bright); overflow-wrap:anywhere; }
     table.diff-table td[data-label]::before { content:attr(data-label) " "; color:var(--muted); font-weight:400; }
     td.loc, td.loc-http, td.stmt { white-space:normal; overflow-wrap:anywhere; width:100%; }
+    .class-summary { display:flex; flex-wrap:wrap; gap:3px 10px; padding:7px 8px; }
+    .class-name { width:100%; }
+    .class-methods { padding:4px 8px 8px 12px; }
+    .class-method-row { display:flex; flex-wrap:wrap; gap:2px 10px; }
+    .class-method-name, .class-method-loc { width:100%; }
     input[type="search"] { min-width:0; flex:1 1 140px; }
     .spacer { display:none; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { animation:none !important; transition:none !important; scroll-behavior:auto !important; }
   }
 CSS;
     }
@@ -525,6 +654,7 @@ window.ZendTopReport = (function () {
       + `<div class="zt-chart"></div>`
       + `<div class="zt-details" aria-live="polite">Hover, tap, or Tab a frame for details. Press Enter or click to zoom.</div>`
       + `<div class="zt-io-wrap"></div>`
+      + `<div class="zt-classes-wrap"></div>`
       + `<div class="zt-waterfall-wrap"></div>`;
 
     const diffEl = container.querySelector('.zt-diff-wrap');
@@ -534,7 +664,10 @@ window.ZendTopReport = (function () {
     const chartEl = container.querySelector('.zt-chart');
     const detailsEl = container.querySelector('.zt-details');
     const ioEl = container.querySelector('.zt-io-wrap');
+    const classesEl = container.querySelector('.zt-classes-wrap');
     const wfEl = container.querySelector('.zt-waterfall-wrap');
+    let classSort = 'selfNs';
+    let showAllClasses = false;
     const searchInput = container.querySelector('.zt-search');
     const searchStatusEl = container.querySelector('.zt-search-status');
     const btnPrev = container.querySelector('.btn-match-prev');
@@ -1041,6 +1174,87 @@ window.ZendTopReport = (function () {
       });
     }
 
+    function renderClasses() {
+      const classes = data.classes || [];
+      if (!classes.length) {
+        classesEl.innerHTML = '';
+        return;
+      }
+      const sorted = [...classes].sort((a, b) => {
+        if (classSort === 'selfNet') return (Math.abs(b.selfNet) - Math.abs(a.selfNet)) || (b.selfNs - a.selfNs);
+        if (classSort === 'calls') return (b.calls - a.calls) || (b.selfNs - a.selfNs);
+        return (b.selfNs - a.selfNs) || (Math.abs(b.selfNet) - Math.abs(a.selfNet));
+      });
+      const limit = showAllClasses ? sorted.length : Math.min(15, sorted.length);
+      const visible = sorted.slice(0, limit);
+      const totalSelfNs = Math.max(1, sorted.reduce((s, g) => s + Math.max(0, g.selfNs), 0));
+
+      const rowsHtml = visible.map((g, gi) => {
+        const pct = ((Math.max(0, g.selfNs) / totalSelfNs) * 100).toFixed(1) + '%';
+        const unit = g.kind === 'function' ? ['func', 'funcs'] : g.kind === 'closure' ? ['closure', 'closures'] : g.kind === 'runtime' ? ['frame', 'frames'] : ['method', 'methods'];
+        const methodWord = g.methods.length === 1 ? `1 ${unit[0]}` : `${g.methods.length} ${unit[1]}`;
+        const methodsHtml = g.methods.map((mt, mi) => {
+          const linked = mt.nodeId !== null && mt.nodeId !== undefined;
+          return `<div class="class-method-row">`
+            + `<span class="class-method-name">${esc(mt.name)}</span>`
+            + `<span class="class-method-loc"><button type="button" class="caller-btn class-jump-btn ${linked ? '' : 'unlinked'}" data-gi="${gi}" data-mi="${mi}">${esc(mt.loc)}</button></span>`
+            + `<span class="class-metric" style="color:var(--muted)">${mt.calls}x</span>`
+            + `<span class="class-metric">${fmtNs(mt.selfNs)}</span>`
+            + `<span class="class-metric" style="color:var(--muted)">${fmtSignedB(mt.selfNet)}</span>`
+            + `</div>`;
+        }).join('');
+        return `<details class="class-item${dimVendor && g.vendor ? ' is-vendor' : ''}">`
+          + `<summary class="class-summary">`
+          + `<span class="class-name">${esc(g.name)}<span class="class-meta">${methodWord}</span></span>`
+          + `<span class="class-metric" style="color:var(--muted)">${g.calls}x</span>`
+          + `<span class="class-metric" title="Summed self time">${fmtNs(g.selfNs)} <span style="color:var(--muted)">(${pct})</span></span>`
+          + `<span class="class-metric" title="Signed net memory while inside these calls">${fmtSignedB(g.selfNet)}</span>`
+          + `</summary>`
+          + `<div class="class-methods">${methodsHtml}</div>`
+          + `</details>`;
+      }).join('');
+
+      const moreBtn = sorted.length > limit
+        ? `<div class="class-more"><button type="button" class="btn-classes-more">Show all ${sorted.length} groups</button></div>`
+        : '';
+
+      classesEl.innerHTML =
+        `<div class="section-title"><span>Classes &amp; Scopes (${sorted.length})</span><span>Self time &middot; Signed net memory</span></div>`
+        + `<div class="class-controls">`
+        + `<span>Net memory reflects allocations minus frees inside those calls, not whether the caller retained the result.</span>`
+        + `<span class="class-sort-group">`
+        + `<button type="button" class="cls-sort ${classSort === 'selfNs' ? 'active' : ''}" data-sort="selfNs">Self time</button>`
+        + `<button type="button" class="cls-sort ${classSort === 'selfNet' ? 'active' : ''}" data-sort="selfNet">Net memory</button>`
+        + `<button type="button" class="cls-sort ${classSort === 'calls' ? 'active' : ''}" data-sort="calls">Calls</button>`
+        + `</span></div>`
+        + `<div class="class-list">${rowsHtml}</div>${moreBtn}`;
+
+      classesEl.querySelectorAll('.cls-sort').forEach(btn => {
+        btn.addEventListener('click', () => {
+          classSort = btn.dataset.sort;
+          renderClasses();
+        });
+      });
+      const more = classesEl.querySelector('.btn-classes-more');
+      if (more) {
+        more.addEventListener('click', () => {
+          showAllClasses = true;
+          renderClasses();
+        });
+      }
+      classesEl.querySelectorAll('.class-jump-btn').forEach(btn => {
+        btn.addEventListener('click', () => {
+          const g = visible[Number(btn.dataset.gi)];
+          const mt = g && g.methods[Number(btn.dataset.mi)];
+          if (!mt) return;
+          const note = mt.nodeCount > 1
+            ? `${g.name} · hottest of ${mt.nodeCount} call sites (use Search to browse all)`
+            : g.name;
+          jumpToCaller(mt.nodeId, mt.loc, mt.fullName, note, true);
+        });
+      });
+    }
+
     btnTime.addEventListener('click', () => {
       mode = 'time';
       btnTime.classList.add('active');
@@ -1057,6 +1271,7 @@ window.ZendTopReport = (function () {
       dimVendor = !dimVendor;
       btnVendor.classList.toggle('active', dimVendor);
       renderChart();
+      renderClasses();
     });
     btnReset.addEventListener('click', () => {
       zoomStack = [];
@@ -1099,6 +1314,7 @@ window.ZendTopReport = (function () {
     renderFindings();
     renderChart();
     renderIoTables();
+    renderClasses();
     renderWaterfall();
 
     return {

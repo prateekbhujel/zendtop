@@ -88,6 +88,19 @@ final class WebUiPage
   .req-item:hover { border-color:var(--copper); }
   .req-item.is-selected { border-color:var(--copper); background:var(--surface); }
   .req-item.is-pinned { border-left:3px solid var(--ochre); }
+  @keyframes zt-flash-copper {
+    0% { background:rgba(224, 142, 74, 0.22); border-color:var(--copper); }
+    100% { background:var(--bg); }
+  }
+  @keyframes zt-flash-baseline {
+    0% { background:rgba(214, 170, 86, 0.22); border-color:var(--copper); }
+    100% { background:var(--surface); }
+  }
+  .req-item.is-new { animation:zt-flash-copper 700ms ease-out 1; }
+  .pin-card.is-updated { animation:zt-flash-baseline 700ms ease-out 1; }
+  @media (prefers-reduced-motion: reduce) {
+    .req-item.is-new, .pin-card.is-updated { animation:none !important; }
+  }
   .req-row-top { display:flex; align-items:center; justify-content:space-between; gap:6px; min-width:0; }
   .req-title { color:var(--fg-bright); font-weight:600; font-size:12px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   .req-row-bot { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:4px 8px; font-size:11px; color:var(--muted); }
@@ -193,6 +206,9 @@ if (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matc
     mountedReport: null,
     loadSeq: 0,
     listSignature: '',
+    knownIds: new Set(),
+    hasPolledOnce: false,
+    freshIds: new Set(),
   };
 
   const reqCountEl = document.getElementById('req-count');
@@ -266,10 +282,11 @@ if (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matc
     });
   }
 
-  function renderPinCard() {
+  function renderPinCard(highlight = false) {
     if (!state.pinned) {
       pinCardEl.hidden = true;
       pinCardEl.innerHTML = '';
+      pinCardEl.classList.remove('is-updated');
       updateDetailButtons();
       return;
     }
@@ -283,6 +300,11 @@ if (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matc
       + `<button type="button" id="pin-view-btn">View baseline</button>`
       + `<button type="button" id="pin-clear-btn">Clear</button>`
       + `</div>`;
+    if (highlight) {
+      pinCardEl.classList.remove('is-updated');
+      void pinCardEl.offsetWidth;
+      pinCardEl.classList.add('is-updated');
+    }
     document.getElementById('pin-compare-btn').addEventListener('click', () => {
       if (state.selectedId) loadComparison(state.selectedId);
     });
@@ -300,15 +322,21 @@ if (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matc
   }
 
   function renderRequestList() {
+    const prevScrollTop = reqListEl.scrollTop;
+    const prevScrollHeight = reqListEl.scrollHeight;
+    const activeBtn = document.activeElement && document.activeElement.closest ? document.activeElement.closest('.req-item') : null;
+    const focusedId = activeBtn ? activeBtn.dataset.id : null;
+
     reqCountEl.textContent = String(state.requests.length);
     sidebarEmptyEl.hidden = state.requests.length > 0;
     const pinnedCaptureId = state.pinned ? state.pinned.captureId : null;
     const html = state.requests.map((r, idx) => {
       const sel = r.id === state.selectedId;
       const isPin = r.id === pinnedCaptureId;
+      const isNew = state.freshIds.has(r.id);
       const label = r.duplicateSecond ? `#${r.seq} ${r.display}` : r.display;
       const statusText = r.isHttp ? `${r.status} ` : '';
-      return `<li><button type="button" class="req-item${sel ? ' is-selected' : ''}${isPin ? ' is-pinned' : ''}" role="option" aria-selected="${sel ? 'true' : 'false'}" data-id="${esc(r.id)}" data-idx="${idx}">`
+      return `<li><button type="button" class="req-item${sel ? ' is-selected' : ''}${isPin ? ' is-pinned' : ''}${isNew ? ' is-new' : ''}" role="option" aria-selected="${sel ? 'true' : 'false'}" data-id="${esc(r.id)}" data-idx="${idx}">`
         + `<div class="req-row-top">`
         + `<span class="req-title" title="${esc(label)}">${esc(statusText + label)}</span>`
         + issueBadge(r)
@@ -320,6 +348,13 @@ if (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matc
         + `</button></li>`;
     }).join('');
     reqListEl.innerHTML = html;
+
+    if (prevScrollTop > 0) {
+      const deltaH = Math.max(0, reqListEl.scrollHeight - prevScrollHeight);
+      reqListEl.scrollTop = prevScrollTop + deltaH;
+    } else {
+      reqListEl.scrollTop = 0;
+    }
 
     const buttons = Array.from(reqListEl.querySelectorAll('.req-item'));
     buttons.forEach((btn, idx) => {
@@ -342,6 +377,12 @@ if (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matc
         }
       });
     });
+
+    if (focusedId) {
+      const restored = buttons.find(b => b.dataset.id === focusedId);
+      if (restored) restored.focus({ preventScroll: true });
+    }
+    state.freshIds = new Set();
   }
 
   function mountReport(reportData) {
@@ -355,6 +396,16 @@ if (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matc
     });
   }
 
+  function updateSelectionState() {
+    const pinnedCaptureId = state.pinned ? state.pinned.captureId : null;
+    reqListEl.querySelectorAll('.req-item').forEach(btn => {
+      const sel = btn.dataset.id === state.selectedId;
+      btn.classList.toggle('is-selected', sel);
+      btn.setAttribute('aria-selected', sel ? 'true' : 'false');
+      btn.classList.toggle('is-pinned', btn.dataset.id === pinnedCaptureId);
+    });
+  }
+
   async function selectCapture(id) {
     state.selectedId = id;
     if (state.viewMode === 'compare' && state.pinned) {
@@ -362,7 +413,7 @@ if (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matc
       return;
     }
     state.viewMode = 'single';
-    renderRequestList();
+    updateSelectionState();
     updateDetailButtons();
     const token = ++state.loadSeq;
     setBanner('');
@@ -414,7 +465,7 @@ if (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matc
     if (!state.pinned || !targetId) return;
     state.selectedId = targetId;
     state.viewMode = 'compare';
-    renderRequestList();
+    updateSelectionState();
     updateDetailButtons();
     const token = ++state.loadSeq;
     setBanner('');
@@ -452,7 +503,7 @@ if (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matc
         return;
       }
       state.pinned = { pinId: body.pinId, captureId: id, baseline: body.baseline };
-      renderPinCard();
+      renderPinCard(true);
       renderRequestList();
     } catch {
       setBanner('Failed to pin baseline.');
@@ -486,8 +537,18 @@ if (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matc
       const res = await fetch(`/api/requests${qs}`, { cache: 'no-store' });
       if (!res.ok) return;
       const data = await res.json();
+      const incoming = data.requests || [];
+      const fresh = new Set();
+      if (state.hasPolledOnce) {
+        for (const r of incoming) {
+          if (!state.knownIds.has(r.id)) fresh.add(r.id);
+        }
+      }
+      for (const r of incoming) state.knownIds.add(r.id);
+      state.hasPolledOnce = true;
+      state.freshIds = fresh;
       state.apps = data.apps || [];
-      state.requests = data.requests || [];
+      state.requests = incoming;
 
       const sig = JSON.stringify([state.appFilter, state.apps, state.requests.map(r => [r.id, r.seq, r.duplicateSecond])]);
       if (forceRender || sig !== state.listSignature) {

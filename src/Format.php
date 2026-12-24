@@ -111,13 +111,22 @@ final class Format
     }
 
     /**
-     * Normalizes noisy PHP 8.4+ closure names where the class name is repeated twice:
-     * `App\OrderService::{closure:App\OrderService::build():156}` -> `App\OrderService::build(){:156}`.
+     * Normalizes noisy PHP 8.4+ closure names and strips absolute paths from anonymous classes / closures:
+     * `App\OrderService::{closure:App\OrderService::build():156}` -> `App\OrderService::build(){:156}`
+     * `class@anonymous\0/abs/path/Order.php:14$0::run` -> `class@anonymous (Order.php:14)::run`
+     * `{closure:/abs/path/file.php:12}` -> `{closure:file.php:12}`
      */
     public static function cleanFuncName(string $name): string
     {
         if (str_starts_with($name, '{main:')) {
             return '{main}';
+        }
+        if (str_contains($name, '@anonymous')) {
+            $name = preg_replace_callback(
+                '/([A-Za-z0-9_\\\\]*@anonymous)(?:\x00|\s*)((?:[A-Za-z]:)?[^\s:$]*(?:[\/\\\\][^\s:$]+)+):(\d+)(?:\$[0-9a-f]+)?/',
+                static fn (array $m): string => $m[1].' ('.basename(str_replace('\\', '/', $m[2])).':'.$m[3].')',
+                $name,
+            ) ?? $name;
         }
         if (str_contains($name, '::{closure:')) {
             $pos = strpos($name, '::{closure:');
@@ -136,6 +145,13 @@ final class Format
                     return $scope.'::{'.$rest.'}';
                 }
             }
+        }
+        if (str_contains($name, '{closure:')) {
+            $name = preg_replace_callback(
+                '/\{closure:((?:[A-Za-z]:)?[^:}]+(?:[\/\\\\][^:}]+)+):(\d+)\}/',
+                static fn (array $m): string => '{closure:'.basename(str_replace('\\', '/', $m[1])).':'.$m[2].'}',
+                $name,
+            ) ?? $name;
         }
 
         return $name;

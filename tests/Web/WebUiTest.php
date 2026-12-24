@@ -637,4 +637,141 @@ final class WebUiTest extends TestCase
         $this->assertTrue(\is_resource($rebind), "Watch web port {$webPort} still occupied after SIGTERM: {$e2}");
         fclose($rebind);
     }
+
+    public function testClassViewGroupsByFqnSumsSelfTimeAndSignedNetMemoryWithoutInventingOwnersOrLeakLabels(): void
+    {
+        $profile = ProfileLoader::fromJson(json_encode([
+            'version' => 1,
+            'meta' => ['php_version' => '8.4.0', 'script' => 'worker.php', 'wall_ns' => 10_000_000, 'peak_mem_bytes' => 4_000_000, 'total_calls' => 12],
+            'funcs' => [
+                ['id' => 0, 'name' => '{main:/private/root/worker.php}', 'file' => '/private/root/worker.php', 'line' => 1, 'calls' => 1, 'self_ns' => 100_000, 'incl_ns' => 10_000_000, 'self_alloc' => 0, 'incl_alloc' => 2_000_000, 'self_net_alloc' => -1_048_576],
+                ['id' => 1, 'name' => 'App\\Billing\\InvoiceService::build', 'file' => '/private/root/src/Billing/InvoiceService.php', 'line' => 20, 'calls' => 1, 'self_ns' => 1_000_000, 'incl_ns' => 6_000_000, 'self_alloc' => 2048, 'incl_alloc' => 1_050_000, 'self_net_alloc' => 1024],
+                ['id' => 2, 'name' => 'App\\Billing\\InvoiceService::rows', 'file' => '/private/root/src/Billing/InvoiceService.php', 'line' => 45, 'calls' => 2, 'self_ns' => 2_500_000, 'incl_ns' => 5_000_000, 'self_alloc' => 1_048_576, 'incl_alloc' => 1_048_576, 'self_net_alloc' => 1_048_576],
+                ['id' => 3, 'name' => 'App\\Orders\\InvoiceService::build', 'file' => '/private/root/src/Orders/InvoiceService.php', 'line' => 15, 'calls' => 1, 'self_ns' => 400_000, 'incl_ns' => 400_000, 'self_alloc' => 512, 'incl_alloc' => 512, 'self_net_alloc' => -512],
+                ['id' => 4, 'name' => 'App\\Helpers\\format_total', 'file' => '/private/root/src/helpers.php', 'line' => 8, 'calls' => 3, 'self_ns' => 300_000, 'incl_ns' => 300_000, 'self_alloc' => 256, 'incl_alloc' => 256, 'self_net_alloc' => 0],
+                ['id' => 5, 'name' => '{closure:/private/root/routes.php:12}', 'file' => '/private/root/routes.php', 'line' => 12, 'calls' => 1, 'self_ns' => 200_000, 'incl_ns' => 200_000, 'self_alloc' => 128, 'incl_alloc' => 128, 'self_net_alloc' => 128],
+                ['id' => 6, 'name' => "class@anonymous\0/private/root/Order.php:14\$0::handle", 'file' => '/private/root/Order.php', 'line' => 14, 'calls' => 1, 'self_ns' => 150_000, 'incl_ns' => 150_000, 'self_alloc' => 64, 'incl_alloc' => 64, 'self_net_alloc' => 64],
+                ['id' => 7, 'name' => "Base@anonymous\0C:\\secret\\Job.php:9\$1::run", 'file' => 'C:\\secret\\Job.php', 'line' => 9, 'calls' => 1, 'self_ns' => 120_000, 'incl_ns' => 120_000, 'self_alloc' => 64, 'incl_alloc' => 64, 'self_net_alloc' => 0],
+                ['id' => 8, 'name' => '{gc}', 'file' => '', 'line' => 0, 'internal' => true, 'calls' => 1, 'self_ns' => 50_000, 'incl_ns' => 50_000, 'self_alloc' => 0, 'incl_alloc' => 0, 'self_net_alloc' => -4096],
+            ],
+            'nodes' => [
+                ['id' => 0, 'parent' => -1, 'func' => 0, 'calls' => 1, 'self_ns' => 100_000, 'incl_ns' => 10_000_000],
+                ['id' => 1, 'parent' => 0, 'func' => 1, 'calls' => 1, 'self_ns' => 1_000_000, 'incl_ns' => 6_000_000],
+                ['id' => 2, 'parent' => 1, 'func' => 2, 'calls' => 1, 'self_ns' => 1_500_000, 'incl_ns' => 3_000_000],
+                ['id' => 3, 'parent' => 0, 'func' => 2, 'calls' => 1, 'self_ns' => 1_000_000, 'incl_ns' => 2_000_000],
+                ['id' => 4, 'parent' => 0, 'func' => 3, 'calls' => 1, 'self_ns' => 400_000, 'incl_ns' => 400_000],
+                ['id' => 5, 'parent' => 0, 'func' => 4, 'calls' => 3, 'self_ns' => 300_000, 'incl_ns' => 300_000],
+                ['id' => 6, 'parent' => 0, 'func' => 5, 'calls' => 1, 'self_ns' => 200_000, 'incl_ns' => 200_000],
+                ['id' => 7, 'parent' => 0, 'func' => 6, 'calls' => 1, 'self_ns' => 150_000, 'incl_ns' => 150_000],
+                ['id' => 8, 'parent' => 0, 'func' => 7, 'calls' => 1, 'self_ns' => 120_000, 'incl_ns' => 120_000],
+            ],
+            'sql' => [],
+            'http' => [],
+        ], \JSON_THROW_ON_ERROR));
+
+        $classes = HtmlFlamegraphExporter::buildClasses($profile);
+        $byName = [];
+        foreach ($classes as $c) {
+            $byName[$c['name']] = $c;
+        }
+
+        // Two classes with identical short names stay separate by FQN; selfNs is summed (3.5ms, never 11ms inclusive).
+        $this->assertTrue(isset($byName['App\\Billing\\InvoiceService']));
+        $this->assertTrue(isset($byName['App\\Orders\\InvoiceService']));
+        $this->assertSame(3_500_000, $byName['App\\Billing\\InvoiceService']['selfNs']);
+        $this->assertSame(1_049_600, $byName['App\\Billing\\InvoiceService']['selfNet']);
+        $this->assertSame(3, $byName['App\\Billing\\InvoiceService']['calls']);
+        $this->assertSame(-512, $byName['App\\Orders\\InvoiceService']['selfNet']);
+
+        // Method called from two call sites exposes hottest nodeId and honest nodeCount=2.
+        $rowsMethod = $byName['App\\Billing\\InvoiceService']['methods'][0];
+        $this->assertSame('rows', $rowsMethod['name']);
+        $this->assertSame(2, $rowsMethod['nodeId']);
+        $this->assertSame(2, $rowsMethod['nodeCount']);
+        $this->assertSame('InvoiceService.php:45', $rowsMethod['loc']);
+
+        // Plain functions, closures, anonymous classes, and runtime frames never invent class owners or leak full paths.
+        $this->assertTrue(isset($byName['(functions)']));
+        $this->assertSame('function', $byName['(functions)']['kind']);
+        $this->assertTrue(isset($byName['(closures)']));
+        $this->assertSame('{closure:routes.php:12}', $byName['(closures)']['methods'][0]['name']);
+        $this->assertTrue(isset($byName['class@anonymous (Order.php:14)']));
+        $this->assertSame('anonymous', $byName['class@anonymous (Order.php:14)']['kind']);
+        $this->assertTrue(isset($byName['Base@anonymous (Job.php:9)']));
+        $this->assertTrue(isset($byName['{runtime / scripts}']));
+
+        $html = HtmlFlamegraphExporter::export($profile);
+        $this->assertStringNotContainsString('/private/root', $html);
+        $this->assertStringNotContainsString('C:\\secret', $html);
+        $this->assertFalse(stripos($html, 'memory leak'), 'Class view must never label net memory as a leak');
+    }
+
+    public function testTenJobWorkerReportBuilderShowsPositiveSelfNetWithoutClaimingLeak(): void
+    {
+        $outDir = $this->tmpDir().'/worker-10jobs';
+        mkdir($outDir, 0700, true);
+        $script = $this->tmpDir().'/worker_report.php';
+        file_put_contents($script, <<<'PHP'
+<?php
+final class ReportBuilder {
+    public static function rows(): string {
+        return str_repeat('r', 1024 * 1024);
+    }
+}
+$retained = [];
+$deltas = [];
+for ($i = 1; $i <= 10; $i++) {
+    $before = memory_get_usage(false);
+    $ok = zendtop_start('job-' . $i);
+    $data = ReportBuilder::rows();
+    if ($i <= 5) {
+        unset($data);
+    } else {
+        $retained[] = $data;
+        unset($data);
+    }
+    if ($ok) {
+        zendtop_stop();
+    }
+    $deltas[$i] = memory_get_usage(false) - $before;
+}
+echo json_encode($deltas);
+PHP);
+
+        [$rc, $out, $err] = self::runShell([
+            PHP_BINARY,
+            '-d', 'extension='.self::extPath(),
+            '-d', 'zendtop.worker=1',
+            '-d', 'zendtop.output_dir='.$outDir,
+            '-d', 'zendtop.sample_rate=1',
+            '-d', 'zendtop.min_wall_ms=0',
+            $script,
+        ]);
+        $this->assertSame(0, $rc, $err);
+        $deltas = json_decode(trim($out), true, 512, \JSON_THROW_ON_ERROR);
+        $this->assertCount(10, $deltas);
+        // First 5 jobs freed the 1 MB return value; last 5 jobs retained ~1 MB each.
+        $this->assertLessThan(100_000, abs($deltas[2]));
+        $this->assertGreaterThan(1_000_000, $deltas[8]);
+
+        $files = glob($outDir.'/*.ztp') ?: [];
+        sort($files);
+        $this->assertCount(10, $files);
+
+        foreach ([$files[1], $files[7]] as $file) {
+            $p = ProfileLoader::loadFile($file);
+            $classes = HtmlFlamegraphExporter::buildClasses($p);
+            $rb = null;
+            foreach ($classes as $c) {
+                if ('ReportBuilder' === $c['name']) {
+                    $rb = $c;
+                    break;
+                }
+            }
+            $this->assertNotNull($rb, 'Expected ReportBuilder class group');
+            $this->assertGreaterThan(1_000_000, $rb['selfNet']);
+            $html = HtmlFlamegraphExporter::export($p);
+            $this->assertFalse(stripos($html, 'leak'), 'Report must not label ReportBuilder +1 MB selfNet as a leak');
+        }
+    }
 }

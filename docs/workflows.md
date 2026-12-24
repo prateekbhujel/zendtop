@@ -16,17 +16,17 @@ Try fetching all customers together. Check that the page still shows the right n
 | --- | --- |
 | N+1 | Five or more queries with varying values or placeholders from one line in one process. Check the loop. Bound values are hidden. |
 | DUP | Repeated SQL. Can the caller reuse one result? |
-| TX | An HTTP call started inside a PDO, mysqli, or PostgreSQL transaction. Can it wait until after commit? |
-| LOOP | Three or more calls to one HTTP endpoint (or five or more direct Redis calls) from one line in a process. Numeric URL path IDs count together. |
-| RDS | Direct Redis loops, failed or discarded `MULTI`/`PIPELINE` batches, or slow Redis calls. Keys and values are never recorded. |
+| TX | An HTTP call started inside an open PDO transaction (unreleased on `main`: also `mysqli` and `ext-pgsql`). Can it wait until after commit? |
+| LOOP | Three or more calls to one HTTP endpoint (unreleased on `main`: or five or more direct Redis calls) from one line in a process. Numeric URL path IDs count together. |
+| RDS | Unreleased on `main`: direct Redis loops, failed or discarded `MULTI`/`PIPELINE` batches, or slow Redis calls. Keys and values are never recorded. |
 | SEQ | Back-to-back HTTP calls. Check for dependencies before parallelizing. |
 | SESS | The slowest `session_start()`. A shared session lock or slow storage can cause a delay. |
 
-zendtop groups SQL by database driver. It covers PDO (including first-class callables), mysqli, SQLite3 and PostgreSQL. Blade and Twig queries can point back to the template. Timings for `pg_send_query`, `pg_send_query_params`, `pg_send_prepare` and `pg_send_execute` cover dispatch only.
+zendtop groups SQL by database driver. It covers PDO (including first-class callables), mysqli, SQLite3 and PostgreSQL. Blade and Twig queries can point back to the template. Timings for `pg_send_query`, `pg_send_query_params`, `pg_send_execute`, and (unreleased on `main`) `pg_send_prepare` cover dispatch only.
 
-For `curl_exec`, `curl_multi_*` and HTTP/HTTPS stream calls (`file_get_contents`, `fopen`, `readfile`, `file`, `copy`, `get_headers`), the summary counts overlapping time once per process. Three parallel 100 ms calls can take about 100 ms together.
+For `curl_exec`, `curl_multi_*`, `file_get_contents`, and (unreleased on `main`) HTTP/HTTPS stream functions (`fopen`, `readfile`, `file`, `copy`, `get_headers`), the summary counts overlapping time once per process. Three parallel 100 ms calls can take about 100 ms together.
 
-For `phpredis` (`Redis` and `RedisCluster`), zendtop distinguishes direct commands, multi-key operations (`MGET`, `MSET`, `DEL`, `UNLINK`, `EXISTS`), `pipeline()`, `multi(Redis::PIPELINE)`, `multi()`/`exec()`, `discard()`, and failed batches without capturing keys, values, or credentials.
+Unreleased on `main`: for `phpredis` (`Redis` and `RedisCluster`), zendtop distinguishes direct commands, multi-key operations (`MGET`, `MSET`, `DEL`, `UNLINK`, `EXISTS`), `pipeline()`, `multi(Redis::PIPELINE)`, `multi()`/`exec()`, `discard()`, and failed batches without capturing keys, values, or credentials.
 
 ![Overview highlighting an HTTP call inside a PDO transaction with source line](../demo/screen-6-tx-overview.png)
 
@@ -64,9 +64,11 @@ Run one Laravel job on a local test queue.
 zendtop run artisan queue:work --once
 ```
 
-In Overview, press `s` until **Net Mem** appears. Positive means memory grew. Negative means it shrank. Check several jobs before calling it a leak.
+In Overview, press `s` until **Net Mem** appears. Positive means PHP heap grew while that function ran; negative means memory was freed inside it.
 
-Press `2` then `m` for allocations. A wide frame with little net change suggests temporary allocations.
+A positive **Net Mem** on a helper or builder method does not by itself prove a memory leak. For example, a method that builds and returns a 1 MB string reports about `+1 MB` of net memory even if the caller frees that string right after the call returns. Check end-of-job heap growth across repeated jobs before concluding memory is retained.
+
+Press `2` then `m` for allocations. A wide frame with small net change points to short-lived allocations that were already freed.
 
 ## Profile a test
 
@@ -96,9 +98,11 @@ For PHP-FPM, set `zendtop.internals="ob_*,preg_match"` in the server configurati
 zendtop html before.ztp -o before.html
 ```
 
-Click a frame to zoom. Expand a waterfall row to see its start time. The waterfall shows the first 250 timed events. Untimed queries still appear in groups.
+Click a frame to zoom, or click a repeated SQL/HTTP/Redis callsite to jump straight to its verified PHP caller in the flamegraph. Expand **Classes & Scopes** to inspect summed self time and signed net memory per class without double-counting inclusive time. Expand a waterfall row to see its start time. The waterfall shows the first 250 timed events. Untimed queries still appear in groups.
 
 Check identifiers, URL paths and file paths before sharing HTML. Profiles contain raw SQL by default. See [production settings](production.md) for `zendtop.redact_sql`.
+
+**Unreleased on `main` (after v0.3.0):** In `zendtop serve` or `zendtop watch`, press `w` (or pass `--web` / `--web=PORT`) to open an optional read-only local browser view bound to `127.0.0.1` on a separate port from your app. It stays off until requested and closes automatically when you quit.
 
 ## Keys
 
@@ -115,6 +119,7 @@ Check identifiers, URL paths and file paths before sharing HTML. Profiles contai
 | `/` | Filter by name |
 | `b` `d` `c` | Mark baseline, compare or clear the request list |
 | `a` | Cycle app filters in `watch` |
+| `w` | Open the optional local browser view in `serve` or `watch` (unreleased on `main`) |
 | `e` | Export a timestamped HTML file, including the comparison if open |
 | `q` | Back or quit |
 
