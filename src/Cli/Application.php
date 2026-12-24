@@ -25,6 +25,7 @@ use ZendTop\Tui\AppState;
 use ZendTop\Tui\ChoiceMenu;
 use ZendTop\Tui\ChoiceOption;
 use ZendTop\Tui\WatchApp;
+use ZendTop\Web\WebUiProcess;
 
 final class Application
 {
@@ -400,11 +401,14 @@ final class Application
         $router = null;
         $allInternals = false;
         $extraInternals = [];
+        $webEnabled = false;
+        $webPort = 0;
+        $webStrictPort = false;
 
         for ($i = 0, $n = \count($args); $i < $n; $i++) {
             $a = $args[$i];
             if ('-h' === $a || '--help' === $a) {
-                fwrite(\STDOUT, "Usage: zendtop serve [--host=127.0.0.1] [--port=8000] [--docroot=public] [--internals=fn*] [--all-internals] [router.php]\n");
+                fwrite(\STDOUT, "Usage: zendtop serve [--host=127.0.0.1] [--port=8000] [--docroot=public] [--web[=PORT]] [--internals=fn*] [--all-internals] [router.php]\n");
 
                 return 0;
             }
@@ -420,6 +424,18 @@ final class Application
                 $docroot = $args[++$i] ?? null;
             } elseif (str_starts_with($a, '--docroot=')) {
                 $docroot = substr($a, 10);
+            } elseif ('--web' === $a) {
+                $webEnabled = true;
+            } elseif (str_starts_with($a, '--web=')) {
+                $parsedPort = self::parseWebPort(substr($a, 6));
+                if (null === $parsedPort) {
+                    fwrite(\STDERR, "Invalid --web port. Expected an integer between 1 and 65535.\n");
+
+                    return 2;
+                }
+                $webEnabled = true;
+                $webPort = $parsedPort;
+                $webStrictPort = true;
             } elseif ('--all-internals' === $a) {
                 $allInternals = true;
             } elseif ('--internals' === $a) {
@@ -437,6 +453,12 @@ final class Application
             }
         }
         $internalsSpec = implode(',', $extraInternals);
+
+        if ($webStrictPort && $webPort === $port) {
+            fwrite(\STDERR, "The --web port ({$webPort}) must differ from the app server port ({$port}).\n");
+
+            return 2;
+        }
 
         $cwd = getcwd() ?: '.';
         if (null === $docroot) {
@@ -533,6 +555,7 @@ final class Application
             return 1;
         }
 
+        $webUi = null;
         $stopped = false;
         $signalsInstalled = false;
         if (\function_exists('pcntl_signal') && \function_exists('pcntl_async_signals')) {
@@ -569,13 +592,52 @@ final class Application
             }
 
             $url = "http://{$host}:{$port}";
+            $appLinkUrl = ('0.0.0.0' === $host || '::' === $host || '[::]' === $host) ? "http://127.0.0.1:{$port}" : $url;
+            $defaultWebPort = $webStrictPort ? $webPort : ($port < 65535 ? $port + 1 : 0);
+            $startWebUi = function (bool $openBrowser = false) use (&$webUi, $watchDir, $url, $appLinkUrl, $defaultWebPort, $webStrictPort): string {
+                if (null === $webUi || !$webUi->isRunning()) {
+                    $webUi = WebUiProcess::start(
+                        $this->rootDir,
+                        $watchDir,
+                        'serve',
+                        $url,
+                        $appLinkUrl,
+                        $defaultWebPort,
+                        $webStrictPort,
+                    );
+                }
+                if ($openBrowser) {
+                    self::openBrowserUrl($webUi->url());
+                }
+
+                return $webUi->url();
+            };
+
+            if ($webEnabled) {
+                try {
+                    $startWebUi(false);
+                } catch (\Throwable $e) {
+                    fwrite(\STDERR, 'Failed to start local web UI: '.$e->getMessage()."\n");
+
+                    return 1;
+                }
+            }
+
             if (!stream_isatty(\STDOUT) || !stream_isatty(\STDIN)) {
                 fwrite(\STDOUT, "zendtop serve listening at {$url} (docroot: {$docroot}, dir: {$watchDir})\n");
+                if (null !== $webUi) {
+                    fwrite(\STDOUT, "zendtop web UI listening at {$webUi->url()}\n");
+                }
                 fflush(\STDOUT);
                 if (!$bound && !$stopped) {
                     fwrite(\STDERR, "Warning: timed out waiting for PHP to confirm startup at {$url}.\n");
                 }
                 while (!$stopped && proc_get_status($proc)['running']) {
+                    if (null !== $webUi && !$webUi->isRunning()) {
+                        fwrite(\STDERR, "zendtop local web UI exited unexpectedly.\n");
+
+                        return 1;
+                    }
                     usleep(100_000);
                 }
 
@@ -589,9 +651,18 @@ final class Application
             }
 
             $hint = "Open {$url} (docroot: {$docroot})\n"
+                .(null !== $webUi ? "Web UI: {$webUi->url()} (read-only loopback)\n" : "Press w to open the optional local browser view.\n")
                 ."Requests stream here live. Press Enter to inspect.";
 
-            $watch = new WatchApp($this->createDriver(), $watchDir, 'serve', $url, $hint);
+            $watch = new WatchApp(
+                $this->createDriver(),
+                $watchDir,
+                'serve',
+                $url,
+                $hint,
+                static fn (): string => $startWebUi(true),
+                $webUi?->url(),
+            );
             $watch->run();
 
             return 0;
@@ -599,6 +670,9 @@ final class Application
             if ($signalsInstalled) {
                 pcntl_signal(\SIGINT, \SIG_DFL);
                 pcntl_signal(\SIGTERM, \SIG_DFL);
+            }
+            if (null !== $webUi) {
+                $webUi->stop();
             }
             if (\is_resource($proc)) {
                 $st = proc_get_status($proc);
@@ -664,12 +738,29 @@ final class Application
     /** @param list<string> $args */
     private function cmdWatch(array $args): int
     {
+        $webEnabled = false;
+        $webPort = 0;
+        $webStrictPort = false;
+
         foreach ($args as $a) {
             if ('-h' === $a || '--help' === $a) {
-                fwrite(\STDOUT, "Usage: zendtop watch [dir|app|name=dir ...]\n");
+                fwrite(\STDOUT, "Usage: zendtop watch [--web[=PORT]] [dir|app|name=dir ...]\n");
                 fwrite(\STDOUT, "When no arguments are given, loads \"apps\" from zendtop.json if present.\n");
 
                 return 0;
+            }
+            if ('--web' === $a) {
+                $webEnabled = true;
+            } elseif (str_starts_with($a, '--web=')) {
+                $parsedPort = self::parseWebPort(substr($a, 6));
+                if (null === $parsedPort) {
+                    fwrite(\STDERR, "Invalid --web port. Expected an integer between 1 and 65535.\n");
+
+                    return 2;
+                }
+                $webEnabled = true;
+                $webPort = $parsedPort;
+                $webStrictPort = true;
             }
         }
 
@@ -707,36 +798,140 @@ final class Application
             $targetLabel = \count($targets).' dirs';
         }
 
-        if (!stream_isatty(\STDOUT) || !stream_isatty(\STDIN)) {
-            fwrite(\STDOUT, 'Watching '.implode(', ', $displayParts)." (interactive TTY required for TUI).\n");
+        $webUi = null;
+        $defaultWebPort = $webStrictPort ? $webPort : 8001;
+        $startWebUi = function (bool $openBrowser = false) use (&$webUi, $targets, $targetLabel, $defaultWebPort, $webStrictPort): string {
+            if (null === $webUi || !$webUi->isRunning()) {
+                $webUi = WebUiProcess::start(
+                    $this->rootDir,
+                    $targets,
+                    'watch',
+                    $targetLabel,
+                    null,
+                    $defaultWebPort,
+                    $webStrictPort,
+                );
+            }
+            if ($openBrowser) {
+                self::openBrowserUrl($webUi->url());
+            }
+
+            return $webUi->url();
+        };
+
+        $stopped = false;
+        $signalsInstalled = false;
+        if ($webEnabled && (!stream_isatty(\STDOUT) || !stream_isatty(\STDIN))
+            && \function_exists('pcntl_signal') && \function_exists('pcntl_async_signals')
+        ) {
+            pcntl_async_signals(true);
+            $onSignal = static function () use (&$stopped): void {
+                $stopped = true;
+            };
+            pcntl_signal(\SIGINT, $onSignal);
+            pcntl_signal(\SIGTERM, $onSignal);
+            $signalsInstalled = true;
+        }
+
+        try {
+            if ($webEnabled) {
+                try {
+                    $startWebUi(false);
+                } catch (\Throwable $e) {
+                    fwrite(\STDERR, 'Failed to start local web UI: '.$e->getMessage()."\n");
+
+                    return 1;
+                }
+            }
+
+            if (!stream_isatty(\STDOUT) || !stream_isatty(\STDIN)) {
+                if (null !== $webUi) {
+                    fwrite(\STDOUT, "zendtop web UI listening at {$webUi->url()} (watching ".implode(', ', $displayParts).")\n");
+                    fflush(\STDOUT);
+                    while (!$stopped && $webUi->isRunning()) {
+                        usleep(100_000);
+                    }
+
+                    return $stopped ? 0 : 1;
+                }
+
+                fwrite(\STDOUT, 'Watching '.implode(', ', $displayParts)." (interactive TTY required for TUI).\n");
+
+                return 0;
+            }
+
+            $iniLines = [];
+            $shown = 0;
+            foreach ($targets as $key => $dir) {
+                if ($shown >= 4) {
+                    break;
+                }
+                $appTag = \is_string($key) ? "  zendtop.app={$key}" : '';
+                $iniLines[] = "  zendtop.output_dir={$dir}{$appTag}";
+                $shown++;
+            }
+            if (\count($targets) > 4) {
+                $iniLines[] = '  ... (+'.(\count($targets) - 4).' more)';
+            }
+            $hint = 'Watching '.implode(', ', $displayParts)."\n\n"
+                .(null !== $webUi ? "Web UI: {$webUi->url()} (read-only loopback)\n\n" : "Press w to open the optional local browser view.\n\n")
+                ."In php.ini:\n"
+                .implode("\n", $iniLines)."\n"
+                ."  zendtop.trigger=<secret>   (required on prod)\n\n"
+                ."Trigger one request:\n"
+                .'  curl -H "X-ZendTop: <secret>" https://your-app.com/slow-page';
+
+            $watch = new WatchApp(
+                $this->createDriver(),
+                $targets,
+                'watch',
+                $targetLabel,
+                $hint,
+                static fn (): string => $startWebUi(true),
+                $webUi?->url(),
+            );
+            $watch->run();
 
             return 0;
-        }
-
-        $iniLines = [];
-        $shown = 0;
-        foreach ($targets as $key => $dir) {
-            if ($shown >= 4) {
-                break;
+        } finally {
+            if ($signalsInstalled) {
+                pcntl_signal(\SIGINT, \SIG_DFL);
+                pcntl_signal(\SIGTERM, \SIG_DFL);
             }
-            $appTag = \is_string($key) ? "  zendtop.app={$key}" : '';
-            $iniLines[] = "  zendtop.output_dir={$dir}{$appTag}";
-            $shown++;
+            if (null !== $webUi) {
+                $webUi->stop();
+            }
         }
-        if (\count($targets) > 4) {
-            $iniLines[] = '  ... (+'.(\count($targets) - 4).' more)';
+    }
+
+    private static function parseWebPort(string $raw): ?int
+    {
+        if (!ctype_digit($raw)) {
+            return null;
         }
-        $hint = 'Watching '.implode(', ', $displayParts)."\n\n"
-            ."In php.ini:\n"
-            .implode("\n", $iniLines)."\n"
-            ."  zendtop.trigger=<secret>   (required on prod)\n\n"
-            ."Trigger one request:\n"
-            .'  curl -H "X-ZendTop: <secret>" https://your-app.com/slow-page';
+        $port = (int) $raw;
 
-        $watch = new WatchApp($this->createDriver(), $targets, 'watch', $targetLabel, $hint);
-        $watch->run();
+        return ($port >= 1 && $port <= 65535) ? $port : null;
+    }
 
-        return 0;
+    private static function openBrowserUrl(string $url): void
+    {
+        if ('1' === trim((string) getenv('ZENDTOP_NO_BROWSER'))) {
+            return;
+        }
+        if (1 !== preg_match('/^http:\/\/127\.0\.0\.1:\d{1,5}$/', $url)) {
+            return;
+        }
+        $cmd = match (\PHP_OS_FAMILY) {
+            'Darwin' => ['open', $url],
+            'Windows' => ['cmd', '/C', 'start', '', $url],
+            default => ['sh', '-c', 'command -v xdg-open >/dev/null 2>&1 && (xdg-open "$1" >/dev/null 2>&1 &)', '_', $url],
+        };
+        $nullDev = 'Windows' === \PHP_OS_FAMILY ? 'NUL' : '/dev/null';
+        $p = @proc_open($cmd, [0 => ['file', $nullDev, 'r'], 1 => ['file', $nullDev, 'w'], 2 => ['file', $nullDev, 'w']], $pipes);
+        if (\is_resource($p)) {
+            @proc_close($p);
+        }
     }
 
     /** @param list<string> $args */
