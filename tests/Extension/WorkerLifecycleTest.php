@@ -871,9 +871,10 @@ PHP);
         $this->assertStringContainsString('SQL during __destruct (prior capture ctor)', $md);
         $this->assertStringContainsString('0 -> 7', $md);
 
-        // HTML exporter embeds the note
+        // HTML exporter embeds the note and uses defined CSS variables
         $html = HtmlFlamegraphExporter::export($p2, $diff);
         $this->assertStringContainsString('7 from capture #1, 3 from this capture', $html);
+        $this->assertStringNotContainsString('var(--amber)', $html);
 
         // Multi-process merge must strip per-process dtor_call and withhold worker_dtors
         $mergedPath = $dir.'/merged.ztp';
@@ -886,5 +887,44 @@ PHP);
             $this->assertSame(0, $ev->dtorCall);
         }
         $this->assertNull($merged->sqlGroupDtorSummary($merged->sqlGroups()[0]));
+
+        // Destroying tracked objects after hitting max_nodes must never dereference freed pointers at stop()
+        $maxNodesScript = $dir.'/max_nodes_dtor.php';
+        file_put_contents($maxNodesScript, <<<'PHP'
+<?php
+final class Ephemeral {
+    public function __construct(public string $pad) {}
+    public function __destruct() {}
+}
+function fillNodes(int $n): void {
+    if ($n > 0) fillNodes($n - 1);
+}
+$dir = $argv[1];
+zendtop_start('cap-1', $dir.'/mn1.ztp');
+$objs = [];
+for ($i = 0; $i < 8; $i++) {
+    $objs[] = new Ephemeral(str_repeat('x', 256));
+}
+fillNodes(10);
+$objs = [];
+$noise = array_fill(0, 200, str_repeat('y', 256));
+unset($noise);
+zendtop_stop();
+
+zendtop_start('cap-2', $dir.'/mn2.ztp');
+$fresh = new Ephemeral('ok');
+unset($fresh);
+zendtop_stop();
+PHP);
+        [$rcMn, , $errMn] = self::runShell([
+            PHP_BINARY, '-d', 'extension="'.self::extPath().'"', '-d', 'zendtop.worker=1', '-d', 'zendtop.max_nodes=4',
+            $maxNodesScript, $dir,
+        ]);
+        $this->assertSame(0, $rcMn, $errMn);
+        $mn1 = ProfileLoader::loadFile($dir.'/mn1.ztp');
+        $this->assertTrue($mn1->workerDtorPartial);
+        $this->assertSame(0, $mn1->workerDtorLive);
+        $mn2 = ProfileLoader::loadFile($dir.'/mn2.ztp');
+        $this->assertSame(0, $mn2->workerDtorLive);
     }
 }

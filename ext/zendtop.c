@@ -251,6 +251,12 @@ typedef struct {
 } zt_dtor_call_t;
 
 typedef struct {
+    uintptr_t ptr;
+    uint32_t handle;
+    uint32_t pad;
+} zt_dtor_slot_t;
+
+typedef struct {
     zend_fiber_context *fiber;
     uint64_t paused_ns;
     uint64_t pause_start_ns;
@@ -471,7 +477,8 @@ ZEND_BEGIN_MODULE_GLOBALS(zendtop)
     /* Worker destructor attribution state kept at tail so hot globals stay cache-aligned. */
     HashTable *dtor_first;       /* Tier 2: persistent HashTable of cross-capture weak survivors */
     zend_object *dtor_last_obj;  /* Tier 0: 1-slot LIFO cache for zero-probe short-lived churn */
-    uintptr_t *dtor_cur;         /* Tier 1: C-heap open-addressed table for concurrent in-capture ctors */
+    uint32_t dtor_last_handle;   /* Immutable object handle for safe live-store verification */
+    zt_dtor_slot_t *dtor_cur;    /* Tier 1: C-heap open-addressed table for concurrent in-capture ctors */
     zt_dtor_call_t *dtor_calls;  /* Lazy C-heap array of observed __destruct() calls in this capture */
     uint32_t dtor_cur_count;
     uint32_t dtor_cur_used;
@@ -3312,16 +3319,16 @@ static inline uint32_t zt_dtor_cur_hash(uintptr_t ptr) {
 }
 
 static void zt_dtor_cur_compact(void) {
-    uintptr_t tmp[ZT_DTOR_CUR_CAP];
+    zt_dtor_slot_t tmp[ZT_DTOR_CUR_CAP];
     memset(tmp, 0, sizeof(tmp));
-    uintptr_t *cur = ZTG(dtor_cur);
+    zt_dtor_slot_t *cur = ZTG(dtor_cur);
     uint32_t count = 0;
     for (uint32_t i = 0; i < ZT_DTOR_CUR_CAP; i++) {
-        uintptr_t k = cur[i];
+        uintptr_t k = cur[i].ptr;
         if (k > ZT_DTOR_TOMBSTONE) {
             uint32_t idx = zt_dtor_cur_hash(k);
-            while (tmp[idx] != 0) idx = (idx + 1U) & ZT_DTOR_CUR_MASK;
-            tmp[idx] = k;
+            while (tmp[idx].ptr != 0) idx = (idx + 1U) & ZT_DTOR_CUR_MASK;
+            tmp[idx] = cur[i];
             count++;
         }
     }
@@ -3331,22 +3338,22 @@ static void zt_dtor_cur_compact(void) {
 }
 
 static inline bool zt_dtor_cur_find(const zend_object *obj) {
-    uintptr_t *cur = ZTG(dtor_cur);
+    zt_dtor_slot_t *cur = ZTG(dtor_cur);
     if (!cur || ZTG(dtor_cur_count) == 0) return false;
     uintptr_t k = (uintptr_t)obj;
     uint32_t idx = zt_dtor_cur_hash(k);
     for (;;) {
-        uintptr_t slot = cur[idx];
+        uintptr_t slot = cur[idx].ptr;
         if (slot == k) return true;
         if (slot == 0) return false;
         idx = (idx + 1U) & ZT_DTOR_CUR_MASK;
     }
 }
 
-static inline int zt_dtor_cur_insert(zend_object *obj) {
-    uintptr_t *cur = ZTG(dtor_cur);
+static inline int zt_dtor_cur_insert(zend_object *obj, uint32_t handle) {
+    zt_dtor_slot_t *cur = ZTG(dtor_cur);
     if (UNEXPECTED(!cur)) {
-        cur = (uintptr_t *)calloc(ZT_DTOR_CUR_CAP, sizeof(uintptr_t));
+        cur = (zt_dtor_slot_t *)calloc(ZT_DTOR_CUR_CAP, sizeof(zt_dtor_slot_t));
         if (!cur) return -1;
         ZTG(dtor_cur) = cur;
         ZTG(dtor_cur_count) = 0;
@@ -3359,11 +3366,16 @@ static inline int zt_dtor_cur_insert(zend_object *obj) {
     uint32_t idx = zt_dtor_cur_hash(k);
     uint32_t first_tomb = ZT_DTOR_CUR_CAP;
     for (;;) {
-        uintptr_t slot = cur[idx];
-        if (slot == k) return 0;
+        uintptr_t slot = cur[idx].ptr;
+        if (slot == k) {
+            cur[idx].handle = handle;
+            return 0;
+        }
         if (slot == 0) {
             uint32_t dst = (first_tomb < ZT_DTOR_CUR_CAP) ? first_tomb : idx;
-            cur[dst] = k;
+            cur[dst].ptr = k;
+            cur[dst].handle = handle;
+            cur[dst].pad = 0;
             ZTG(dtor_cur_count)++;
             if (dst == idx) ZTG(dtor_cur_used)++;
             return 1;
@@ -3376,17 +3388,18 @@ static inline int zt_dtor_cur_insert(zend_object *obj) {
 }
 
 static inline bool zt_dtor_cur_del(const zend_object *obj) {
-    uintptr_t *cur = ZTG(dtor_cur);
+    zt_dtor_slot_t *cur = ZTG(dtor_cur);
     if (!cur || ZTG(dtor_cur_count) == 0) return false;
     uintptr_t k = (uintptr_t)obj;
     uint32_t idx = zt_dtor_cur_hash(k);
     for (;;) {
-        uintptr_t slot = cur[idx];
+        uintptr_t slot = cur[idx].ptr;
         if (slot == k) {
-            cur[idx] = ZT_DTOR_TOMBSTONE;
+            cur[idx].ptr = ZT_DTOR_TOMBSTONE;
+            cur[idx].handle = 0;
             ZTG(dtor_cur_count)--;
             if (ZTG(dtor_cur_count) == 0 && ZTG(dtor_cur_used) >= 256U) {
-                memset(cur, 0, ZT_DTOR_CUR_CAP * sizeof(uintptr_t));
+                memset(cur, 0, ZT_DTOR_CUR_CAP * sizeof(zt_dtor_slot_t));
                 ZTG(dtor_cur_used) = 0;
             }
             return true;
@@ -3410,11 +3423,14 @@ static bool zt_dtor_add_weak(zend_object *obj, zend_long seq_val) {
     return zend_weakrefs_hash_add(ZTG(dtor_first), obj, &seq) != NULL;
 }
 
-static inline void zt_dtor_promote_one(zend_object *obj, zend_long seq_val) {
-    uint32_t h = obj->handle;
+static inline void zt_dtor_promote_one(zend_object *obj, uint32_t h, zend_long seq_val) {
+    /* Verify live identity through the object store before touching obj memory. */
     if (EG(objects_store).object_buckets
         && h < EG(objects_store).top
-        && EG(objects_store).object_buckets[h] == obj) {
+        && EG(objects_store).object_buckets[h] == obj
+        && obj->ce
+        && obj->ce->destructor
+        && ZEND_USER_CODE(obj->ce->destructor->type)) {
         if (!zt_dtor_add_weak(obj, seq_val)) {
             ZTG(dtor_skipped)++;
         }
@@ -3424,20 +3440,21 @@ static inline void zt_dtor_promote_one(zend_object *obj, zend_long seq_val) {
 static void zt_dtor_promote_survivors(void) {
     zend_long seq_val = ZTG(dtor_capture_seq);
     if (ZTG(dtor_last_obj)) {
-        zt_dtor_promote_one(ZTG(dtor_last_obj), seq_val);
+        zt_dtor_promote_one(ZTG(dtor_last_obj), ZTG(dtor_last_handle), seq_val);
         ZTG(dtor_last_obj) = NULL;
+        ZTG(dtor_last_handle) = 0;
     }
-    uintptr_t *cur = ZTG(dtor_cur);
+    zt_dtor_slot_t *cur = ZTG(dtor_cur);
     if (!cur || ZTG(dtor_cur_count) == 0) {
         return;
     }
     for (uint32_t i = 0; i < ZT_DTOR_CUR_CAP; i++) {
-        uintptr_t k = cur[i];
+        uintptr_t k = cur[i].ptr;
         if (k > ZT_DTOR_TOMBSTONE) {
-            zt_dtor_promote_one((zend_object *)k, seq_val);
+            zt_dtor_promote_one((zend_object *)k, cur[i].handle, seq_val);
         }
     }
-    memset(cur, 0, ZT_DTOR_CUR_CAP * sizeof(uintptr_t));
+    memset(cur, 0, ZT_DTOR_CUR_CAP * sizeof(zt_dtor_slot_t));
     ZTG(dtor_cur_count) = 0;
     ZTG(dtor_cur_used) = 0;
 }
@@ -3454,6 +3471,7 @@ static ZEND_COLD void zt_dtor_ctor_slow(zend_object *obj) {
             return;
         }
         ZTG(dtor_last_obj) = obj;
+        ZTG(dtor_last_handle) = obj->handle;
         return;
     }
     if (zt_dtor_cur_find(obj)) return;
@@ -3461,11 +3479,12 @@ static ZEND_COLD void zt_dtor_ctor_slow(zend_object *obj) {
         ZTG(dtor_skipped)++;
         return;
     }
-    if (zt_dtor_cur_insert(ZTG(dtor_last_obj)) < 0) {
+    if (zt_dtor_cur_insert(ZTG(dtor_last_obj), ZTG(dtor_last_handle)) < 0) {
         ZTG(dtor_skipped)++;
         return;
     }
     ZTG(dtor_last_obj) = obj;
+    ZTG(dtor_last_handle) = obj->handle;
 }
 
 static void zendtop_ctor_fcall_begin(zend_execute_data *ex) {
@@ -3474,11 +3493,15 @@ static void zendtop_ctor_fcall_begin(zend_execute_data *ex) {
         return;
     }
     zend_object *obj = Z_OBJ(ex->This);
-    if (!obj->ce->destructor || UNEXPECTED(ZTG(dtor_last_obj) == obj)) {
+    if (!obj->ce->destructor
+        || !ZEND_USER_CODE(obj->ce->destructor->type)
+        || (obj->ce->destructor->common.fn_flags & ZEND_ACC_GENERATOR)
+        || UNEXPECTED(ZTG(dtor_last_obj) == obj)) {
         return;
     }
     if (EXPECTED(ZTG(dtor_last_obj) == NULL && ZTG(dtor_cur_count) == 0 && ZTG(dtor_first) == NULL)) {
         ZTG(dtor_last_obj) = obj;
+        ZTG(dtor_last_handle) = obj->handle;
         return;
     }
     zt_dtor_ctor_slow(obj);
@@ -3490,6 +3513,7 @@ static void zendtop_ctor_fcall_end(zend_execute_data *ex, zval *retval) {
         bool removed = false;
         if (ZTG(dtor_last_obj) == obj) {
             ZTG(dtor_last_obj) = NULL;
+            ZTG(dtor_last_handle) = 0;
             removed = true;
         } else if (zt_dtor_cur_del(obj)) {
             removed = true;
@@ -3559,35 +3583,40 @@ static void zendtop_dtor_fcall_begin(zend_execute_data *ex) {
 static void zendtop_dtor_fcall_end(zend_execute_data *ex, zval *retval) {
     if (EXPECTED(ZTG(active) && ZTG(programmatic))) {
         zt_stack_t *st = ZTG(current_stack);
+        zend_object *obj = NULL;
         if (EXPECTED(st && st->dtor_depth > 0 && st->depth > 0)) {
             zt_dtor_entry_t *de = &st->dtor_stack[st->dtor_depth - 1];
             if (EXPECTED(de->frame_depth == st->depth - 1 && st->frames[de->frame_depth].ex == ex)) {
-                zend_object *obj = de->obj;
+                obj = de->obj;
                 st->active_dtor_call = de->prev_call;
                 st->dtor_depth--;
-                if (EXPECTED(obj && (OBJ_FLAGS(obj) & IS_OBJ_DESTRUCTOR_CALLED))) {
-                    bool nested_same = false;
-                    if (UNEXPECTED(st->dtor_depth > 0)) {
-                        for (uint32_t i = st->dtor_depth; i > 0; i--) {
-                            if (st->dtor_stack[i - 1].obj == obj) {
-                                nested_same = true;
-                                break;
-                            }
-                        }
+            }
+        }
+        if (UNEXPECTED(!obj && Z_TYPE(ex->This) == IS_OBJECT)) {
+            obj = Z_OBJ(ex->This);
+        }
+        if (EXPECTED(obj && (OBJ_FLAGS(obj) & IS_OBJ_DESTRUCTOR_CALLED))) {
+            bool nested_same = false;
+            if (UNEXPECTED(st && st->dtor_depth > 0)) {
+                for (uint32_t i = st->dtor_depth; i > 0; i--) {
+                    if (st->dtor_stack[i - 1].obj == obj) {
+                        nested_same = true;
+                        break;
                     }
-                    if (EXPECTED(!nested_same)) {
-                        bool removed = false;
-                        if (EXPECTED(ZTG(dtor_last_obj) == obj)) {
-                            ZTG(dtor_last_obj) = NULL;
-                            removed = true;
-                        } else if (ZTG(dtor_cur_count) > 0 && zt_dtor_cur_del(obj)) {
-                            removed = true;
-                        }
-                        if (UNEXPECTED(removed && GC_REFCOUNT(obj) > 2)) {
-                            /* Resurrected in __destruct() or inside gc_collect_cycles(): track via weakref. */
-                            zt_dtor_add_weak(obj, ZTG(dtor_capture_seq));
-                        }
-                    }
+                }
+            }
+            if (EXPECTED(!nested_same)) {
+                bool removed = false;
+                if (EXPECTED(ZTG(dtor_last_obj) == obj)) {
+                    ZTG(dtor_last_obj) = NULL;
+                    ZTG(dtor_last_handle) = 0;
+                    removed = true;
+                } else if (ZTG(dtor_cur_count) > 0 && zt_dtor_cur_del(obj)) {
+                    removed = true;
+                }
+                if (UNEXPECTED(removed && GC_REFCOUNT(obj) > 2)) {
+                    /* Resurrected in __destruct() or inside gc_collect_cycles(): track via weakref. */
+                    zt_dtor_add_weak(obj, ZTG(dtor_capture_seq));
                 }
             }
         }
@@ -4818,6 +4847,7 @@ static PHP_RINIT_FUNCTION(zendtop) {
     bool has_ini_scope = zt_has_ini_scope();
     ZTG(dtor_first) = NULL;
     ZTG(dtor_last_obj) = NULL;
+    ZTG(dtor_last_handle) = 0;
     ZTG(dtor_cur) = NULL;
     ZTG(dtor_calls) = NULL;
     ZTG(dtor_cur_count) = 0;
@@ -4885,6 +4915,7 @@ static PHP_RSHUTDOWN_FUNCTION(zendtop) {
         ZTG(dtor_first) = NULL;
     }
     ZTG(dtor_last_obj) = NULL;
+    ZTG(dtor_last_handle) = 0;
     free(ZTG(dtor_cur));
     ZTG(dtor_cur) = NULL;
     free(ZTG(dtor_calls));
