@@ -22,21 +22,35 @@ final class QueryNormalizer
 
     private const COMMENT = '/\*(?!\!)[\s\S]*?(?:\*/|\z)|--[^\r\n]*';
 
-    private const MAX_ANALYSIS_CACHE = 4096;
+    protected const MAX_ANALYSIS_CACHE = 4096;
 
     /** @var array<string, string> */
-    private static array $normalizePatterns = [];
+    protected static array $collapsedCache = [];
 
+    /** @var array<string, string> */
+    protected static array $normalizePatterns = [];
+
+    /** @var array<string, string> */
+    protected static array $normalizedCache = [];
+
+    /**
+     * Normalize SQL literals, comments, and repeated value lists for grouping.
+     */
     public static function normalize(string $sql, string $driver = ''): string
     {
         // Double quotes can enclose values on MySQL and SQLite. Keep SQLite table
         // names for grouping and write diffs, but suppress ambiguous expressions.
         $driverKey = 'sqlite' === $driver || 'pgsql' === $driver ? $driver : '';
+        $cacheKey = $driverKey."\0".$sql;
+        if (isset(self::$normalizedCache[$cacheKey])) {
+            return self::$normalizedCache[$cacheKey];
+        }
+
         if (!isset(self::$normalizePatterns[$driverKey])) {
             $quoted = 'sqlite' === $driverKey ? self::SQLITE_QUOTED : self::QUOTED;
             $table = 'pgsql' !== $driverKey ? '(?i:\b(?<keyword>FROM|JOIN|INTO|UPDATE|TABLE))\s+("[a-zA-Z_]\w*")|' : '';
             $comment = 'pgsql' !== $driverKey && 'sqlite' !== $driverKey ? '#[^\r\n]*|' : '';
-            self::$normalizePatterns[$driverKey] = '~'.$table.$quoted.'|'.$comment.self::COMMENT.'|\b0[xX][0-9a-fA-F]+\b|(?<![$?])\b\d+(?:\.\d+)?(?:[eE][+-]?\d+)?\b|\s+~';
+            self::$normalizePatterns[$driverKey] = '~'.$table.$quoted.'|'.$comment.self::COMMENT.'|\b0[xX][0-9a-fA-F]+\b|(?<![$?])\b\d+(?:\.\d+)?(?:[eE][+-]?\d+)?\b|[\t\n\r\f\v]+| {2,}~';
         }
         $pattern = self::$normalizePatterns[$driverKey];
 
@@ -52,7 +66,7 @@ final class QueryNormalizer
             if ('"' === $first || '`' === $first) {
                 return $tok;
             }
-            if ('/' === $first || '-' === $first || '#' === $first || '' === trim($tok)) {
+            if ('/' === $first || '-' === $first || '#' === $first || ' ' === $first || '' === trim($tok)) {
                 return ' ';
             }
 
@@ -65,7 +79,13 @@ final class QueryNormalizer
         // Collapse VALUES (?, ...), (?, ...) multi-row inserts
         $s = preg_replace('/\bVALUES\s*(\(\s*-?\?(?:\s*,\s*-?\?)*\s*\))(?:\s*,\s*\(\s*-?\?(?:\s*,\s*-?\?)*\s*\))+/i', 'VALUES $1, ...', $s) ?? $s;
 
-        return Format::sanitizeText($s);
+        $normalized = Format::sanitizeText($s);
+        if (\count(self::$normalizedCache) >= self::MAX_ANALYSIS_CACHE) {
+            self::$normalizedCache = [];
+        }
+        self::$normalizedCache[$cacheKey] = $normalized;
+
+        return $normalized;
     }
 
     public static function isControlStatement(string $normalizedSql): bool
@@ -92,28 +112,18 @@ final class QueryNormalizer
     {
         /** @var array<string, array{normalized: string, sample: string, caller: string, file: string, line: int, driver: string, async: bool, count: int, totalNs: int, maxNs: int, totalAlloc: int, perProc: array<int, array{count: int, sample: string, identical: bool}>, nodeNs: array<int, int>}> $buckets */
         $buckets = [];
-        /** @var array<string, string> $normCache */
-        $normCache = [];
-        /** @var array<string, string> $collapsedCache */
-        $collapsedCache = [];
-        $collapsePattern = '~(?:'.self::QUOTED.')(*SKIP)(*F)|\s+~';
+        $collapsePattern = '~(?:'.self::QUOTED.')(*SKIP)(*F)|[\t\n\r\f\v]+| {2,}~';
 
         foreach ($events as $ev) {
-            $normKey = $ev->driver."\0".$ev->sql;
-            $norm = $normCache[$normKey] ?? null;
-            if (null === $norm) {
-                $norm = self::normalize($ev->sql, $ev->driver);
-                if (\count($normCache) < self::MAX_ANALYSIS_CACHE) {
-                    $normCache[$normKey] = $norm;
-                }
-            }
+            $norm = self::normalize($ev->sql, $ev->driver);
 
-            $rawCollapsed = $collapsedCache[$ev->sql] ?? null;
+            $rawCollapsed = self::$collapsedCache[$ev->sql] ?? null;
             if (null === $rawCollapsed) {
                 $rawCollapsed = trim(preg_replace($collapsePattern, ' ', $ev->sql) ?? $ev->sql);
-                if (\count($collapsedCache) < self::MAX_ANALYSIS_CACHE) {
-                    $collapsedCache[$ev->sql] = $rawCollapsed;
+                if (\count(self::$collapsedCache) >= self::MAX_ANALYSIS_CACHE) {
+                    self::$collapsedCache = [];
                 }
+                self::$collapsedCache[$ev->sql] = $rawCollapsed;
             }
             $key = $ev->driver."\0".($ev->async ? '1' : '0')."\0".$norm."\0".$ev->caller."\0".$ev->file."\0".$ev->line;
 

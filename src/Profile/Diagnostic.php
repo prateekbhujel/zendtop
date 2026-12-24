@@ -42,6 +42,7 @@ final readonly class Diagnostic
         public ?int $httpGroupIndex = null,
         public array $endpoints = [],
         public ?int $redisGroupIndex = null,
+        public ?int $appFuncId = null,
     ) {}
 
     public function shortLocation(): string

@@ -180,11 +180,9 @@ final class HtmlFlamegraphExporter
         }
 
         $timeline = [];
-        $sqlNormCache = [];
         foreach (\array_slice($events, 0, self::MAX_WATERFALL_EVENTS) as $ev) {
             if ($ev instanceof SqlEvent) {
-                $nk = $ev->driver."\0".$ev->sql;
-                $label = $sqlNormCache[$nk] ??= QueryNormalizer::normalize($ev->sql, $ev->driver);
+                $label = QueryNormalizer::normalize($ev->sql, $ev->driver);
                 $kind = 'sql';
             } elseif ($ev instanceof RedisEvent) {
                 $label = 'direct' === $ev->mode
@@ -253,11 +251,19 @@ final class HtmlFlamegraphExporter
 
         $diagnostics = [];
         foreach ($profile->diagnostics(false) as $d) {
+            $mode = \ZendTop\Profile\Diagnostic::KIND_MEMORY === $d->kind ? 'memory' : 'time';
             $nodeId = null;
             if (null !== $d->funcId) {
-                $hottest = $profile->hottestNodeForFunc($d->funcId, \ZendTop\Profile\Diagnostic::KIND_MEMORY === $d->kind ? 'memory' : 'time');
+                $hottest = $profile->hottestNodeForFunc($d->funcId, $mode);
                 if (null !== $hottest) {
                     $nodeId = $hottest->id;
+                }
+            }
+            $appNodeId = null;
+            if (null !== $d->appFuncId && $d->appFuncId !== $d->funcId) {
+                $appHottest = $profile->hottestNodeForFunc($d->appFuncId, $mode);
+                if (null !== $appHottest) {
+                    $appNodeId = $appHottest->id;
                 }
             }
             $diagnostics[] = [
@@ -272,6 +278,8 @@ final class HtmlFlamegraphExporter
                 'callPath' => $d->callPath,
                 'sql' => $d->sqlQuery,
                 'nodeId' => $nodeId,
+                'appNodeId' => $appNodeId,
+                'appCaller' => $d->metrics['App caller'] ?? null,
             ];
         }
 
@@ -372,7 +380,7 @@ final class HtmlFlamegraphExporter
             }
         }
 
-        /** @var array<string, array{name: string, kind: string, selfNs: int, selfNet: int, calls: int, vendor: bool, methods: list<array<string, mixed>>}> $groups */
+        /** @var array<string, array{name: string, kind: string, selfNs: int, selfNet: int, calls: int, vendor: bool, app: bool, methods: list<array<string, mixed>>}> $groups */
         $groups = [];
         $anonymous = [];
         foreach ($profile->funcs as $f) {
@@ -417,6 +425,7 @@ final class HtmlFlamegraphExporter
                     'selfNet' => 0,
                     'calls' => 0,
                     'vendor' => true,
+                    'app' => false,
                     'methods' => [],
                 ];
             }
@@ -425,6 +434,7 @@ final class HtmlFlamegraphExporter
             $groups[$key]['selfNet'] += $f->selfNetAlloc;
             $groups[$key]['calls'] += $f->calls;
             $groups[$key]['vendor'] = $groups[$key]['vendor'] && $f->isVendorOrCore();
+            $groups[$key]['app'] = $groups[$key]['app'] || (!$f->internal && !$f->isVendorOrCore() && !$f->isEngineSynthetic() && 'runtime' !== $kind);
             $groups[$key]['methods'][] = [
                 'name' => $method,
                 'fullName' => $clean,
@@ -665,9 +675,13 @@ final class HtmlFlamegraphExporter
   .frame:focus rect, .frame:focus-visible rect { stroke:var(--fg-bright); stroke-width:2; }
   .frame.is-selected rect { stroke:var(--copper); stroke-width:2; }
   .class-controls { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px 12px; margin-bottom:10px; font-size:12px; color:var(--muted); }
+  .class-actions { display:flex; flex-wrap:wrap; align-items:center; gap:8px; }
   .class-sort-group { display:inline-flex; background:var(--panel); border:1px solid var(--border); border-radius:var(--radius-sm); padding:2px; gap:2px; }
   .class-sort-group button { border:0; background:transparent; padding:4px 9px; font-size:11px; border-radius:4px; }
   .class-sort-group button.active { background:var(--copper); color:var(--copper-fg); font-weight:600; }
+  .cls-filter { padding:5px 10px; font-size:11px; border-radius:var(--radius-sm); }
+  .cls-filter.active { background:var(--copper-soft); border-color:var(--copper-border); color:var(--fg-bright); font-weight:600; }
+  .class-empty { padding:16px 14px; font-size:12px; color:var(--muted); }
   .class-list { background:var(--panel); border:1px solid var(--border); border-radius:var(--radius); overflow:hidden; }
   .class-columns { color:var(--muted); background:var(--surface); font-weight:600; text-align:right; }
   .class-columns span:first-child { text-align:left; }
@@ -722,6 +736,8 @@ final class HtmlFlamegraphExporter
     padding:7px 10px; font:12px/1.4 var(--font-mono); color:var(--fg); overflow-wrap:anywhere;
   }
   .diag-foot { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px; font:11px/1.3 var(--font-mono); color:var(--muted); }
+  .diag-actions { display:inline-flex; flex-wrap:wrap; gap:6px; align-items:center; }
+  .diag-jump-app { border-color:var(--copper-border); color:var(--copper); }
   @media (max-width:760px) {
     .kpi-grid { grid-template-columns:repeat(2, minmax(0, 1fr)); gap:12px 0; padding:12px 0; }
     .kpi-card { padding:0 12px; gap:2px; }
@@ -936,6 +952,7 @@ window.ZendTopReport = (function () {
     const wfEl = container.querySelector('.zt-waterfall-wrap');
     let classSort = 'selfNs';
     let showAllClasses = false;
+    let appOnlyClasses = false;
     const expandedClasses = new Set();
     const searchInput = container.querySelector('.zt-search');
     const searchStatusEl = container.querySelector('.zt-search-status');
@@ -1412,9 +1429,14 @@ window.ZendTopReport = (function () {
         const pathHtml = (d.callPath && d.callPath.length)
           ? `<span>${d.callPath.slice(-4).map(esc).join(' &rsaquo; ')}</span>`
           : (d.loc ? `<span>${esc(d.loc)}</span>` : '<span></span>');
-        const jumpHtml = d.nodeId !== null && d.nodeId !== undefined
-          ? `<button type="button" class="diag-jump-btn" data-di="${idx}">Show in flamegraph</button>`
-          : '';
+        const jumpBtns = [];
+        if (d.appNodeId !== null && d.appNodeId !== undefined && d.appNodeId !== d.nodeId) {
+          jumpBtns.push(`<button type="button" class="diag-jump-btn diag-jump-app" data-di="${idx}" data-target="app">Jump to app caller</button>`);
+        }
+        if (d.nodeId !== null && d.nodeId !== undefined) {
+          jumpBtns.push(`<button type="button" class="diag-jump-btn" data-di="${idx}" data-target="self">Show in flamegraph</button>`);
+        }
+        const jumpHtml = jumpBtns.length ? `<span class="diag-actions">${jumpBtns.join('')}</span>` : '';
         return `<article class="diag-card">`
           + `<div class="diag-head"><div class="diag-left"><span class="flag ${badgeCls(d.kind)}">${esc(d.badge)}</span><span class="diag-title">${esc(d.title)}</span></div><span class="diag-impact">${esc(d.impact)}</span></div>`
           + `<div class="diag-advice">${esc(d.advice)}</div>`
@@ -1427,7 +1449,12 @@ window.ZendTopReport = (function () {
       diagEl.querySelectorAll('.diag-jump-btn').forEach(btn => {
         btn.addEventListener('click', () => {
           const d = diags[Number(btn.dataset.di)];
-          if (d) jumpToCaller(d.nodeId, d.loc || d.title, d.title, `${d.badge} ${d.impact}`, true);
+          if (!d) return;
+          if (btn.dataset.target === 'app') {
+            jumpToCaller(d.appNodeId, d.appCaller || d.title, d.appCaller || d.title, `${d.badge} app caller`, true);
+          } else {
+            jumpToCaller(d.nodeId, d.loc || d.title, d.title, `${d.badge} ${d.impact}`, true);
+          }
         });
       });
     }
@@ -1545,16 +1572,19 @@ window.ZendTopReport = (function () {
         classesEl.innerHTML = '';
         return;
       }
-      const sorted = [...classes].sort((a, b) => {
+      const totalSelfNs = Math.max(1, classes.reduce((s, g) => s + Math.max(0, g.selfNs), 0));
+      const appCount = classes.filter(g => g.app).length;
+      const hasNonApp = appCount < classes.length;
+      const filtered = appOnlyClasses ? classes.filter(g => g.app) : classes;
+      const sorted = [...filtered].sort((a, b) => {
         if (classSort === 'selfNet') return (Math.abs(b.selfNet) - Math.abs(a.selfNet)) || (b.selfNs - a.selfNs);
         if (classSort === 'calls') return (b.calls - a.calls) || (b.selfNs - a.selfNs);
         return (b.selfNs - a.selfNs) || (Math.abs(b.selfNet) - Math.abs(a.selfNet));
       });
       const limit = showAllClasses ? sorted.length : Math.min(15, sorted.length);
       const visible = sorted.slice(0, limit);
-      const totalSelfNs = Math.max(1, sorted.reduce((s, g) => s + Math.max(0, g.selfNs), 0));
 
-      const rowsHtml = visible.map(g => {
+      const rowsHtml = visible.length ? visible.map(g => {
         const pct = ((Math.max(0, g.selfNs) / totalSelfNs) * 100).toFixed(1) + '%';
         const unit = g.kind === 'function' ? ['func', 'funcs'] : g.kind === 'closure' ? ['closure', 'closures'] : g.kind === 'runtime' ? ['frame', 'frames'] : ['method', 'methods'];
         const methodWord = g.methods.length === 1 ? `1 ${unit[0]}` : `${g.methods.length} ${unit[1]}`;
@@ -1567,21 +1597,26 @@ window.ZendTopReport = (function () {
           + `</summary>`
           + `<div class="class-methods"></div>`
           + `</details>`;
-      }).join('');
+      }).join('') : `<div class="class-empty">No application classes or functions in this capture.</div>`;
 
       const moreBtn = sorted.length > limit
         ? `<div class="class-more"><button type="button" class="btn-classes-more">Show all ${sorted.length} groups</button></div>`
         : '';
 
+      const titleCount = appOnlyClasses ? `${sorted.length} app of ${classes.length}` : `${sorted.length}`;
+      const appFilterHtml = hasNonApp
+        ? `<button type="button" class="cls-filter ${appOnlyClasses ? 'active' : ''}" aria-pressed="${appOnlyClasses}">App only (${appCount})</button>`
+        : '';
+
       classesEl.innerHTML =
-        `<div class="section-title"><span>Classes &amp; Scopes (${sorted.length})</span><span class="sec-meta">${classSort === 'selfNet' ? 'Largest change first' : ''}</span></div>`
+        `<div class="section-title"><span>Classes &amp; Scopes (${titleCount})</span><span class="sec-meta">${classSort === 'selfNet' ? 'Largest change first' : ''}</span></div>`
         + `<div class="class-controls">`
         + `<span>Net memory = allocations minus frees during the call.</span>`
-        + `<span class="class-sort-group">`
+        + `<span class="class-actions">${appFilterHtml}<span class="class-sort-group">`
         + `<button type="button" class="cls-sort ${classSort === 'selfNs' ? 'active' : ''}" data-sort="selfNs">Self time</button>`
         + `<button type="button" class="cls-sort ${classSort === 'selfNet' ? 'active' : ''}" data-sort="selfNet">Net memory</button>`
         + `<button type="button" class="cls-sort ${classSort === 'calls' ? 'active' : ''}" data-sort="calls">Calls</button>`
-        + `</span></div>`
+        + `</span></span></div>`
         + `<div class="class-list"><div class="class-columns"><span>Class or scope</span><span>Calls</span><span>Self time</span><span>Net memory</span></div>${rowsHtml}</div>${moreBtn}`;
 
       classesEl.querySelectorAll('.class-item').forEach((el, i) => {
@@ -1596,6 +1631,14 @@ window.ZendTopReport = (function () {
           }
         });
       });
+      const filterBtn = classesEl.querySelector('.cls-filter');
+      if (filterBtn) {
+        filterBtn.addEventListener('click', () => {
+          appOnlyClasses = !appOnlyClasses;
+          renderClasses();
+          classesEl.querySelector('.cls-filter')?.focus({ preventScroll: true });
+        });
+      }
       classesEl.querySelectorAll('.cls-sort').forEach(btn => {
         btn.setAttribute('aria-pressed', btn.dataset.sort === classSort);
         btn.addEventListener('click', () => {

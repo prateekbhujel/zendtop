@@ -45,7 +45,9 @@ tar -xzf "${TMP_DIR}/zendtop.tar.gz" -C "${TMP_DIR}"
 SRC_DIR="$(find "${TMP_DIR}" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
 
 rm -rf "${INSTALL_DIR}/bin" "${INSTALL_DIR}/src" "${INSTALL_DIR}/ext" "${INSTALL_DIR}/scripts" "${INSTALL_DIR}/examples"
-cp -R "${SRC_DIR}/bin" "${SRC_DIR}/src" "${SRC_DIR}/ext" "${SRC_DIR}/scripts" "${SRC_DIR}/examples" "${INSTALL_DIR}/"
+mkdir -p "${INSTALL_DIR}/scripts"
+cp -R "${SRC_DIR}/bin" "${SRC_DIR}/src" "${SRC_DIR}/ext" "${INSTALL_DIR}/"
+cp "${SRC_DIR}/scripts/build-ext.sh" "${INSTALL_DIR}/scripts/build-ext.sh"
 chmod +x "${INSTALL_DIR}/bin/zendtop" "${INSTALL_DIR}/scripts/build-ext.sh"
 
 ln -sf "${INSTALL_DIR}/bin/zendtop" "${BIN_DIR}/zendtop"

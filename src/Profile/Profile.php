@@ -315,16 +315,13 @@ final class Profile
     }
 
     /** @return array<string, string> */
-    private function buildSqlGroupDtorNotes(): array
+    protected function buildSqlGroupDtorNotes(): array
     {
         /** @var array<string, array{total: int, inDtor: int, funcs: array<string, true>, origins: array<string, int>}> $buckets */
         $buckets = [];
-        /** @var array<string, string> $normCache */
-        $normCache = [];
 
         foreach ($this->sqlEvents as $ev) {
-            $nk = $ev->driver."\0".$ev->sql;
-            $norm = $normCache[$nk] ??= QueryNormalizer::normalize($ev->sql, $ev->driver);
+            $norm = QueryNormalizer::normalize($ev->sql, $ev->driver);
             $key = $ev->driver."\0".($ev->async ? '1' : '0')."\0".$norm."\0".$ev->caller."\0".$ev->file."\0".$ev->line;
 
             if (!isset($buckets[$key])) {
@@ -574,6 +571,67 @@ final class Profile
     }
 
     /**
+     * Walk up the call tree from a vendor, internal, or synthetic frame to find
+     * the nearest application frame that triggered it.
+     */
+    public function nearestAppCaller(?CallNode $node): ?CallNode
+    {
+        if (null === $node) {
+            return null;
+        }
+        if (!$node->func->isVendorOrCore() && !$node->func->internal && !$node->func->isEngineSynthetic()) {
+            return null;
+        }
+
+        $seen = [$node->id => true];
+        $cur = $node->parentId >= 0 ? ($this->nodes[$node->parentId] ?? null) : null;
+        $mainFallback = null;
+
+        while (null !== $cur && !isset($seen[$cur->id])) {
+            $seen[$cur->id] = true;
+            $f = $cur->func;
+            if (!$f->isVendorOrCore() && !$f->internal && !$f->isEngineSynthetic() && '' !== $f->file) {
+                if (!str_starts_with($f->name, '{main')) {
+                    return $cur;
+                }
+                $mainFallback ??= $cur;
+            }
+            $cur = $cur->parentId >= 0 ? ($this->nodes[$cur->parentId] ?? null) : null;
+        }
+
+        return $mainFallback;
+    }
+
+    /**
+     * Attach the nearest application caller to a vendor or internal finding
+     * without leaking full local directory paths in browser reports.
+     *
+     * @param array<string, string> $metrics
+     */
+    protected function attachAppCaller(array &$metrics, string &$advice, ?CallNode $node): ?CallNode
+    {
+        $app = $this->nearestAppCaller($node);
+        if (null === $app) {
+            return null;
+        }
+
+        $appName = Format::cleanFuncName($app->func->name);
+        $appLoc = '' !== $app->func->file
+            ? basename(str_replace('\\', '/', $app->func->file)).($app->func->line > 0 ? ':'.$app->func->line : '')
+            : '';
+        $label = '' !== $appLoc ? "{$appName} ({$appLoc})" : $appName;
+        $metrics['App caller'] = $label;
+
+        if (!str_contains($advice, $appName)) {
+            $advice .= " Triggered by {$label}.";
+        } elseif ('' !== $appLoc && !str_contains($advice, $appLoc)) {
+            $advice .= " App source: {$appLoc}.";
+        }
+
+        return $app;
+    }
+
+    /**
      * @return list<Diagnostic>
      */
     public function diagnostics(bool $resolveTemplates = true): array
@@ -653,6 +711,7 @@ final class Profile
             if (null !== $loopParent) {
                 $metrics['Loop caller'] = Format::cleanFuncName($loopParent->func->name).' ('.$loopParent->calls.'x)';
             }
+            $appCaller = $this->attachAppCaller($metrics, $advice, $node);
 
             $out[] = new Diagnostic(
                 kind: $isN1 ? ($g->identicalRaw ? Diagnostic::KIND_SQL_DUP : Diagnostic::KIND_N_PLUS_ONE) : Diagnostic::KIND_SQL_SLOW,
@@ -676,6 +735,7 @@ final class Profile
                 sqlQuery: $g->normalizedSql,
                 sqlGroupIndex: $idx,
                 funcId: $node?->funcId,
+                appFuncId: $appCaller?->funcId,
             );
 
             if (\count($out) >= 3) {
@@ -704,24 +764,28 @@ final class Profile
                     break;
                 }
             }
+            $txAdvice = sprintf('%s ran %d HTTP %s (%s) inside an open %s transaction. Move external I/O outside if it does not require the transaction.', $txCaller, $txCount, 1 === $txCount ? 'call' : 'calls', Format::ns($txWallNs), $txDrvLabel);
+            $txMetrics = [
+                'HTTP in TX' => Format::count($txCount).'x',
+                'HTTP time' => Format::ns($txWallNs).' ('.Format::pct($txWallNs, $duration).')',
+                'Slowest call' => Format::ns($hottestTx->ns),
+                'Caller' => $txCaller,
+            ];
+            $txApp = $this->attachAppCaller($txMetrics, $txAdvice, $txNode);
             $out[] = new Diagnostic(
                 kind: Diagnostic::KIND_TX_HTTP,
                 badge: 'TX',
                 title: sprintf('%d HTTP %s in %s transaction', $txCount, 1 === $txCount ? 'call' : 'calls', $txDrvLabel),
                 impact: Format::ns($txWallNs),
                 summary: sprintf('%s of external HTTP work while a %s transaction was open', Format::ns($txWallNs), $txDrvLabel),
-                advice: sprintf('%s ran %d HTTP %s (%s) inside an open %s transaction. Move external I/O outside if it does not require the transaction.', $txCaller, $txCount, 1 === $txCount ? 'call' : 'calls', Format::ns($txWallNs), $txDrvLabel),
+                advice: $txAdvice,
                 file: $hottestTx->file,
                 line: $hottestTx->line,
-                metrics: [
-                    'HTTP in TX' => Format::count($txCount).'x',
-                    'HTTP time' => Format::ns($txWallNs).' ('.Format::pct($txWallNs, $duration).')',
-                    'Slowest call' => Format::ns($hottestTx->ns),
-                    'Caller' => $txCaller,
-                ],
+                metrics: $txMetrics,
                 callPath: $this->callPathForNode($txNode),
                 funcId: $txNode?->funcId,
                 httpGroupIndex: $txGroupIdx,
+                appFuncId: $txApp?->funcId,
             );
         }
 
@@ -752,6 +816,8 @@ final class Profile
                     }
                 }
             }
+            $httpAdvice = sprintf('%dx %s from %s (%s elapsed, %s avg).', $hg->count, $hg->normalizedUrl, $httpCaller, $elapsed, Format::ns($hg->avgNs()));
+            $httpApp = $this->attachAppCaller($metrics, $httpAdvice, $node);
             $out[] = new Diagnostic(
                 kind: Diagnostic::KIND_HTTP,
                 badge: 'HTTP',
@@ -762,13 +828,14 @@ final class Profile
                         ? sprintf('%d HTTP calls (%s cumulative)', $hg->count, Format::ns($hg->totalNs))
                         : sprintf('%d HTTP calls (%s of %s)', $hg->count, Format::pct($hg->totalNs, $duration), $timeLabel))
                     : sprintf('Slow HTTP %s', Format::ns($hg->maxNs)),
-                advice: sprintf('%dx %s from %s (%s elapsed, %s avg).', $hg->count, $hg->normalizedUrl, $httpCaller, $elapsed, Format::ns($hg->avgNs())),
+                advice: $httpAdvice,
                 file: $hg->file,
                 line: $hg->line,
                 metrics: $metrics,
                 callPath: $this->callPathForNode($node),
                 funcId: $node?->funcId,
                 httpGroupIndex: $idx,
+                appFuncId: $httpApp?->funcId,
             );
             break;
         }
@@ -793,25 +860,29 @@ final class Profile
                 }
             }
             $node = $this->resolveEventNode($groupNodeId, $chain->caller);
+            $seqAdvice = sprintf('%d back-to-back HTTP calls took %s (longest %s). Parallelizing only helps if requests are independent.', $chain->count, Format::ns($chain->totalNs), Format::ns($chain->longestNs));
+            $seqMetrics = [
+                'Calls' => Format::count($chain->count).' back-to-back',
+                'Sequential' => Format::ns($chain->totalNs).' ('.Format::pct($chain->totalNs, $duration).')',
+                'Longest call' => Format::ns($chain->longestNs),
+                'Rest of chain' => Format::ns($saveable),
+            ];
+            $seqApp = $this->attachAppCaller($seqMetrics, $seqAdvice, $node);
             $out[] = new Diagnostic(
                 kind: Diagnostic::KIND_HTTP_SEQ,
                 badge: 'SEQ',
                 title: sprintf('%d sequential HTTP calls', $chain->count),
                 impact: Format::ns($chain->totalNs).' seq',
                 summary: sprintf('%s sequential across %d calls (longest %s, %s of %s)', Format::ns($chain->totalNs), $chain->count, Format::ns($chain->longestNs), Format::pct($chain->totalNs, $duration), $timeLabel),
-                advice: sprintf('%d back-to-back HTTP calls took %s (longest %s). Parallelizing only helps if requests are independent.', $chain->count, Format::ns($chain->totalNs), Format::ns($chain->longestNs)),
+                advice: $seqAdvice,
                 file: $chain->file,
                 line: $chain->line,
-                metrics: [
-                    'Calls' => Format::count($chain->count).' back-to-back',
-                    'Sequential' => Format::ns($chain->totalNs).' ('.Format::pct($chain->totalNs, $duration).')',
-                    'Longest call' => Format::ns($chain->longestNs),
-                    'Rest of chain' => Format::ns($saveable),
-                ],
+                metrics: $seqMetrics,
                 callPath: $this->callPathForNode($node),
                 funcId: $node?->funcId,
                 httpGroupIndex: $groupIdx,
                 endpoints: $chain->endpoints,
+                appFuncId: $seqApp?->funcId,
             );
             break;
         }
@@ -829,6 +900,19 @@ final class Profile
             $redisLoc = $resolveTemplates
                 ? $rg->tableLocation()
                 : ('' !== $rg->file ? basename(str_replace('\\', '/', $rg->file)).($rg->line > 0 ? ':'.$rg->line : '') : $redisCaller);
+            $redisAdvice = match (true) {
+                $isLoop => sprintf('%s called direct Redis %s %dx (%s client time). Consider batching with MGET/MSET or pipeline().', $redisCaller, $rg->cmd, $rg->count, Format::ns($rg->totalNs)),
+                $rg->discarded => sprintf('%s queued %d commands and discarded the %s batch.', $redisCaller, $rg->totalCmds, $rg->mode),
+                $isFail => sprintf('%s failed Redis %s at %s.', $redisCaller, $rg->cmd, $redisLoc),
+                default => sprintf('Slowest Redis %s took %s at %s.', $rg->cmd, Format::ns($rg->maxNs), $redisLoc),
+            };
+            $redisMetrics = [
+                'Calls' => Format::count($rg->count).'x',
+                'Commands' => Format::count($rg->totalCmds),
+                'Keys' => Format::count($rg->totalKeys),
+                'Client time' => Format::ns($rg->totalNs).' ('.Format::pct($rg->totalNs, $duration).')',
+            ];
+            $redisApp = $this->attachAppCaller($redisMetrics, $redisAdvice, $node);
             $out[] = new Diagnostic(
                 kind: Diagnostic::KIND_REDIS,
                 badge: 'RDS',
@@ -840,23 +924,14 @@ final class Profile
                     $isFail => sprintf('Failed Redis %s (%s)', $rg->cmd, Format::ns($rg->totalNs)),
                     default => sprintf('Slow Redis %s max %s', $rg->cmd, Format::ns($rg->maxNs)),
                 },
-                advice: match (true) {
-                    $isLoop => sprintf('%s called direct Redis %s %dx (%s client time). Consider batching with MGET/MSET or pipeline().', $redisCaller, $rg->cmd, $rg->count, Format::ns($rg->totalNs)),
-                    $rg->discarded => sprintf('%s queued %d commands and discarded the %s batch.', $redisCaller, $rg->totalCmds, $rg->mode),
-                    $isFail => sprintf('%s failed Redis %s at %s.', $redisCaller, $rg->cmd, $redisLoc),
-                    default => sprintf('Slowest Redis %s took %s at %s.', $rg->cmd, Format::ns($rg->maxNs), $redisLoc),
-                },
+                advice: $redisAdvice,
                 file: $rg->file,
                 line: $rg->line,
-                metrics: [
-                    'Calls' => Format::count($rg->count).'x',
-                    'Commands' => Format::count($rg->totalCmds),
-                    'Keys' => Format::count($rg->totalKeys),
-                    'Client time' => Format::ns($rg->totalNs).' ('.Format::pct($rg->totalNs, $duration).')',
-                ],
+                metrics: $redisMetrics,
                 callPath: $this->callPathForNode($node),
                 funcId: $node?->funcId,
                 redisGroupIndex: $idx,
+                appFuncId: $redisApp?->funcId,
             );
             break;
         }
@@ -1019,6 +1094,14 @@ final class Profile
         if (null !== $memPick) {
             $node = $this->hottestNodeForFunc($memPick->id, 'memory');
             $netStr = Format::signedBytes($memPick->selfNetAlloc);
+            $memAdvice = sprintf('%s allocated %s self (%s net during call, %s incl).', Format::cleanFuncName($memPick->name), Format::bytes($memPick->selfAlloc), $netStr, Format::bytes($memPick->inclAlloc));
+            $memMetrics = [
+                'Self Alloc' => Format::bytes($memPick->selfAlloc).' ('.Format::pct($memPick->selfAlloc, $totalAlloc).')',
+                'Self Net' => $netStr,
+                'Incl Alloc' => Format::bytes($memPick->inclAlloc),
+                'Calls' => Format::count($memPick->calls),
+            ];
+            $memApp = $this->attachAppCaller($memMetrics, $memAdvice, $node);
             $out[] = new Diagnostic(
                 kind: Diagnostic::KIND_MEMORY,
                 badge: 'MEM',
@@ -1027,17 +1110,13 @@ final class Profile
                     ? $netStr.' net'
                     : Format::bytes($memPick->selfAlloc).' alloc',
                 summary: sprintf('%s allocated, %s net', Format::bytes($memPick->selfAlloc), $netStr),
-                advice: sprintf('%s allocated %s self (%s net during call, %s incl).', Format::cleanFuncName($memPick->name), Format::bytes($memPick->selfAlloc), $netStr, Format::bytes($memPick->inclAlloc)),
+                advice: $memAdvice,
                 file: $memPick->file,
                 line: $memPick->line,
-                metrics: [
-                    'Self Alloc' => Format::bytes($memPick->selfAlloc).' ('.Format::pct($memPick->selfAlloc, $totalAlloc).')',
-                    'Self Net' => $netStr,
-                    'Incl Alloc' => Format::bytes($memPick->inclAlloc),
-                    'Calls' => Format::count($memPick->calls),
-                ],
+                metrics: $memMetrics,
                 callPath: $this->callPathForNode($node),
                 funcId: $memPick->id,
+                appFuncId: $memApp?->funcId,
             );
         }
 
@@ -1073,23 +1152,27 @@ final class Profile
             }
             $node = $this->hottestNodeForFunc($f->id);
             $cleanName = Format::cleanFuncName($f->name);
+            $cpuAdvice = sprintf('%s averaged %s self per call.', $cleanName, Format::ns(intdiv($f->selfNs, max(1, $f->calls))));
+            $cpuMetrics = [
+                'Self Time' => Format::ns($f->selfNs).' ('.Format::pct($f->selfNs, $duration).')',
+                'Incl Time' => Format::ns($f->inclNs).' ('.Format::pct($f->inclNs, $duration).')',
+                'Self Alloc' => Format::bytes($f->selfAlloc),
+                'Calls' => Format::count($f->calls),
+            ];
+            $cpuApp = $this->attachAppCaller($cpuMetrics, $cpuAdvice, $node);
             $out[] = new Diagnostic(
                 kind: Diagnostic::KIND_CPU,
                 badge: 'SELF',
                 title: $cleanName,
                 impact: Format::ns($f->selfNs).' self',
                 summary: sprintf('%s of %s across %s %s', Format::pct($f->selfNs, $duration), $timeLabel, Format::count($f->calls), 1 === $f->calls ? 'call' : 'calls'),
-                advice: sprintf('%s averaged %s self per call.', $cleanName, Format::ns(intdiv($f->selfNs, max(1, $f->calls)))),
+                advice: $cpuAdvice,
                 file: $f->file,
                 line: $f->line,
-                metrics: [
-                    'Self Time' => Format::ns($f->selfNs).' ('.Format::pct($f->selfNs, $duration).')',
-                    'Incl Time' => Format::ns($f->inclNs).' ('.Format::pct($f->inclNs, $duration).')',
-                    'Self Alloc' => Format::bytes($f->selfAlloc),
-                    'Calls' => Format::count($f->calls),
-                ],
+                metrics: $cpuMetrics,
                 callPath: $this->callPathForNode($node),
                 funcId: $f->id,
+                appFuncId: $cpuApp?->funcId,
             );
             break;
         }

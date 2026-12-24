@@ -980,4 +980,85 @@ PHP);
             $this->assertFalse(stripos($html, 'leak'), 'Report must not label ReportBuilder +1 MB selfNet as a leak');
         }
     }
+
+    public function testVendorFindingAttachesNearestAppCallerAndClassesMarksAppGroups(): void
+    {
+        $sqlEvents = [];
+        for ($i = 1; $i <= 8; $i++) {
+            $sqlEvents[] = [
+                'sql' => "SELECT * FROM posts WHERE author_id = {$i}",
+                'caller' => 'Illuminate\\Database\\Connection::select',
+                'file' => '/srv/app/vendor/laravel/framework/Connection.php',
+                'line' => 412,
+                'ns' => 500_000,
+                'start_ns' => $i * 600_000,
+                'alloc' => 4096,
+                'driver' => 'mysql',
+                'node' => 3,
+            ];
+        }
+
+        $profile = ProfileLoader::fromJson(json_encode([
+            'version' => 1,
+            'meta' => [
+                'php_version' => '8.4.0',
+                'script' => '/srv/app/public/index.php',
+                'wall_ns' => 10_000_000,
+                'peak_mem_bytes' => 4_000_000,
+                'total_calls' => 12,
+                'total_sql' => 8,
+                'total_sql_ns' => 4_000_000,
+            ],
+            'funcs' => [
+                ['id' => 0, 'name' => '{main:/srv/app/public/index.php}', 'file' => '/srv/app/public/index.php', 'line' => 1, 'calls' => 1, 'self_ns' => 100_000, 'incl_ns' => 10_000_000],
+                ['id' => 1, 'name' => 'App\\Http\\Controllers\\HomeController::index', 'file' => '/srv/app/app/Http/Controllers/HomeController.php', 'line' => 42, 'calls' => 1, 'self_ns' => 900_000, 'incl_ns' => 9_000_000],
+                ['id' => 2, 'name' => 'Illuminate\\Database\\Eloquent\\Builder::get', 'file' => '/srv/app/vendor/laravel/framework/Builder.php', 'line' => 610, 'calls' => 8, 'self_ns' => 1_000_000, 'incl_ns' => 8_000_000],
+                ['id' => 3, 'name' => 'Illuminate\\Database\\Connection::select', 'file' => '/srv/app/vendor/laravel/framework/Connection.php', 'line' => 412, 'calls' => 8, 'self_ns' => 5_000_000, 'incl_ns' => 7_000_000],
+                ['id' => 4, 'name' => 'PDOStatement::execute', 'file' => '', 'line' => 0, 'internal' => true, 'calls' => 8, 'self_ns' => 2_000_000, 'incl_ns' => 2_000_000],
+            ],
+            'nodes' => [
+                ['id' => 0, 'parent' => -1, 'func' => 0, 'calls' => 1, 'self_ns' => 100_000, 'incl_ns' => 10_000_000],
+                ['id' => 1, 'parent' => 0, 'func' => 1, 'calls' => 1, 'self_ns' => 900_000, 'incl_ns' => 9_000_000],
+                ['id' => 2, 'parent' => 1, 'func' => 2, 'calls' => 8, 'self_ns' => 1_000_000, 'incl_ns' => 8_000_000],
+                ['id' => 3, 'parent' => 2, 'func' => 3, 'calls' => 8, 'self_ns' => 5_000_000, 'incl_ns' => 7_000_000],
+                ['id' => 4, 'parent' => 3, 'func' => 4, 'calls' => 8, 'self_ns' => 2_000_000, 'incl_ns' => 2_000_000],
+            ],
+            'sql' => $sqlEvents,
+            'http' => [],
+        ], \JSON_THROW_ON_ERROR));
+
+        $vm = HtmlFlamegraphExporter::buildViewModel($profile);
+        $this->assertGreaterThan(0, \count($vm['diagnostics']));
+        $sqlDiag = $vm['diagnostics'][0];
+        $this->assertSame('N+1', $sqlDiag['badge']);
+        $this->assertSame('App\\Http\\Controllers\\HomeController::index (HomeController.php:42)', $sqlDiag['appCaller']);
+        $this->assertSame(1, $sqlDiag['appNodeId']);
+        $this->assertSame(3, $sqlDiag['nodeId']);
+        $this->assertStringContainsString('HomeController.php:42', $sqlDiag['advice']);
+        $this->assertStringNotContainsString('/srv/app/', $sqlDiag['advice']);
+
+        $byName = [];
+        foreach ($vm['classes'] as $c) {
+            $byName[$c['name']] = $c;
+        }
+        $this->assertTrue($byName['App\\Http\\Controllers\\HomeController']['app']);
+        $this->assertFalse($byName['Illuminate\\Database\\Connection']['app']);
+        $this->assertFalse($byName['PDOStatement']['app']);
+        $this->assertFalse($byName['{runtime / scripts}']['app']);
+    }
+
+    public function testGitattributesAndInstallScriptExcludeNonRuntimeBloat(): void
+    {
+        $attrs = (string) file_get_contents(self::rootDir().'/.gitattributes');
+        foreach (['/demo export-ignore', '/docs export-ignore', '/examples export-ignore', '/tests export-ignore', '/.github export-ignore'] as $rule) {
+            $this->assertStringContainsString($rule, $attrs);
+        }
+        $this->assertStringNotContainsString('/src export-ignore', $attrs);
+        $this->assertStringNotContainsString('/ext export-ignore', $attrs);
+        $this->assertStringNotContainsString('/bin export-ignore', $attrs);
+
+        $inst = (string) file_get_contents(self::rootDir().'/install.sh');
+        $this->assertStringNotContainsString('"${SRC_DIR}/examples"', $inst);
+        $this->assertStringContainsString('scripts/build-ext.sh', $inst);
+    }
 }
