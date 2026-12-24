@@ -77,7 +77,7 @@ final class ConfigLoader
             }
             $cleanName = trim(Format::sanitizeText($name));
             if ('' === $cleanName || Format::strLen($cleanName) > 48) {
-                throw new \RuntimeException("Invalid app name \"{$name}\" in {$path}: must be 1 to 48 characters.");
+                throw new \RuntimeException("Invalid app name \"{$cleanName}\" in {$path}: must be 1 to 48 characters.");
             }
             if (!\is_string($dirPath) || '' === trim($dirPath)) {
                 throw new \RuntimeException("Invalid directory for apps.{$cleanName} in {$path}: expected non-empty path string.");

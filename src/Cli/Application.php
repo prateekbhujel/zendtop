@@ -672,7 +672,13 @@ final class Application
             }
         }
 
-        $targets = self::parseWatchArgs($args);
+        try {
+            $targets = self::parseWatchArgs($args);
+        } catch (\RuntimeException $e) {
+            fwrite(\STDERR, 'Error: '.$e->getMessage()."\n");
+
+            return 2;
+        }
         foreach ($targets as $dir) {
             if (!is_dir($dir) && !@mkdir($dir, 0750, true) && !is_dir($dir)) {
                 fwrite(\STDERR, "Unable to create watch directory: {$dir}\n");
@@ -1726,7 +1732,12 @@ TEXT);
     private function cmdInteractiveWatch(): int
     {
         $defaultDir = sys_get_temp_dir().\DIRECTORY_SEPARATOR.'zendtop-watch';
-        $configuredApps = ConfigLoader::loadAppsFromCwd();
+        try {
+            $configuredApps = ConfigLoader::loadAppsFromCwd();
+        } catch (\RuntimeException $e) {
+            fwrite(\STDERR, 'Warning: '.$e->getMessage()."\n");
+            $configuredApps = [];
+        }
 
         if ([] !== $configuredApps) {
             $appNames = array_keys($configuredApps);
@@ -1858,8 +1869,12 @@ TEXT);
                 return 0;
             }
             if ('save' === $saveChoice->value) {
-                ConfigLoader::writeApps(ConfigLoader::FILENAME, $namedApps);
-                fwrite(\STDOUT, "  Saved apps to zendtop.json\n");
+                try {
+                    ConfigLoader::writeApps(ConfigLoader::FILENAME, $namedApps);
+                    fwrite(\STDOUT, "  Saved apps to zendtop.json\n");
+                } catch (\RuntimeException $e) {
+                    fwrite(\STDERR, 'Warning: could not save zendtop.json: '.$e->getMessage()."\n");
+                }
             }
         }
 

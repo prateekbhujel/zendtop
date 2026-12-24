@@ -564,5 +564,17 @@ PY;
                 $this->assertTrue(true);
             }
         }
+
+        // Invalid zendtop.json in cwd returns exit 2 cleanly on `zendtop watch`
+        file_put_contents($cfg, '{"apps":{"\u001b[31m":"dir"}}');
+        $cwd = getcwd();
+        try {
+            chdir($dir);
+            [$rcBad, $outBad] = self::runShell([PHP_BINARY, self::binPath(), 'watch']);
+            $this->assertSame(2, $rcBad, $outBad);
+            $this->assertStringNotContainsString("\x1b[31m", $outBad);
+        } finally {
+            chdir($cwd);
+        }
     }
 }
