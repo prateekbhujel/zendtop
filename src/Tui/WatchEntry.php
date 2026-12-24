@@ -39,6 +39,9 @@ final readonly class WatchEntry
         public string $label = '',
         public bool $hasSessionFinding = false,
         public int $txHttpCount = 0,
+        public int $totalRedis = 0,
+        public int $totalRedisNs = 0,
+        public int $redisLoops = 0,
     ) {}
 
     public static function fromProfile(Profile $p, string $fallbackApp = ''): self
@@ -75,6 +78,9 @@ final readonly class WatchEntry
             hasSessionFinding: \in_array(Diagnostic::KIND_SESSION, array_column($diags, 'kind'), true),
             label: $p->label,
             txHttpCount: \count($p->transactionHttpEvents()),
+            totalRedis: $p->totalRedis,
+            totalRedisNs: $p->totalRedisNs,
+            redisLoops: $p->redisLoopCount(),
         );
     }
 

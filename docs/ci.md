@@ -33,7 +33,7 @@ Passing two profile files requires at least one baseline flag, and you can combi
 
 ## Zero-flag config (`zendtop.json`)
 
-Run `zendtop check pr.ztp`, pick your checks and press F, then Enter to save them. Pass two profiles to save comparison rules. Both sections can share one `zendtop.json` in the project root.
+Run `zendtop check pr.ztp`, pick your checks and press F, then Enter to save them. Pass two profiles to save comparison rules. `"check"`, `"compare"`, and multi-project `"apps"` watch folders can share one `zendtop.json` in the project root.
 
 ![Interactive zendtop check saving zendtop.json and inline launcher menu](../demo/screen-7-check.png)
 
@@ -49,6 +49,10 @@ Run `zendtop check pr.ztp`, pick your checks and press F, then Enter to save the
     "no_new_n1": true,
     "no_new_http_loops": true,
     "max_sql_delta": "0"
+  },
+  "apps": {
+    "api": "/var/lib/zendtop/api",
+    "billing": "/var/lib/zendtop/billing"
   }
 }
 ```

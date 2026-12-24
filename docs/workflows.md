@@ -16,14 +16,17 @@ Try fetching all customers together. Check that the page still shows the right n
 | --- | --- |
 | N+1 | Five or more queries with varying values or placeholders from one line in one process. Check the loop. Bound values are hidden. |
 | DUP | Repeated SQL. Can the caller reuse one result? |
-| TX | An HTTP call started inside a PDO transaction. Can it wait until after commit? |
-| LOOP | Three or more calls to one endpoint from one line in a process. Numeric path IDs count together. |
+| TX | An HTTP call started inside a PDO, mysqli, or PostgreSQL transaction. Can it wait until after commit? |
+| LOOP | Three or more calls to one HTTP endpoint (or five or more direct Redis calls) from one line in a process. Numeric URL path IDs count together. |
+| RDS | Direct Redis loops, failed or discarded `MULTI`/`PIPELINE` batches, or slow Redis calls. Keys and values are never recorded. |
 | SEQ | Back-to-back HTTP calls. Check for dependencies before parallelizing. |
 | SESS | The slowest `session_start()`. A shared session lock or slow storage can cause a delay. |
 
-zendtop groups SQL by database driver. It covers PDO (including first-class callables), mysqli, SQLite3 and PostgreSQL. Blade and Twig queries can point back to the template. Timings for `pg_send_query`, `pg_send_query_params` and `pg_send_execute` cover dispatch only.
+zendtop groups SQL by database driver. It covers PDO (including first-class callables), mysqli, SQLite3 and PostgreSQL. Blade and Twig queries can point back to the template. Timings for `pg_send_query`, `pg_send_query_params`, `pg_send_prepare` and `pg_send_execute` cover dispatch only.
 
-For `curl_exec`, `curl_multi_*` and HTTP via `file_get_contents`, the summary counts overlapping time once per process. Three parallel 100 ms calls can take about 100 ms together.
+For `curl_exec`, `curl_multi_*` and HTTP/HTTPS stream calls (`file_get_contents`, `fopen`, `readfile`, `file`, `copy`, `get_headers`), the summary counts overlapping time once per process. Three parallel 100 ms calls can take about 100 ms together.
+
+For `phpredis` (`Redis` and `RedisCluster`), zendtop distinguishes direct commands, multi-key operations (`MGET`, `MSET`, `DEL`, `UNLINK`, `EXISTS`), `pipeline()`, `multi(Redis::PIPELINE)`, `multi()`/`exec()`, `discard()`, and failed batches without capturing keys, values, or credentials.
 
 ![Overview highlighting an HTTP call inside a PDO transaction with source line](../demo/screen-6-tx-overview.png)
 
@@ -39,7 +42,7 @@ zendtop run -o after.ztp report.php
 zendtop diff before.ztp after.ztp
 ```
 
-In v0.3.0, check **Changed calls**. If `INSERT audit_log` dropped from 6 to 0, verify the audit records. The diff counts calls, so it cannot tell how many rows changed.
+Check **Changed calls** in diffs. If `INSERT audit_log` dropped from 6 to 0, verify the audit records. Diffs also surface shifts between direct Redis commands, pipelines, `MULTI/EXEC`, and multi-key operations, HTTP calls inside database transactions, and worker destructor SQL attributed to an earlier capture. The diff counts calls, so it cannot tell how many rows changed.
 
 ![Diff showing dropped audit_log inserts and an HTTP call inside a PDO transaction](../demo/screen-5-tx-diff.png)
 

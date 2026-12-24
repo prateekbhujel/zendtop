@@ -374,6 +374,27 @@ sys.stdout.buffer.write(buf)
 sys.exit(rc)
 PY;
 
+        // Reading help in a terminal must not start a second PHP process.
+        foreach (['run', 'serve', 'watch', 'view', 'diff'] as $cmd) {
+            foreach (['--help', '-h'] as $flag) {
+                [$rcHelp, $outHelp] = self::runShell([
+                    'python3', '-c', $py, '[]', $dir,
+                    PHP_BINARY, '-n', '-d', 'disable_functions=proc_open', self::binPath(), $cmd, $flag,
+                ], ['ZENDTOP_EXTENSION' => self::extPath()]);
+                $this->assertSame(0, $rcHelp, $outHelp);
+                $this->assertStringContainsString("Usage: zendtop {$cmd}", $outHelp);
+            }
+        }
+
+        file_put_contents($dir.'/forward.php', '<?php echo "SCRIPT_ARG=".$argv[1].PHP_EOL;');
+        [$rcFwd, $outFwd] = self::runShell([
+            'python3', '-c', $py, json_encode([['Overview', 'q']]), $dir,
+            PHP_BINARY, self::binPath(), 'run', '--', 'php', 'forward.php', '--help',
+        ], ['ZENDTOP_EXTENSION' => self::extPath()]);
+        $this->assertSame(0, $rcFwd, Ansi::strip($outFwd));
+        $this->assertStringContainsString('SCRIPT_ARG=--help', $outFwd);
+        $this->assertStringContainsString("\e[?1049h", $outFwd);
+
         // 1. Bare `zendtop` opens inline (no alternate screen wipe), pressing 'h' collapses to receipt and prints full help
         [$rcHome, $outHome] = self::runShell([
             'python3', '-c', $py, json_encode([['[A]', 'h']]), $dir,
