@@ -154,7 +154,102 @@ final class WebUiTest extends TestCase
         }
         $bounded = $store->listRequests();
         $this->assertSame(3, $bounded['total']);
-        $this->assertCount(3, $bounded['requests']);
+        $this->assertSame(['/item/5', '/item/4', '/item/3'], array_column($bounded['requests'], 'uri'));
+        $this->assertSame(0, $store->poll());
+        $this->assertSame($bounded, $store->listRequests());
+        unlink($billingDir.'/1000-04.ztp');
+        $next = $store->listRequests()['requests'];
+        $this->assertSame(['/item/5', '/item/3', '/item/2'], array_column($next, 'uri'));
+        $this->assertSame($bounded['requests'][0]['id'], $next[0]['id']);
+        $this->assertSame($bounded['requests'][2]['id'], $next[1]['id']);
+    }
+
+    public function testPartialCapturesSameSizeWritesAndLeastRecentlyUsedPins(): void
+    {
+        $dir = $this->tmpDir().'/app[one]';
+        mkdir($dir);
+        $file = $dir.'/old.ztp';
+        $first = '{"version":1,"meta":{"wall_ns":111}}';
+        $next = str_replace('111', '222', $first);
+        file_put_contents($file, $first);
+        $stamp = filemtime($file);
+        $store = new CaptureStore($dir, maxEntries: 1, maxPins: 2);
+        $original = $store->listRequests()['requests'][0];
+        $pin = $store->pin($original['id']);
+        file_put_contents($file, $next);
+        touch($file, $stamp);
+        $this->assertNull($store->pin($original['id']));
+        $current = $store->listRequests()['requests'][0];
+        $this->assertNotSame($original['id'], $current['id']);
+        $this->assertSame(222, $current['wallNs']);
+
+        $older = $store->pin($current['id']);
+        $this->assertSame(111, $store->getPin($pin['pinId'])['profile']->wallNs);
+        $newest = $store->pin($current['id']);
+        $this->assertNull($store->getPin($older['pinId']));
+        $this->assertSame(111, $store->getPin($pin['pinId'])['profile']->wallNs);
+        $this->assertTrue($store->unpin($newest['pinId']));
+        $this->assertFalse($store->unpin($newest['pinId']));
+
+        // Incomplete files must not displace a valid capture or be stuck after a rewrite.
+        file_put_contents($dir.'/z.ztp', str_repeat(' ', \strlen($first)));
+        $this->assertSame([$current], $store->listRequests()['requests']);
+        file_put_contents($dir.'/z.ztp', $first);
+        $this->assertSame(111, $store->listRequests()['requests'][0]['wallNs']);
+        $this->assertFalse(CaptureStore::isValidOpaqueId("0123456789abcdef\n"));
+
+        foreach ([[0, 1], [1, 0]] as [$entries, $pins]) {
+            try {
+                new CaptureStore($dir, $entries, $pins);
+                $this->fail('Expected a positive capacity.');
+            } catch (\InvalidArgumentException $e) {
+                $this->assertSame('Capture and pin limits must be positive.', $e->getMessage());
+            }
+        }
+    }
+
+    public function testOnlyRegularCapturesInTheWatchDirectoryAreRead(): void
+    {
+        $dir = $this->tmpDir().'/captures';
+        mkdir($dir);
+        mkdir($dir.'/folder.ztp');
+        file_put_contents($dir.'/.pending.ztp', '{"version":1}');
+        $file = $dir.'/request.ztp';
+        file_put_contents($file, '{"version":1}');
+        $store = new CaptureStore($dir);
+        $this->assertSame(1, $store->listRequests()['total']);
+        $id = $store->listRequests()['requests'][0]['id'];
+        rename($file, $this->tmpDir().'/outside.ztp');
+        if ('Windows' !== \PHP_OS_FAMILY && \function_exists('symlink')) {
+            symlink($this->tmpDir().'/outside.ztp', $file);
+        }
+        $this->assertNull($store->loadCapture($id));
+        $this->assertSame(0, $store->listRequests()['total']);
+    }
+
+    public function testLocalApiRequiresTheViewerOriginAndOriginFormTargets(): void
+    {
+        $server = new WebUiServer(new CaptureStore($this->tmpDir()), 'watch', '/private/work/captures');
+        $server->setBoundPort(8001);
+        $host = ['host' => 'localhost:8001'];
+        $post = $host + ['x-zendtop-ui' => '1'];
+        $this->assertSame(403, $server->handleHttpRequest('GET', '/', [])['status']);
+        foreach (['//other/api/health', 'http://localhost:8001/api/health', '/api/health#part', "/api/health\n"] as $target) {
+            $this->assertSame(400, $server->handleHttpRequest('GET', $target, $host)['status']);
+        }
+        foreach ([[], ['origin' => 'null'], ['origin' => 'http://127.0.0.1:8001'], ['origin' => 'http://localhost:8000'],
+            ['origin' => 'http://localhost:8001', 'sec-fetch-site' => 'same-site']] as $extra) {
+            $this->assertSame(403, $server->handleHttpRequest('POST', '/api/pin', $post + $extra)['status']);
+        }
+        $this->assertSame(403, $server->handleHttpRequest('GET', '/api/requests', $host + ['sec-fetch-site' => 'cross-site'])['status']);
+        $this->assertSame(403, $server->handleHttpRequest('GET', '/api/requests', $host + ['origin' => 'http://localhost:8000'])['status']);
+        $this->assertSame(400, $server->handleHttpRequest('POST', '/api/pin', $post + ['origin' => 'http://localhost:8001'], '{}')['status']);
+        $this->assertSame(200, $server->handleHttpRequest('GET', '/', $host + ['sec-fetch-site' => 'none'])['status']);
+        $this->assertSame('', $server->handleHttpRequest('HEAD', '/api/requests', $host)['body']);
+        foreach (['/', '/api/requests'] as $target) {
+            $body = $server->handleHttpRequest('GET', $target, $host)['body'];
+            $this->assertStringNotContainsString('private', $body);
+        }
     }
 
     public function testWebUiServerSecurityBoundariesOpaqueIdsSanitizedModelAndReadOnly(): void
@@ -317,6 +412,89 @@ final class WebUiTest extends TestCase
         $this->assertStringNotContainsString('SECRET_', $cmpRes['body']);
     }
 
+    public function testReportAndApiRedactLegacyValuesAndDoNotResolveLocalSourceFiles(): void
+    {
+        $dir = $this->tmpDir();
+        mkdir($dir.'/views');
+        $view = $dir.'/views/order.php';
+        file_put_contents($view, '<?php /**PATH /resources/views/PRIVATE_TEMPLATE.blade.php ENDPATH**/');
+        $file = 'C:\\PRIVATE_ROOT\\App Files\\Loader.php';
+        $caller = "class@anonymous\0{$file}:18\$0::read";
+        $raw = json_encode([
+            'version' => 1,
+            'meta' => ['script' => $file, 'app' => '/PRIVATE_ROOT/shop', 'wall_ns' => 30_000_000],
+            'funcs' => [
+                ['id' => 1, 'name' => $caller, 'file' => $file, 'line' => 20],
+                ['id' => 2, 'name' => '{closure:C:\\PRIVATE_ROOT\\Job.php:17}', 'file' => $file, 'internal' => true],
+            ],
+            'nodes' => [['id' => 1, 'parent' => -1, 'func' => 1]],
+            'sql' => [
+                ['sql' => "SELECT 'PRIVATE_SQL' /* PRIVATE_COMMENT */", 'caller' => $caller, 'node' => 1, 'file' => $file, 'start_ns' => 1],
+                ['sql' => 'SELECT $$PRIVATE_BODY$$', 'driver' => 'pgsql', 'caller' => '{main:order.php}', 'file' => $view, 'ns' => 400_000_000],
+            ],
+            'http' => [
+                ['url' => 'https://user:PRIVATE_PASS@host:bad/path?PRIVATE_QUERY', 'file' => $file, 'start_ns' => 2],
+                ['url' => 'https://user:PRIVATE_PASS@example.test/list?token=PRIVATE_TOKEN', 'caller' => 'wrong', 'node' => 1, 'file' => $file, 'start_ns' => 3],
+            ],
+            'redis' => [
+                ['cmd' => 'GET', 'key' => 'PRIVATE_KEY', 'keys' => 1, 'file' => $file, 'start_ns' => 4],
+                ['cmd' => 'GET PRIVATE_ARGS', 'file' => $file, 'start_ns' => 5],
+                ['cmd' => 'PIPELINE', 'mode' => 'pipeline', 'ops' => 'SET PRIVATE_BATCH', 'file' => $file, 'start_ns' => 6],
+            ],
+        ], \JSON_THROW_ON_ERROR);
+        file_put_contents($dir.'/test.ztp', $raw);
+        $profile = ProfileLoader::fromJson($raw);
+        $report = HtmlFlamegraphExporter::buildViewModel($profile);
+        $this->assertSame('Loader.php', $report['meta']['script']);
+        $this->assertSame('shop', $report['meta']['app']);
+        $this->assertSame('Loader.php:20', $report['nodes'][0]['loc']);
+        $this->assertSame('class@anonymous (Loader.php:18)::read', $report['nodes'][0]['name']);
+        $this->assertSame(1, $report['timeline'][0]['nodeId']);
+        $this->assertSame('[unknown URL]', $report['timeline'][1]['label']);
+        $this->assertSame('https://example.test/list', $report['timeline'][2]['label']);
+        $this->assertNull($report['timeline'][2]['nodeId']);
+        $this->assertSame('RAW', $report['timeline'][4]['label']);
+        $this->assertStringNotContainsString('PRIVATE_', json_encode($report, \JSON_THROW_ON_ERROR));
+
+        $before = ProfileLoader::fromJson('{"version":1,"meta":{"http_method":"GET","http_uri":"https://me:PRIVATE_PASS@test.dev/list?token=PRIVATE_TOKEN"}}');
+        $this->assertSame('GET /list', $before->displayScript());
+        $this->assertStringNotContainsString('PRIVATE_', HtmlFlamegraphExporter::export($profile, ProfileDiff::compare($before, $profile)));
+
+        $store = new CaptureStore($dir);
+        $server = new WebUiServer($store, 'watch', '/PRIVATE_ROOT/shop');
+        $headers = ['host' => 'localhost:8001'];
+        $id = $store->listRequests()['requests'][0]['id'];
+        $pin = $store->pin($id)['pinId'];
+        foreach (['/', '/api/requests', '/api/capture/'.$id, '/api/pin/'.$pin, "/api/compare?pin={$pin}&target={$id}"] as $url) {
+            $response = $server->handleHttpRequest('GET', $url, $headers);
+            $this->assertSame(200, $response['status']);
+            $this->assertStringNotContainsString('PRIVATE_', $response['body']);
+        }
+    }
+
+    public function testClassTotalsIncludeSmallGroupsAndSeparateAnonymousScopes(): void
+    {
+        $funcs = [];
+        for ($i = 0; $i < 205; $i++) {
+            $funcs[] = ['id' => $i, 'name' => "App\\Job{$i}::run", 'self_ns' => 100, 'incl_ns' => 500];
+        }
+        foreach (['A', 'B'] as $i => $dir) {
+            $funcs[] = ['id' => 205 + $i, 'name' => "class@anonymous\0/{$dir}/Task.php:4\$0::go", 'self_ns' => 1, 'self_net_alloc' => -50];
+        }
+        $p = ProfileLoader::fromJson(json_encode(['version' => 1, 'funcs' => $funcs, 'nodes' => [
+            ['id' => 8, 'func' => 0, 'parent' => -1, 'self_ns' => 20, 'incl_ns' => 400],
+            ['id' => 9, 'func' => 0, 'parent' => -1, 'self_ns' => 80, 'incl_ns' => 100],
+        ]], \JSON_THROW_ON_ERROR));
+        $groups = HtmlFlamegraphExporter::buildClasses($p);
+        $this->assertCount(207, $groups);
+        $this->assertSame(20502, array_sum(array_column($groups, 'selfNs')));
+        $this->assertSame(-100, array_sum(array_column($groups, 'selfNet')));
+        $this->assertCount(207, array_unique(array_column($groups, 'name')));
+        $this->assertSame(9, $groups[0]['methods'][0]['nodeId']);
+        $this->assertFalse(isset($groups[0]['selfAlloc']));
+        $this->assertFalse(isset($groups[0]['methods'][0]['inclNs']));
+    }
+
     public function testHtmlExporterCarriesVerifiedCallerNodeIdsHonestFallbackAndScopedMobileLabels(): void
     {
         $slowOut = $this->tmpDir().'/slow.ztp';
@@ -445,6 +623,31 @@ final class WebUiTest extends TestCase
             $this->assertStringContainsString('Content-Security-Policy:', $hdrs);
             $this->assertStringContainsString('X-Content-Type-Options: nosniff', $hdrs);
             $this->assertStringNotContainsString('Access-Control-Allow-Origin', $hdrs);
+            $this->assertStringContainsString('Cross-Origin-Resource-Policy: same-origin', $hdrs);
+            $this->assertSame(1, preg_match('/<script nonce="([^"]+)">/', $html, $match));
+            $this->assertStringContainsString("script-src 'nonce-{$match[1]}'", $hdrs);
+            $this->assertStringNotContainsString("script-src 'unsafe-inline'", $hdrs);
+
+            $send = static function (string $request) use ($port): string {
+                $client = stream_socket_client("tcp://127.0.0.1:{$port}", $errno, $errstr, 3);
+                stream_set_timeout($client, 3);
+                fwrite($client, $request);
+                stream_socket_shutdown($client, \STREAM_SHUT_WR);
+                $result = stream_get_contents($client);
+                fclose($client);
+
+                return $result;
+            };
+            $base = "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{$port}\r\n";
+            foreach (["Host: localhost:{$port}", 'Bad header', 'Host : x', "Origin: x\r\norigin: x",
+                "Content-Length: 1\r\nContent-Length: 0", 'Content-Length: -1', 'Transfer-Encoding: chunked',
+                'Content-Length: 3'] as $header) {
+                $this->assertStringStartsWith('HTTP/1.1 400 ', $send($base.$header."\r\n\r\n"), $header);
+            }
+            $this->assertStringStartsWith('HTTP/1.1 413 ', $send($base."Content-Length: 4097\r\n\r\n"));
+            $this->assertStringStartsWith('HTTP/1.1 431 ', $send($base.'X-Pad: '.str_repeat('a', 8192)."\r\n\r\n"));
+            $head = $send("HEAD /missing HTTP/1.1\r\nHost: 127.0.0.1:{$port}\r\n\r\n");
+            $this->assertSame('', explode("\r\n\r\n", $head)[1]);
 
             $health = json_decode((string) @file_get_contents($url.'/api/health', false, $ctx), true, 512, \JSON_THROW_ON_ERROR);
             $this->assertSame('ok', $health['status']);

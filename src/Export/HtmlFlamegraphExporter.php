@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace ZendTop\Export;
 
 use ZendTop\Format;
+use ZendTop\Profile\CallNode;
 use ZendTop\Profile\HttpEvent;
 use ZendTop\Profile\Profile;
 use ZendTop\Profile\ProfileDiff;
@@ -36,7 +37,7 @@ final class HtmlFlamegraphExporter
                 $funcMeta[$fid] = [
                     'name' => Format::cleanFuncName($f->name),
                     'short' => Format::shortName($f->name, 42),
-                    'loc' => $f->shortLocation(),
+                    'loc' => self::location($f->file, $f->line, '[internal]'),
                     'internal' => $f->internal,
                     'vendor' => $f->isVendorOrCore(),
                 ];
@@ -62,7 +63,7 @@ final class HtmlFlamegraphExporter
         // Omit raw SQL samples; emit normalized SQL and sanitized HTTP URLs only.
         $sqlGroups = [];
         foreach ($profile->sqlGroups() as $g) {
-            $resolved = $profile->resolveEventNode($g->nodeId, $g->caller);
+            $resolved = self::caller($profile, $g->nodeId, $g->caller);
             $sqlGroups[] = [
                 'severity' => $g->severity,
                 'identical' => $g->identicalRaw,
@@ -72,8 +73,8 @@ final class HtmlFlamegraphExporter
                 'totalNs' => $g->totalNs,
                 'avgNs' => $g->avgNs(),
                 'maxNs' => $g->maxNs,
-                'loc' => $g->tableLocation(),
-                'caller' => $g->displayCaller(),
+                'loc' => self::location($g->file, $g->line, $g->caller),
+                'caller' => Format::cleanFuncName($g->caller),
                 'nodeId' => null !== $resolved ? $resolved->id : null,
                 'callPath' => null !== $resolved ? $profile->callPathForNode($resolved) : [],
                 'sql' => $g->normalizedSql,
@@ -83,7 +84,7 @@ final class HtmlFlamegraphExporter
 
         $httpGroups = [];
         foreach ($profile->httpGroups() as $hg) {
-            $resolved = $profile->resolveEventNode($hg->nodeId, $hg->caller);
+            $resolved = self::caller($profile, $hg->nodeId, $hg->caller);
             $httpGroups[] = [
                 'severity' => $hg->severity,
                 'inPdoTx' => $hg->inPdoTxCount,
@@ -91,7 +92,7 @@ final class HtmlFlamegraphExporter
                 'wallNs' => $hg->wallNs(),
                 'avgNs' => $hg->avgNs(),
                 'maxNs' => $hg->maxNs,
-                'loc' => $hg->tableLocation(),
+                'loc' => self::location($hg->file, $hg->line, $hg->caller),
                 'caller' => $hg->displayCaller(),
                 'nodeId' => null !== $resolved ? $resolved->id : null,
                 'callPath' => null !== $resolved ? $profile->callPathForNode($resolved) : [],
@@ -101,7 +102,7 @@ final class HtmlFlamegraphExporter
 
         $redisGroups = [];
         foreach ($profile->redisGroups() as $rg) {
-            $resolved = $profile->resolveEventNode($rg->nodeId, $rg->caller);
+            $resolved = self::caller($profile, $rg->nodeId, $rg->caller);
             $redisGroups[] = [
                 'severity' => $rg->severity,
                 'mode' => $rg->mode,
@@ -111,7 +112,7 @@ final class HtmlFlamegraphExporter
                 'totalNs' => $rg->totalNs,
                 'avgNs' => $rg->avgNs(),
                 'maxNs' => $rg->maxNs,
-                'loc' => $rg->tableLocation(),
+                'loc' => self::location($rg->file, $rg->line, $rg->caller),
                 'caller' => $rg->displayCaller(),
                 'nodeId' => null !== $resolved ? $resolved->id : null,
                 'callPath' => null !== $resolved ? $profile->callPathForNode($resolved) : [],
@@ -131,7 +132,7 @@ final class HtmlFlamegraphExporter
                 'totalNs' => $chain->totalNs,
                 'longestNs' => $chain->longestNs,
                 'saveableNs' => $saveable,
-                'loc' => $chain->tableLocation(),
+                'loc' => self::location($chain->file, $chain->line, $chain->caller),
                 'endpoints' => $chain->endpoints,
             ];
         }
@@ -194,14 +195,14 @@ final class HtmlFlamegraphExporter
                 $label = UrlNormalizer::normalize($ev->url);
                 $kind = 'http';
             }
-            $resolved = $profile->resolveEventNode($ev->nodeId, $ev->caller);
+            $resolved = self::caller($profile, $ev->nodeId, $ev->caller);
             $timeline[] = [
                 'kind' => $kind,
                 'inPdoTx' => $ev instanceof HttpEvent && $ev->inPdoTx,
                 'startNs' => max(0, $ev->startNs),
                 'ns' => max(0, $ev->ns),
                 'label' => $label,
-                'loc' => '' !== $ev->file ? basename($ev->file).($ev->line > 0 ? ':'.$ev->line : '') : Format::cleanFuncName($ev->caller),
+                'loc' => self::location($ev->file, $ev->line, $ev->caller),
                 'nodeId' => null !== $resolved ? $resolved->id : null,
             ];
         }
@@ -222,8 +223,8 @@ final class HtmlFlamegraphExporter
                 ];
             }
             $diffData = [
-                'beforeScript' => $b->displayScript(),
-                'afterScript' => $a->displayScript(),
+                'beforeScript' => $b->reportScript(),
+                'afterScript' => $a->reportScript(),
                 'tracingNote' => $diff->tracingNote,
                 'beforeWallNs' => $b->wallNs,
                 'afterWallNs' => $a->wallNs,
@@ -252,9 +253,9 @@ final class HtmlFlamegraphExporter
 
         return [
             'meta' => [
-                'script' => $profile->displayScript(),
+                'script' => $profile->reportScript(),
                 'php' => $profile->phpVersion,
-                'app' => $profile->app,
+                'app' => Format::reportLabel($profile->app),
                 'wallNs' => $profile->wallNs,
                 'durationNs' => $profile->durationNs(),
                 'cpuNs' => $profile->cpuNs,
@@ -273,6 +274,7 @@ final class HtmlFlamegraphExporter
                 'txLabel' => $profile->transactionDriverLabel(),
                 'sessionCalls' => $profile->sessionCalls,
                 'sessionNs' => $profile->sessionNs,
+                'sessionFinding' => $profile->hasSessionFinding(),
                 'gcRuns' => $profile->gcRuns,
                 'gcNs' => $profile->gcNs,
                 'gcCollected' => $profile->gcCollected,
@@ -297,6 +299,22 @@ final class HtmlFlamegraphExporter
         ];
     }
 
+    private static function caller(Profile $profile, int $nodeId, string $name): ?CallNode
+    {
+        $node = $profile->resolveEventNode($nodeId, $name);
+
+        return $node?->func->name === $name ? $node : null;
+    }
+
+    private static function location(string $file, int $line, string $fallback): string
+    {
+        if ('' === $file) {
+            return Format::cleanFuncName($fallback);
+        }
+
+        return basename(str_replace('\\', '/', $file)).($line > 0 ? ':'.$line : '');
+    }
+
     /**
      * Groups methods by fully qualified class name, summing additive self time and signed net memory only.
      * Plain functions, standalone closures, anonymous classes, and engine frames keep explicit buckets without invented owners.
@@ -310,13 +328,14 @@ final class HtmlFlamegraphExporter
         foreach ($profile->nodes as $n) {
             $fid = $n->funcId;
             $nodeCounts[$fid] = ($nodeCounts[$fid] ?? 0) + 1;
-            if (!isset($hottestNode[$fid]) || $n->inclNs > $hottestNode[$fid]->inclNs) {
+            if (!isset($hottestNode[$fid]) || $n->selfNs > $hottestNode[$fid]->selfNs) {
                 $hottestNode[$fid] = $n;
             }
         }
 
-        /** @var array<string, array{name: string, kind: string, selfNs: int, selfAlloc: int, selfNet: int, calls: int, vendor: bool, methods: list<array<string, mixed>>}> $groups */
+        /** @var array<string, array{name: string, kind: string, selfNs: int, selfNet: int, calls: int, vendor: bool, methods: list<array<string, mixed>>}> $groups */
         $groups = [];
+        $anonymous = [];
         foreach ($profile->funcs as $f) {
             $clean = Format::cleanFuncName($f->name);
             if ($f->isEngineSynthetic() || '{main}' === $clean) {
@@ -342,13 +361,20 @@ final class HtmlFlamegraphExporter
                 $method = $clean;
             }
 
-            $key = $kind."\0".$owner;
+            // Two anonymous classes can share the same visible basename and line.
+            $identity = 'anonymous' === $kind ? explode('::', $f->name, 2)[0] : $owner;
+            $key = $kind."\0".$identity;
             if (!isset($groups[$key])) {
+                if ('anonymous' === $kind) {
+                    $ordinal = $anonymous[$owner] = ($anonymous[$owner] ?? 0) + 1;
+                    if ($ordinal > 1) {
+                        $owner .= ' #'.$ordinal;
+                    }
+                }
                 $groups[$key] = [
                     'name' => $owner,
                     'kind' => $kind,
                     'selfNs' => 0,
-                    'selfAlloc' => 0,
                     'selfNet' => 0,
                     'calls' => 0,
                     'vendor' => true,
@@ -357,17 +383,15 @@ final class HtmlFlamegraphExporter
             }
 
             $groups[$key]['selfNs'] += $f->selfNs;
-            $groups[$key]['selfAlloc'] += $f->selfAlloc;
             $groups[$key]['selfNet'] += $f->selfNetAlloc;
             $groups[$key]['calls'] += $f->calls;
             $groups[$key]['vendor'] = $groups[$key]['vendor'] && $f->isVendorOrCore();
             $groups[$key]['methods'][] = [
                 'name' => $method,
                 'fullName' => $clean,
-                'loc' => $f->shortLocation(),
+                'loc' => self::location($f->file, $f->line, '[internal]'),
                 'calls' => $f->calls,
                 'selfNs' => $f->selfNs,
-                'selfAlloc' => $f->selfAlloc,
                 'selfNet' => $f->selfNetAlloc,
                 'nodeId' => isset($hottestNode[$f->id]) ? $hottestNode[$f->id]->id : null,
                 'nodeCount' => $nodeCounts[$f->id] ?? 0,
@@ -388,17 +412,17 @@ final class HtmlFlamegraphExporter
             ?: (abs($b['selfNet']) <=> abs($a['selfNet']))
             ?: strcmp($a['name'], $b['name']));
 
-        return \array_slice($out, 0, 200);
+        return $out;
     }
 
     public static function sharedCss(): string
     {
         return <<<'CSS'
   :root {
-    --bg:#0e0e11; --panel:#16161a; --surface:#1e1e24; --surface-hover:#25252d;
+    --bg:#141415; --panel:#1b1b1d; --surface:#242426; --surface-hover:#2b2b2e;
     --border:rgba(255,255,255,0.08); --border-strong:rgba(255,255,255,0.15);
-    --fg:#e6e4de; --fg-bright:#f7f5f0; --muted:#97958f; --subtle:#6d6b66;
-    --copper:#e08e4a; --copper-fg:#12110f; --copper-soft:rgba(224,142,74,0.14); --copper-border:rgba(224,142,74,0.45);
+    --fg:#e6e4de; --fg-bright:#f7f5f0; --muted:#aaa8a1; --subtle:#93918b;
+    --copper:#eba365; --copper-fg:#12110f; --copper-soft:rgba(224,142,74,0.14); --copper-border:rgba(224,142,74,0.45);
     --teal:#5cb5ae; --teal-soft:rgba(92,181,174,0.13);
     --http:#6ea8d6; --http-soft:rgba(110,168,214,0.13);
     --plum:#b58fd1; --plum-soft:rgba(181,143,209,0.13);
@@ -411,15 +435,15 @@ final class HtmlFlamegraphExporter
     --radius:8px; --radius-sm:6px;
   }
   [data-theme="light"] {
-    --bg:#f5f4ef; --panel:#ffffff; --surface:#f0eee7; --surface-hover:#e8e5dc;
+    --bg:#f8f7f3; --panel:#ffffff; --surface:#f0eee7; --surface-hover:#e8e5dc;
     --border:rgba(20,18,14,0.09); --border-strong:rgba(20,18,14,0.18);
-    --fg:#262420; --fg-bright:#12110f; --muted:#68645c; --subtle:#918d84;
-    --copper:#b85c22; --copper-fg:#ffffff; --copper-soft:rgba(184,92,34,0.11); --copper-border:rgba(184,92,34,0.42);
-    --teal:#1f7a73; --teal-soft:rgba(31,122,115,0.11);
+    --fg:#262420; --fg-bright:#12110f; --muted:#68645c; --subtle:#706d67;
+    --copper:#a54d17; --copper-fg:#ffffff; --copper-soft:rgba(184,92,34,0.11); --copper-border:rgba(184,92,34,0.42);
+    --teal:#166d67; --teal-soft:rgba(31,122,115,0.11);
     --http:#266594; --http-soft:rgba(38,101,148,0.11);
     --plum:#764694; --plum-soft:rgba(118,70,148,0.11);
     --ochre:#996c16; --ochre-soft:rgba(153,108,22,0.11);
-    --red:#c63b35; --red-soft:rgba(198,59,53,0.11);
+    --red:#b4312b; --red-soft:rgba(198,59,53,0.11);
     --green:#267841; --green-soft:rgba(38,120,65,0.11);
     --vendor:#d8d5cc;
   }
@@ -440,10 +464,7 @@ final class HtmlFlamegraphExporter
   .brand-row { display:flex; flex-wrap:wrap; align-items:center; gap:8px 10px; max-width:100%; }
   .brand { font-weight:700; color:var(--copper); font-size:15px; letter-spacing:-0.01em; font-family:var(--font-mono); }
   .script { color:var(--fg-bright); font-weight:600; font-size:15px; letter-spacing:-0.01em; overflow-wrap:anywhere; }
-  .php-ver {
-    color:var(--muted); font-size:11px; font-family:var(--font-mono);
-    background:var(--surface); border:1px solid var(--border); border-radius:999px; padding:2px 8px;
-  }
+  .php-ver { color:var(--muted); font:12px/1.4 var(--font-mono); overflow-wrap:anywhere; }
   .stats { display:flex; flex-wrap:wrap; gap:6px 12px; font-size:12px; color:var(--muted); align-items:center; }
   .stats b { color:var(--fg-bright); font-weight:600; font-family:var(--font-mono); }
   .stat-red {
@@ -451,48 +472,46 @@ final class HtmlFlamegraphExporter
     border-radius:999px; padding:2px 8px; font-size:11px; font-family:var(--font-mono);
   }
   .kpi-grid {
-    display:grid; grid-template-columns:repeat(4, minmax(0, 1fr)); gap:10px;
-    margin:0 0 14px;
+    display:grid; grid-template-columns:repeat(4, minmax(0, 1fr));
+    border-top:1px solid var(--border-strong); padding:15px 0;
   }
-  .kpi-card {
-    background:var(--panel); border:1px solid var(--border); border-radius:var(--radius);
-    padding:11px 14px; display:flex; flex-direction:column; gap:3px; min-width:0;
-  }
-  .kpi-card.is-alert { border-color:rgba(236,110,104,0.32); background:linear-gradient(180deg, rgba(236,110,104,0.06), var(--panel)); }
-  .kpi-card.is-ok { border-color:rgba(114,196,136,0.22); }
-  .kpi-label { font-size:11px; font-weight:600; color:var(--muted); text-transform:uppercase; letter-spacing:0.05em; }
-  .kpi-val { font-size:19px; font-weight:700; color:var(--fg-bright); font-family:var(--font-mono); letter-spacing:-0.02em; line-height:1.2; }
+  .kpi-card { padding:0 18px; display:flex; flex-direction:column; gap:4px; min-width:0; }
+  .kpi-card:first-child { padding-left:0; }
+  .kpi-card + .kpi-card { border-left:1px solid var(--border-strong); }
+  .kpi-label { font-size:12px; font-weight:500; color:var(--muted); }
+  .kpi-val { font:600 21px/1.2 var(--font-mono); letter-spacing:-0.04em; color:var(--fg-bright); overflow-wrap:anywhere; }
   .kpi-card.is-alert .kpi-val { color:var(--red); }
-  .kpi-card.is-ok .kpi-val { color:var(--green); }
-  .kpi-sub { font-size:11px; color:var(--muted); font-family:var(--font-mono); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
-  .anatomy {
-    background:var(--panel); border:1px solid var(--border); border-radius:var(--radius);
-    padding:12px 14px; margin:0 0 12px;
-  }
-  .anatomy-bar { display:flex; height:10px; border-radius:999px; overflow:hidden; background:var(--surface); gap:2px; }
+  .kpi-sub { font:11px/1.5 var(--font-mono); color:var(--muted); overflow-wrap:anywhere; }
+  .anatomy { margin:0 0 14px; }
+  .anatomy-bar { display:flex; height:7px; border-radius:3px; overflow:hidden; background:var(--surface); gap:2px; }
   .anatomy-legend { display:flex; flex-wrap:wrap; gap:8px 16px; margin-top:8px; font-size:12px; color:var(--muted); }
   .anatomy-legend b { color:var(--fg-bright); font-family:var(--font-mono); font-weight:600; }
   .dot { display:inline-block; width:8px; height:8px; border-radius:999px; margin-right:6px; vertical-align:middle; }
-  .findings-bar { display:flex; flex-wrap:wrap; gap:8px; margin:0 0 14px; align-items:center; }
+  .findings-bar { display:flex; flex-wrap:wrap; gap:6px; margin:0 0 14px; align-items:center; }
   .finding-chip {
     display:inline-flex; align-items:center; gap:7px;
     background:var(--panel); color:var(--fg); border:1px solid var(--border-strong);
     border-radius:var(--radius-sm); padding:6px 11px; font:12px/1.2 var(--font-mono); cursor:pointer;
-    max-width:100%; text-align:left; transition:border-color 120ms ease, background 120ms ease;
+    max-width:100%; text-align:left; overflow-wrap:anywhere; transition:border-color 120ms ease, background 120ms ease;
   }
-  .finding-chip:hover, .finding-chip:focus-visible { border-color:var(--copper); background:var(--surface); outline:none; }
+  .finding-chip:hover, .finding-chip:focus-visible { border-color:var(--copper); background:var(--surface); }
   .finding-chip.unlinked { opacity:0.8; border-style:dashed; }
-  .section-nav { display:flex; flex-wrap:wrap; gap:6px; margin:0 0 14px; }
+  .section-nav {
+    display:flex; flex-wrap:wrap; gap:2px 18px; margin:0 0 16px;
+    border-top:1px solid var(--border); border-bottom:1px solid var(--border);
+  }
   .nav-pill {
-    background:transparent; color:var(--muted); border:1px solid var(--border);
-    border-radius:999px; padding:4px 11px; font:500 12px/1.3 var(--font-sans);
+    background:transparent; color:var(--fg); border:0; border-radius:0;
+    padding:10px 0; font:600 13px/1.3 var(--font-sans);
   }
-  .nav-pill:hover { color:var(--fg-bright); border-color:var(--border-strong); background:var(--surface); }
+  .nav-pill .nav-count { color:var(--muted); font:11px var(--font-mono); margin-left:5px; }
+  .nav-pill:hover, .nav-pill:focus-visible { color:var(--copper); box-shadow:inset 0 -2px var(--copper); }
   .toolbar {
-    display:flex; flex-wrap:wrap; gap:8px; margin-bottom:10px; align-items:center;
-    background:var(--panel); border:1px solid var(--border); border-radius:var(--radius);
-    padding:8px 10px;
+    display:flex; flex-wrap:wrap; gap:8px; align-items:center;
+    padding:12px 14px; background:var(--panel); border:1px solid var(--border);
+    border-radius:var(--radius) var(--radius) 0 0; scroll-margin-top:68px;
   }
+  .btn-vendor[aria-pressed="true"]::before { content:"✓ "; color:var(--copper); }
   .btn-seg { display:inline-flex; background:var(--bg); border:1px solid var(--border); border-radius:var(--radius-sm); padding:2px; gap:2px; }
   .btn-seg button { border:0; background:transparent; border-radius:4px; padding:5px 10px; }
   .btn-seg button:hover { background:var(--surface); color:var(--fg-bright); }
@@ -502,12 +521,12 @@ final class HtmlFlamegraphExporter
     border-radius:var(--radius-sm); padding:6px 11px; font:500 12px/1.2 var(--font-sans);
     transition:border-color 120ms ease, background 120ms ease, color 120ms ease;
   }
-  button { cursor:pointer; }
-  button:hover { border-color:var(--copper); color:var(--fg-bright); }
+  button { cursor:pointer; touch-action:manipulation; }
+  button:enabled:hover { border-color:var(--copper); color:var(--fg-bright); }
   button:focus-visible, input:focus-visible, select:focus-visible, summary:focus-visible {
     outline:2px solid var(--copper); outline-offset:2px;
   }
-  button.active { background:var(--copper); border-color:var(--copper); color:var(--copper-fg); font-weight:600; }
+  button.active, button.active:hover { background:var(--copper); border-color:var(--copper); color:var(--copper-fg); font-weight:600; }
   button.primary { background:var(--copper); border-color:var(--copper); color:var(--copper-fg); font-weight:600; }
   button.primary:hover { filter:brightness(1.06); color:var(--copper-fg); }
   button:disabled { opacity:0.42; cursor:default; border-color:var(--border); }
@@ -516,28 +535,35 @@ final class HtmlFlamegraphExporter
     font-family:var(--font-mono); color:var(--fg-bright);
   }
   input[type="search"]::placeholder { color:var(--subtle); font-family:var(--font-sans); }
-  .search-group { display:flex; flex-wrap:wrap; align-items:center; gap:6px; }
+  .search-group { display:flex; flex-wrap:wrap; align-items:center; gap:6px; margin-left:auto; min-width:0; }
+  .search-group input { flex:auto; min-width:0; }
+  .search-group button { padding:6px 8px; }
   .search-status { font-size:11px; color:var(--muted); font-family:var(--font-mono); white-space:nowrap; }
   .spacer { flex:1; }
-  .crumbs { display:flex; flex-wrap:wrap; align-items:center; gap:4px 5px; font-size:12px; color:var(--subtle); margin-bottom:8px; overflow-wrap:anywhere; font-family:var(--font-mono); }
+  .crumbs {
+    display:flex; gap:5px; align-items:center; overflow:auto; color:var(--muted);
+    background:var(--panel); border-inline:1px solid var(--border); font-size:12px;
+  }
+  .crumbs:not(:empty) { padding:10px 12px 0; }
   .crumb-btn {
-    background:var(--surface); border:1px solid var(--border); padding:3px 8px;
+    white-space:nowrap; background:var(--surface); border:1px solid var(--border); padding:3px 8px;
     color:var(--copper); font:500 11px/1.2 var(--font-mono); border-radius:4px;
   }
   .crumb-btn:hover, .crumb-btn:focus-visible { border-color:var(--copper); background:var(--copper-soft); color:var(--fg-bright); }
   .zt-chart {
-    background:var(--panel); border:1px solid var(--border); border-radius:var(--radius);
-    padding:12px; overflow-x:auto; min-height:170px; scroll-margin-top:68px;
+    background:var(--panel); border-inline:1px solid var(--border);
+    padding:12px; overflow:auto; max-height:62vh; scroll-margin-top:68px;
   }
+  .zt-chart svg { display:block; max-width:100%; }
   .zt-details {
-    margin-top:8px; background:var(--panel); border:1px solid var(--border);
-    border-radius:var(--radius); padding:10px 14px; color:var(--muted); font-size:12px;
-    overflow-wrap:anywhere; scroll-margin-top:68px;
+    background:var(--panel); border:1px solid var(--border);
+    border-radius:0 0 var(--radius) var(--radius); padding:11px 14px;
+    color:var(--muted); font-size:12px; overflow-wrap:anywhere; scroll-margin-top:68px;
   }
   .zt-details b { color:var(--fg-bright); font-family:var(--font-mono); font-weight:600; }
   .zt-details .notice-warn { color:var(--ochre); font-weight:600; }
   .section-title {
-    margin:22px 0 10px; font-size:12px; font-weight:700; color:var(--fg-bright);
+    margin:24px 0 10px; font-size:15px; font-weight:700; color:var(--fg-bright);
     letter-spacing:0.01em; padding-bottom:6px; border-bottom:1px solid var(--border);
     display:flex; flex-wrap:wrap; justify-content:space-between; align-items:baseline; gap:4px 12px;
     scroll-margin-top:68px;
@@ -570,7 +596,7 @@ final class HtmlFlamegraphExporter
   }
   .caller-btn:hover, .caller-btn:focus-visible { color:var(--copper); text-decoration-style:solid; }
   .caller-btn.unlinked { text-decoration:none; opacity:0.75; }
-  .caller-hint { display:block; font-size:11px; color:var(--muted); margin-top:2px; font-family:var(--font-mono); }
+  .caller-hint { display:block; max-width:30ch; white-space:normal; overflow-wrap:anywhere; font-size:11px; color:var(--muted); margin-top:2px; font-family:var(--font-mono); }
   .flag {
     display:inline-block; font:700 10px/1.2 var(--font-mono); letter-spacing:0.03em;
     padding:2px 6px; border-radius:4px; white-space:nowrap;
@@ -581,7 +607,13 @@ final class HtmlFlamegraphExporter
   .flag-ok { color:var(--green); background:var(--green-soft); }
   .flag-http { color:var(--http); background:var(--http-soft); }
   .zt-diff-wrap, .zt-io-wrap, .zt-classes-wrap, .zt-waterfall-wrap { scroll-margin-top:68px; }
-  .zt-io-wrap { overflow-x:auto; }
+  .zt-io-wrap, .zt-diff-wrap { overflow-x:auto; }
+  .diff-metric, .work-changes code, .section-title { overflow-wrap:anywhere; }
+  .diff-table .diff-metric { min-width:0; word-break:break-word; }
+  .caller-btn { max-width:100%; overflow-wrap:anywhere; white-space:normal; }
+  .section-title + table { margin-bottom:4px; }
+  .toolbar, .zt-io-wrap, .zt-classes-wrap, .zt-waterfall-wrap, .zt-diff-wrap { outline-offset:3px; }
+  button, a, summary { -webkit-tap-highlight-color:var(--copper-soft); }
   .delta-good { color:var(--green); }
   .delta-bad { color:var(--red); }
   .frame, summary { cursor:pointer; }
@@ -595,18 +627,23 @@ final class HtmlFlamegraphExporter
   .class-sort-group button { border:0; background:transparent; padding:4px 9px; font-size:11px; border-radius:4px; }
   .class-sort-group button.active { background:var(--copper); color:var(--copper-fg); font-weight:600; }
   .class-list { background:var(--panel); border:1px solid var(--border); border-radius:var(--radius); overflow:hidden; }
+  .class-columns { color:var(--muted); background:var(--surface); font-weight:600; text-align:right; }
+  .class-columns span:first-child { text-align:left; }
   .class-item { border-bottom:1px solid var(--border); }
   .class-item:last-child { border-bottom:0; }
-  .class-summary {
+  .class-summary, .class-columns {
     display:grid; grid-template-columns:minmax(0, 1fr) 72px 132px 104px; gap:10px; align-items:center;
     padding:10px 14px; font-size:12px; list-style:none; transition:background 100ms ease;
   }
   .class-summary::-webkit-details-marker { display:none; }
-  .class-summary:hover { background:var(--surface); }
+  .class-item .class-summary:hover { background:var(--surface); }
   .class-chev {
     display:inline-block; width:14px; color:var(--subtle); font-size:10px;
     transition:transform 120ms ease;
   }
+  .class-item[open] > .class-summary { background:var(--copper-soft); }
+  .class-time { position:relative; }
+  .class-time::after { content:""; position:absolute; height:2px; background:var(--copper); bottom:-4px; right:0; width:var(--share); }
   .class-item[open] .class-chev { transform:rotate(90deg); color:var(--copper); }
   .class-name { color:var(--fg-bright); font-weight:600; font-family:var(--font-mono); overflow-wrap:anywhere; display:flex; align-items:baseline; gap:6px; flex-wrap:wrap; }
   .class-name .class-meta { color:var(--muted); font-family:var(--font-sans); font-weight:500; font-size:11px; }
@@ -614,7 +651,7 @@ final class HtmlFlamegraphExporter
   .class-metric { text-align:right; white-space:nowrap; font-size:12px; }
   .class-methods { padding:4px 14px 10px 32px; background:var(--bg); border-top:1px solid var(--border); }
   .class-method-row {
-    display:grid; grid-template-columns:minmax(0, 1fr) minmax(120px, 210px) 66px 88px 96px; gap:6px 12px;
+    display:grid; grid-template-columns:minmax(0, 1fr) minmax(95px, 26%) 72px 132px 104px; gap:6px 10px;
     align-items:baseline; padding:7px 0; font-size:12px; border-bottom:1px solid var(--border);
   }
   .class-method-row:last-child { border-bottom:0; }
@@ -627,25 +664,48 @@ final class HtmlFlamegraphExporter
     padding:7px 11px; font-size:12px; display:flex; justify-content:space-between; gap:10px; align-items:center;
   }
   @media (max-width:760px) {
-    .kpi-grid { grid-template-columns:repeat(2, minmax(0, 1fr)); }
+    .kpi-grid { grid-template-columns:repeat(2, minmax(0, 1fr)); gap:12px 0; padding:12px 0; }
+    .kpi-card { padding:0 12px; gap:2px; }
+    .kpi-card:nth-child(odd) { padding-left:0; border:0; }
+    .kpi-val { font-size:18px; }
+    .nav-pill { font-size:12px; }
+    .nav-pill .nav-count { display:none; }
+    .section-nav { justify-content:space-between; gap:0 10px; margin-bottom:12px; }
+    .anatomy-legend { gap:3px 12px; font-size:11px; }
+    .anatomy-legend .share { display:none; }
+    .finding-chip { flex-wrap:wrap; font-size:11px; padding:8px; gap:5px; }
+    .toolbar { gap:6px; padding:10px; }
+    .toolbar button, .class-sort-group button { font-size:12px; padding:8px 7px; }
+    .search-group { flex:1 0 100%; }
+    .search-group input[type="search"] { flex-basis:100%; font-size:16px; width:100%; }
+    .search-status { margin-right:auto; }
+    .zt-chart { padding:9px; }
+    .caller-hint { max-width:100%; }
+    .class-time::after { display:none; }
+    .wf-row { min-height:36px; }
+    .caller-btn { padding:5px 0; }
   }
   @media (max-width:680px) {
     .wf-row { grid-template-columns:46px minmax(0, 1fr) minmax(56px, 1fr) 62px; gap:6px; }
     .wf-wrap { padding:6px 8px; }
+    table, tbody { display:block; }
     thead { display:none; }
     tr { display:flex; flex-wrap:wrap; padding:8px 10px; border-bottom:1px solid var(--border); gap:2px 8px; }
     tbody tr:last-child { border-bottom:0; }
     td { border:0; padding:2px 0; }
     table.io-table td.col-avg::before { content:"avg "; color:var(--muted); font-family:var(--font-sans); }
     table.diff-table td.diff-metric { width:100%; font-weight:600; color:var(--fg-bright); overflow-wrap:anywhere; margin-bottom:2px; }
-    table.diff-table td[data-label]::before { content:attr(data-label) " "; color:var(--muted); font-weight:500; font-family:var(--font-sans); }
+    table.diff-table td[data-label] { min-width:0; white-space:normal; overflow-wrap:anywhere; text-align:left; }
+    table.diff-table td[data-label]::before { content:attr(data-label) " "; display:block; color:var(--muted); font:500 11px/1.5 var(--font-sans); }
+    .diff-table tr { display:grid; grid-template-columns:1fr 1fr minmax(72px, 0.8fr); gap:0 10px; }
+    .diff-table .diff-metric { grid-column:1 / -1; }
     td.loc, td.loc-http, td.stmt { white-space:normal; overflow-wrap:anywhere; width:100%; }
     .class-summary { display:flex; flex-wrap:wrap; gap:4px 12px; padding:9px 10px; }
+    .class-columns { display:none; }
     .class-name { width:100%; }
     .class-methods { padding:4px 10px 8px 16px; }
     .class-method-row { display:flex; flex-wrap:wrap; gap:3px 10px; }
     .class-method-name, .class-method-loc { width:100%; }
-    input[type="search"] { min-width:0; flex:1 1 140px; }
     .spacer { display:none; }
   }
   @media (prefers-reduced-motion: reduce) {
@@ -686,7 +746,7 @@ window.ZendTopReport = (function () {
     let matches = [];
     let matchIndex = -1;
     let selectedNodeId = null;
-    let renderedRects = [];
+    let lastSearch = null;
 
     const metric = n => mode === 'memory' ? Math.max(0, n.inclAlloc) : Math.max(0, n.inclNs);
 
@@ -723,24 +783,24 @@ window.ZendTopReport = (function () {
 
     const m = data.meta || {};
     const headerHtml = showHeader ? buildHeaderHtml(m) : '';
-    const kpiHtml = buildKpiHtml(m);
+    const kpiHtml = buildKpiHtml(data);
     const navHtml = buildSectionNav(data);
     container.innerHTML =
       headerHtml
       + kpiHtml
+      + `<div class="anatomy zt-anatomy"></div>`
       + navHtml
       + `<div class="zt-diff-wrap"></div>`
-      + `<div class="anatomy zt-anatomy"></div>`
       + `<div class="findings-bar zt-findings" aria-label="Top findings"></div>`
       + `<div class="toolbar">`
       + `<span class="btn-seg">`
-      + `<button type="button" class="btn-time ${mode === 'time' ? 'active' : ''}">Time Flamegraph</button>`
-      + `<button type="button" class="btn-mem ${mode === 'memory' ? 'active' : ''}">Memory Flamegraph</button>`
+      + `<button type="button" aria-label="Time Flamegraph" class="btn-time ${mode === 'time' ? 'active' : ''}">Time</button>`
+      + `<button type="button" aria-label="Memory Flamegraph" class="btn-mem ${mode === 'memory' ? 'active' : ''}">Memory</button>`
       + `</span>`
-      + `<button type="button" class="btn-vendor ${dimVendor ? 'active' : ''}">Dim vendor</button>`
-      + `<button type="button" class="btn-reset">Reset Zoom</button>`
+      + `<button type="button" class="btn-vendor" aria-pressed="${dimVendor}">Dim vendor</button>`
+      + `<button type="button" class="btn-reset" aria-label="Reset zoom">Reset</button>`
       + `<span class="search-group">`
-      + `<input class="zt-search" type="search" aria-label="Find a function" placeholder="Find a function">`
+      + `<input class="zt-search" type="search" aria-label="Find a function" placeholder="Find function or file">`
       + `<span class="search-status zt-search-status" aria-live="polite"></span>`
       + `<button type="button" class="btn-match-prev" aria-label="Previous match" hidden>Prev</button>`
       + `<button type="button" class="btn-match-next" aria-label="Next match" hidden>Next</button>`
@@ -750,7 +810,7 @@ window.ZendTopReport = (function () {
       + `</div>`
       + `<div class="crumbs zt-crumbs" aria-label="Call path"></div>`
       + `<div class="zt-chart"></div>`
-      + `<div class="zt-details" aria-live="polite">Hover, tap, or Tab a frame for details. Press Enter or click to zoom.</div>`
+      + `<div class="zt-details" aria-live="polite">Select a frame to zoom in.</div>`
       + `<div class="zt-io-wrap"></div>`
       + `<div class="zt-classes-wrap"></div>`
       + `<div class="zt-waterfall-wrap"></div>`;
@@ -758,7 +818,10 @@ window.ZendTopReport = (function () {
     container.querySelectorAll('.nav-pill').forEach(pill => {
       pill.addEventListener('click', () => {
         const target = container.querySelector(pill.dataset.target);
-        if (target && target.scrollIntoView) target.scrollIntoView({ behavior: 'auto', block: 'start' });
+        if (!target) return;
+        target.tabIndex = -1;
+        target.focus({ preventScroll: true });
+        target.scrollIntoView({ block: 'start' });
       });
     });
 
@@ -773,6 +836,7 @@ window.ZendTopReport = (function () {
     const wfEl = container.querySelector('.zt-waterfall-wrap');
     let classSort = 'selfNs';
     let showAllClasses = false;
+    const expandedClasses = new Set();
     const searchInput = container.querySelector('.zt-search');
     const searchStatusEl = container.querySelector('.zt-search-status');
     const btnPrev = container.querySelector('.btn-match-prev');
@@ -785,10 +849,10 @@ window.ZendTopReport = (function () {
     const btnTheme = container.querySelector('.btn-theme');
 
     function showNodeDetails(n, extraHtml = '') {
-      const path = buildPathToNode(n.id).map(p => esc(p.short)).join(' &rsaquo; ');
+      const path = buildPathToNode(n.id).slice(-5, -1).map(p => esc(p.short)).join(' &rsaquo; ');
       detailsEl.innerHTML =
-        `<b>${esc(n.name)}</b> (${esc(n.loc)}) &middot; Incl <b>${fmtNs(n.inclNs)}</b> &middot; Self <b>${fmtNs(n.selfNs)}</b> &middot; Alloc <b>${fmtB(n.inclAlloc)}</b> &middot; Net <b>${fmtSignedB(n.selfNet)}</b> &middot; Calls <b>${n.calls}</b>`
-        + (path ? `<div style="margin-top:3px;font-size:11px;color:var(--muted)">Path: ${path}</div>` : '')
+        `<b>${esc(n.name)}</b> (${esc(n.loc)}) &middot; Total <b>${fmtNs(n.inclNs)}</b> &middot; Self <b>${fmtNs(n.selfNs)}</b> &middot; Alloc <b>${fmtB(n.inclAlloc)}</b> &middot; Net <b>${fmtSignedB(n.selfNet)}</b> &middot; Calls <b>${n.calls}</b>`
+        + (path ? `<div style="margin-top:3px;font-size:11px;color:var(--muted)">${path}</div>` : '')
         + extraHtml;
     }
 
@@ -804,7 +868,7 @@ window.ZendTopReport = (function () {
           : '';
         showNodeDetails(target, extra);
         if (focusChart && chartEl.scrollIntoView) {
-          chartEl.scrollIntoView({ behavior: 'auto', block: 'nearest' });
+          container.querySelector('.toolbar').scrollIntoView({ block: 'start' });
         }
         return true;
       }
@@ -824,6 +888,8 @@ window.ZendTopReport = (function () {
 
     function computeMatches() {
       const q = query.trim().toLowerCase();
+      if (lastSearch === mode + ':' + q) return;
+      lastSearch = mode + ':' + q;
       if (!q) {
         matches = [];
         matchIndex = -1;
@@ -857,7 +923,7 @@ window.ZendTopReport = (function () {
       const hiddenCount = Math.max(0, matches.length - visibleHitCount);
       const pos = matchIndex >= 0 ? `${matchIndex + 1}/${matches.length}` : `${matches.length}`;
       searchStatusEl.textContent = hiddenCount > 0
-        ? `${pos} matches (${visibleHitCount} visible here)`
+        ? `${pos} · ${visibleHitCount} visible`
         : `${pos} matches`;
       btnPrev.hidden = matches.length < 2;
       btnNext.hidden = matches.length < 2;
@@ -868,9 +934,11 @@ window.ZendTopReport = (function () {
       if (!matches.length) return;
       matchIndex = ((idx % matches.length) + matches.length) % matches.length;
       const target = matches[matchIndex];
+      chartEl.scrollTop = 0;
       zoomStack = buildPathToNode(target.id);
       selectedNodeId = target.id;
       renderChart(focusFrame ? target.id : null);
+      container.querySelector('.toolbar').scrollIntoView({ block: 'nearest' });
       showNodeDetails(target, `<div style="margin-top:3px;font-size:11px;color:var(--teal)">Search match ${matchIndex + 1} of ${matches.length}</div>`);
     }
 
@@ -884,15 +952,15 @@ window.ZendTopReport = (function () {
       const phpNs = Math.max(0, (m.durationNs ?? m.wallNs ?? 0) - sub);
       const denom = Math.max(1, phpNs + sub);
       const segs = [
-        { key:'App / PHP', ns:phpNs, color:'var(--copper)' },
+        { key:'PHP', ns:phpNs, color:'var(--copper)' },
         { key:`SQL (${m.sql ?? 0})`, ns:sqlNs, color:'var(--teal)' },
         { key:`HTTP (${m.http ?? 0})`, ns:httpWall, color:'var(--http)' },
-        { key:`Redis (${m.redis ?? 0})`, ns:redisNs, color:'var(--ochre)' },
+        { key:`Redis (${m.redis ?? 0})`, ns:redisNs, color:'var(--red)' },
         { key:`GC (${m.gcRuns ?? 0})`, ns:gcNs, color:'var(--plum)' },
         { key:`Compile (${m.compileCount ?? 0})`, ns:compileNs, color:'var(--ochre)' },
       ].filter(s => s.ns > 0);
       const bar = segs.map(s => `<div style="width:${(s.ns/denom*100).toFixed(2)}%;background:${s.color}" title="${esc(s.key)}: ${fmtNs(s.ns)}"></div>`).join('');
-      const legend = segs.map(s => `<span><i class="dot" style="background:${s.color}"></i>${esc(s.key)} <b>${fmtNs(s.ns)}</b> (${(s.ns/denom*100).toFixed(1)}%)</span>`).join('');
+      const legend = segs.map(s => `<span><i class="dot" style="background:${s.color}"></i>${esc(s.key)} <b>${fmtNs(s.ns)}</b><span class="share"> (${(s.ns/denom*100).toFixed(1)}%)</span></span>`).join('');
       anatomyEl.innerHTML = `<div class="anatomy-bar">${bar}</div><div class="anatomy-legend">${legend}</div>`;
     }
 
@@ -941,30 +1009,42 @@ window.ZendTopReport = (function () {
     }
 
     function renderCrumbs() {
+      btnReset.disabled = zoomStack.length === 0;
+      if (!zoomStack.length) {
+        crumbsEl.replaceChildren();
+        return;
+      }
       const parts = [`<button type="button" class="crumb-btn" data-idx="-1">root</button>`];
-      zoomStack.forEach((n, i) => {
-        parts.push(`<span aria-hidden="true">&rsaquo;</span><button type="button" class="crumb-btn" data-idx="${i}">${esc(n.short)}</button>`);
+      const start = Math.max(0, zoomStack.length - 10);
+      if (start > 0) parts.push(`<button type="button" class="crumb-btn" data-idx="${start - 1}" aria-label="Earlier calls">…</button>`);
+      zoomStack.slice(start).forEach((n, i) => {
+        parts.push(`<span aria-hidden="true">&rsaquo;</span><button type="button" class="crumb-btn" data-idx="${i + start}">${esc(n.short)}</button>`);
       });
       crumbsEl.innerHTML = parts.join('');
+      crumbsEl.scrollLeft = crumbsEl.scrollWidth;
       crumbsEl.querySelectorAll('.crumb-btn').forEach(btn => {
         btn.addEventListener('click', () => {
           const idx = Number(btn.dataset.idx);
           zoomStack = idx < 0 ? [] : zoomStack.slice(0, idx + 1);
           selectedNodeId = zoomStack.length ? zoomStack[zoomStack.length - 1].id : null;
           renderChart(selectedNodeId);
+          if (selectedNodeId === null) resetDetails();
         });
       });
     }
 
     function renderChart(focusNodeId = null) {
+      const focused = chartEl.contains(document.activeElement) ? document.activeElement.dataset.nodeId : undefined;
       renderCrumbs();
+      btnTime.setAttribute('aria-pressed', mode === 'time');
+      btnMem.setAttribute('aria-pressed', mode === 'memory');
       computeMatches();
       const matchIdSet = new Set(matches.map(n => n.id));
       const zoomNode = zoomStack.length ? zoomStack[zoomStack.length - 1] : null;
       const activeRoots = zoomNode ? [zoomNode] : roots;
       const total = activeRoots.reduce((s, r) => s + metric(r), 0) || 1;
-      const W = Math.max(280, (chartEl.clientWidth || 640) - 22);
-      const rowH = 24, gap = 2;
+      const W = Math.max(1, chartEl.clientWidth - 2 * parseFloat(getComputedStyle(chartEl).paddingLeft));
+      const rowH = window.matchMedia('(pointer: coarse)').matches ? 34 : 26, gap = 2;
       const rects = [];
       let maxD = 0;
       const stack = [];
@@ -972,15 +1052,18 @@ window.ZendTopReport = (function () {
       let rx = 0;
       const rootJobs = [];
       for (const r of sortedRoots) {
-        const rw = (metric(r) / total) * W;
+        // Keep an explicitly selected call visible even with zero time or allocations.
+        const rw = zoomNode ? W : (metric(r) / total) * W;
         if (rw >= 1.5) rootJobs.push({ node: r, depth: 0, x: rx, w: rw });
         rx += rw;
       }
       for (let i = rootJobs.length - 1; i >= 0; i--) stack.push(rootJobs[i]);
+      const visibleIds = new Set();
       while (stack.length > 0) {
         const item = stack.pop();
         const { node, depth, x, w } = item;
-        if (w < 1.5) continue;
+        if (w < 1.5 || visibleIds.has(node.id)) continue;
+        visibleIds.add(node.id);
         if (depth > maxD) maxD = depth;
         rects.push(item);
         if (!node.children.length) continue;
@@ -997,8 +1080,6 @@ window.ZendTopReport = (function () {
         for (let i = childJobs.length - 1; i >= 0; i--) stack.push(childJobs[i]);
       }
 
-      renderedRects = rects;
-      const visibleIds = new Set(rects.map(r => r.node.id));
       let visibleHitCount = 0;
       for (const id of matchIdSet) {
         if (visibleIds.has(id)) visibleHitCount++;
@@ -1006,10 +1087,12 @@ window.ZendTopReport = (function () {
 
       const ancestorWithHiddenMatch = new Set();
       if (matchIdSet.size > 0 && visibleHitCount < matchIdSet.size) {
+        const visited = new Set();
         for (const n of matches) {
           if (visibleIds.has(n.id)) continue;
           let cur = n.parent >= 0 ? byId.get(n.parent) : null;
-          while (cur) {
+          while (cur && !visited.has(cur.id)) {
+            visited.add(cur.id);
             if (visibleIds.has(cur.id)) {
               ancestorWithHiddenMatch.add(cur.id);
               break;
@@ -1027,12 +1110,15 @@ window.ZendTopReport = (function () {
         const y = r.depth * (rowH + gap) + 3;
         const hit = matchIdSet.has(r.node.id);
         const isCurrentMatch = hit && matchIndex >= 0 && matches[matchIndex] && matches[matchIndex].id === r.node.id;
-        const isSel = selectedNodeId === r.node.id || isCurrentMatch;
+        const isSel = selectedNodeId === null ? isCurrentMatch : selectedNodeId === r.node.id;
         const fill = hit ? '#60aea8' : colorFor(r.node);
         const isDimmedVendor = !hit && dimVendor && r.node.vendor;
         const fg = hit ? '#131315' : (isDimmedVendor ? (isLight ? '#3a3832' : '#b8b8bc') : '#f6f4ee');
         const pct = ((metric(r.node) / total) * 100).toFixed(1) + '%';
-        const label = r.w > 44 ? `${r.node.short} (${pct})` : '';
+        const space = Math.floor((r.w - 10) / 7.3);
+        const full = `${r.node.short} (${pct})`;
+        const label = space < 5 ? '' : full.length <= space ? full
+          : r.node.short.length <= space ? r.node.short : r.node.short.slice(0, space - 1) + '…';
         const hiddenBar = ancestorWithHiddenMatch.has(r.node.id)
           ? `<rect x="${r.x.toFixed(1)}" y="${y + rowH - 3}" width="${Math.max(1, r.w - 1).toFixed(1)}" height="3" fill="#60aea8" pointer-events="none"/>`
           : '';
@@ -1044,7 +1130,7 @@ window.ZendTopReport = (function () {
           + `<rect x="${r.x.toFixed(1)}" y="${y}" width="${Math.max(1, r.w - 1).toFixed(1)}" height="${rowH}" rx="4" fill="${fill}"/>`
           + hiddenBar
           + `<clipPath id="${clipId}"><rect x="${r.x.toFixed(1)}" y="${y}" width="${Math.max(1, r.w - 8).toFixed(1)}" height="${rowH}"/></clipPath>`
-          + `<text x="${(r.x + 6).toFixed(1)}" y="${y + 16}" fill="${fg}" font-size="11" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" clip-path="url(#${clipId})">${esc(label)}</text>`
+          + `<text x="${(r.x + 6).toFixed(1)}" y="${y + rowH / 2 + 4}" fill="${fg}" font-size="12" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" clip-path="url(#${clipId})">${esc(label)}</text>`
           + `</g>`
         );
       });
@@ -1053,10 +1139,12 @@ window.ZendTopReport = (function () {
 
       const frameEls = Array.from(chartEl.querySelectorAll('.frame'));
       const elByNodeId = new Map();
+      let tabStop = frameEls[0];
       frameEls.forEach(el => {
         const idx = Number(el.dataset.i);
         const item = rects[idx];
         elByNodeId.set(item.node.id, el);
+        el.setAttribute('tabindex', el === tabStop ? '0' : '-1');
 
         const activate = () => {
           selectedNodeId = item.node.id;
@@ -1068,7 +1156,12 @@ window.ZendTopReport = (function () {
         };
 
         el.addEventListener('mouseenter', () => showNodeDetails(item.node));
-        el.addEventListener('focus', () => showNodeDetails(item.node));
+        el.addEventListener('focus', () => {
+          tabStop.setAttribute('tabindex', '-1');
+          tabStop = el;
+          el.setAttribute('tabindex', '0');
+          showNodeDetails(item.node);
+        });
         el.addEventListener('click', activate);
         el.addEventListener('keydown', e => {
           if (e.key === 'Enter' || e.key === ' ') {
@@ -1078,18 +1171,20 @@ window.ZendTopReport = (function () {
             e.preventDefault();
             if (zoomStack.length > 0) {
               zoomStack = zoomStack.slice(0, -1);
-              const nextId = zoomStack.length ? zoomStack[zoomStack.length - 1].id : (renderedRects[0] ? renderedRects[0].node.id : null);
-              selectedNodeId = nextId;
-              renderChart(nextId);
+              selectedNodeId = zoomStack.length ? zoomStack[zoomStack.length - 1].id : null;
+              renderChart(selectedNodeId);
+              if (selectedNodeId === null) {
+                const root = chartEl.querySelector('.frame');
+                if (root) root.focus({ preventScroll: true });
+                else resetDetails();
+              }
             }
           } else if (e.key === 'ArrowRight') {
             e.preventDefault();
-            const next = frameEls[(idx + 1) % frameEls.length];
-            if (next) next.focus();
+            frameEls[idx + 1]?.focus();
           } else if (e.key === 'ArrowLeft') {
             e.preventDefault();
-            const prev = frameEls[(idx - 1 + frameEls.length) % frameEls.length];
-            if (prev) prev.focus();
+            frameEls[idx - 1]?.focus();
           } else if (e.key === 'ArrowUp') {
             e.preventDefault();
             if (item.node.parent >= 0 && elByNodeId.has(item.node.parent)) {
@@ -1097,18 +1192,16 @@ window.ZendTopReport = (function () {
             }
           } else if (e.key === 'ArrowDown') {
             e.preventDefault();
-            for (const c of item.node.children) {
-              if (elByNodeId.has(c.id)) {
-                elByNodeId.get(c.id).focus();
-                break;
-              }
-            }
+            const child = rects[idx + 1];
+            if (child && child.node.parent === item.node.id) frameEls[idx + 1].focus();
           }
         });
       });
 
-      if (focusNodeId !== null && elByNodeId.has(focusNodeId)) {
-        elByNodeId.get(focusNodeId).focus({ preventScroll: true });
+      if (focusNodeId !== null) chartEl.scrollTop = 0;
+      const focusId = focusNodeId ?? (focused === undefined ? null : Number(focused));
+      if (focusId !== null && frameEls.length) {
+        (elByNodeId.get(focusId) || frameEls[0]).focus({ preventScroll: true });
       }
     }
 
@@ -1280,6 +1373,29 @@ window.ZendTopReport = (function () {
       });
     }
 
+    function renderMethods(el, g) {
+      const list = el.querySelector('.class-methods');
+      if (list.childElementCount) return;
+      const methods = [...g.methods].sort((a, b) => classSort === 'selfNet'
+        ? Math.abs(b.selfNet) - Math.abs(a.selfNet) : b[classSort] - a[classSort]);
+      list.innerHTML = methods.map((mt, index) =>
+        `<div class="class-method-row">`
+        + `<span class="class-method-name">${esc(mt.name)}</span>`
+        + `<span class="class-method-loc"><button type="button" class="caller-btn class-jump-btn ${mt.nodeId == null ? 'unlinked' : ''}" data-mi="${index}">${esc(mt.loc)}</button></span>`
+        + `<span class="class-metric" style="color:var(--muted)">${mt.calls}x</span>`
+        + `<span class="class-metric">${fmtNs(mt.selfNs)}</span>`
+        + `<span class="class-metric" style="color:var(--muted)">${fmtSignedB(mt.selfNet)}</span>`
+        + `</div>`
+      ).join('');
+      list.addEventListener('click', event => {
+        const button = event.target.closest('.class-jump-btn');
+        if (!button) return;
+        const mt = methods[Number(button.dataset.mi)];
+        const note = mt.nodeCount > 1 ? `${g.name} · hottest of ${mt.nodeCount} call sites by self time` : g.name;
+        jumpToCaller(mt.nodeId, mt.loc, mt.fullName, note);
+      });
+    }
+
     function renderClasses() {
       const classes = data.classes || [];
       if (!classes.length) {
@@ -1295,28 +1411,18 @@ window.ZendTopReport = (function () {
       const visible = sorted.slice(0, limit);
       const totalSelfNs = Math.max(1, sorted.reduce((s, g) => s + Math.max(0, g.selfNs), 0));
 
-      const rowsHtml = visible.map((g, gi) => {
+      const rowsHtml = visible.map(g => {
         const pct = ((Math.max(0, g.selfNs) / totalSelfNs) * 100).toFixed(1) + '%';
         const unit = g.kind === 'function' ? ['func', 'funcs'] : g.kind === 'closure' ? ['closure', 'closures'] : g.kind === 'runtime' ? ['frame', 'frames'] : ['method', 'methods'];
         const methodWord = g.methods.length === 1 ? `1 ${unit[0]}` : `${g.methods.length} ${unit[1]}`;
-        const methodsHtml = g.methods.map((mt, mi) => {
-          const linked = mt.nodeId !== null && mt.nodeId !== undefined;
-          return `<div class="class-method-row">`
-            + `<span class="class-method-name">${esc(mt.name)}</span>`
-            + `<span class="class-method-loc"><button type="button" class="caller-btn class-jump-btn ${linked ? '' : 'unlinked'}" data-gi="${gi}" data-mi="${mi}">${esc(mt.loc)}</button></span>`
-            + `<span class="class-metric" style="color:var(--muted)">${mt.calls}x</span>`
-            + `<span class="class-metric">${fmtNs(mt.selfNs)}</span>`
-            + `<span class="class-metric" style="color:var(--muted)">${fmtSignedB(mt.selfNet)}</span>`
-            + `</div>`;
-        }).join('');
-        return `<details class="class-item${dimVendor && g.vendor ? ' is-vendor' : ''}">`
+        return `<details ${expandedClasses.has(g) ? 'open' : ''} class="class-item${dimVendor && g.vendor ? ' is-vendor' : ''}">`
           + `<summary class="class-summary">`
           + `<span class="class-name"><span class="class-chev" aria-hidden="true">&#9656;</span><span>${esc(g.name)}</span><span class="class-meta">${methodWord}</span></span>`
           + `<span class="class-metric" style="color:var(--muted)">${g.calls}x</span>`
-          + `<span class="class-metric" title="Summed self time">${fmtNs(g.selfNs)} <span style="color:var(--muted)">(${pct})</span></span>`
+          + `<span class="class-metric class-time" style="--share:${pct}" title="Summed self time">${fmtNs(g.selfNs)} <span style="color:var(--muted)">(${pct})</span></span>`
           + `<span class="class-metric" title="Signed net memory while inside these calls">${fmtSignedB(g.selfNet)}</span>`
           + `</summary>`
-          + `<div class="class-methods">${methodsHtml}</div>`
+          + `<div class="class-methods"></div>`
           + `</details>`;
       }).join('');
 
@@ -1325,20 +1431,34 @@ window.ZendTopReport = (function () {
         : '';
 
       classesEl.innerHTML =
-        `<div class="section-title"><span>Classes &amp; Scopes (${sorted.length})</span><span class="sec-meta">Self time &middot; Signed net memory</span></div>`
+        `<div class="section-title"><span>Classes &amp; Scopes (${sorted.length})</span><span class="sec-meta">${classSort === 'selfNet' ? 'Largest change first' : ''}</span></div>`
         + `<div class="class-controls">`
-        + `<span>Net memory reflects allocations minus frees inside those calls, not whether the caller retained the result.</span>`
+        + `<span>Net memory = allocations minus frees during the call.</span>`
         + `<span class="class-sort-group">`
         + `<button type="button" class="cls-sort ${classSort === 'selfNs' ? 'active' : ''}" data-sort="selfNs">Self time</button>`
         + `<button type="button" class="cls-sort ${classSort === 'selfNet' ? 'active' : ''}" data-sort="selfNet">Net memory</button>`
         + `<button type="button" class="cls-sort ${classSort === 'calls' ? 'active' : ''}" data-sort="calls">Calls</button>`
         + `</span></div>`
-        + `<div class="class-list">${rowsHtml}</div>${moreBtn}`;
+        + `<div class="class-list"><div class="class-columns"><span>Class or scope</span><span>Calls</span><span>Self time</span><span>Net memory</span></div>${rowsHtml}</div>${moreBtn}`;
 
+      classesEl.querySelectorAll('.class-item').forEach((el, i) => {
+        const group = visible[i];
+        if (el.open) renderMethods(el, group);
+        el.addEventListener('toggle', () => {
+          if (el.open) {
+            expandedClasses.add(group);
+            renderMethods(el, group);
+          } else {
+            expandedClasses.delete(group);
+          }
+        });
+      });
       classesEl.querySelectorAll('.cls-sort').forEach(btn => {
+        btn.setAttribute('aria-pressed', btn.dataset.sort === classSort);
         btn.addEventListener('click', () => {
           classSort = btn.dataset.sort;
           renderClasses();
+          classesEl.querySelector('.cls-sort.active').focus({ preventScroll: true });
         });
       });
       const more = classesEl.querySelector('.btn-classes-more');
@@ -1346,19 +1466,9 @@ window.ZendTopReport = (function () {
         more.addEventListener('click', () => {
           showAllClasses = true;
           renderClasses();
+          classesEl.querySelectorAll('summary')[limit]?.focus();
         });
       }
-      classesEl.querySelectorAll('.class-jump-btn').forEach(btn => {
-        btn.addEventListener('click', () => {
-          const g = visible[Number(btn.dataset.gi)];
-          const mt = g && g.methods[Number(btn.dataset.mi)];
-          if (!mt) return;
-          const note = mt.nodeCount > 1
-            ? `${g.name} · hottest of ${mt.nodeCount} call sites (use Search to browse all)`
-            : g.name;
-          jumpToCaller(mt.nodeId, mt.loc, mt.fullName, note, true);
-        });
-      });
     }
 
     btnTime.addEventListener('click', () => {
@@ -1375,14 +1485,20 @@ window.ZendTopReport = (function () {
     });
     btnVendor.addEventListener('click', () => {
       dimVendor = !dimVendor;
-      btnVendor.classList.toggle('active', dimVendor);
+      btnVendor.setAttribute('aria-pressed', dimVendor);
       renderChart();
       renderClasses();
     });
+    function resetDetails() {
+      detailsEl.textContent = 'Select a frame to zoom in.';
+    }
     btnReset.addEventListener('click', () => {
+      resetDetails();
       zoomStack = [];
       selectedNodeId = null;
       renderChart();
+      chartEl.scrollTop = 0;
+      (mode === 'memory' ? btnMem : btnTime).focus({ preventScroll: true });
     });
     searchInput.addEventListener('input', e => {
       query = e.target.value;
@@ -1392,7 +1508,8 @@ window.ZendTopReport = (function () {
     searchInput.addEventListener('keydown', e => {
       if (e.key === 'Enter' && matches.length) {
         e.preventDefault();
-        jumpToMatch(e.shiftKey ? matchIndex - 1 : matchIndex, true);
+        const step = e.shiftKey ? -1 : selectedNodeId === matches[matchIndex]?.id ? 1 : 0;
+        jumpToMatch(matchIndex + step, false);
       } else if (e.key === 'Escape' && query) {
         e.preventDefault();
         searchInput.value = '';
@@ -1412,7 +1529,12 @@ window.ZendTopReport = (function () {
       });
     }
 
-    const onResize = () => renderChart();
+    let lastWidth = chartEl.clientWidth;
+    const onResize = () => {
+      if (chartEl.clientWidth === lastWidth) return;
+      lastWidth = chartEl.clientWidth;
+      renderChart();
+    };
     window.addEventListener('resize', onResize);
 
     renderDiff();
@@ -1429,8 +1551,8 @@ window.ZendTopReport = (function () {
     };
   }
 
-  function buildKpiHtml(m) {
-    const issues = (m.nPlusOne || 0) + (m.httpLoops || 0) + (m.redisLoops || 0) + (m.txHttp || 0);
+  function buildKpiHtml(data) {
+    const m = data.meta;
     const ioParts = [];
     if ((m.sql || 0) > 0) ioParts.push(`${m.sql} SQL`);
     if ((m.http || 0) > 0) ioParts.push(`${m.http} HTTP`);
@@ -1441,30 +1563,35 @@ window.ZendTopReport = (function () {
     if ((m.nPlusOne || 0) > 0) issueParts.push(`${m.nPlusOne} N+1`);
     if ((m.httpLoops || 0) > 0) issueParts.push(`${m.httpLoops} HTTP loop`);
     if ((m.redisLoops || 0) > 0) issueParts.push(`${m.redisLoops} Redis loop`);
-    if ((m.txHttp || 0) > 0) issueParts.push(`${m.txHttp} TX`);
-    const findingVal = issueParts.length ? issueParts.join(' · ') : 'No loops';
-    const findingSub = (m.dropped || 0) > 0
-      ? `Dropped ${m.dropped} events`
-      : ((m.gcRuns || 0) > 0 ? `GC ${m.gcRuns}x (${fmtNs(m.gcNs || 0)})` : ((m.compileCount || 0) > 0 ? `Compile ${m.compileCount} (${fmtNs(m.compileNs || 0)})` : 'Complete capture'));
-    const findingCls = issues > 0 || (m.dropped || 0) > 0 ? ' is-alert' : ' is-ok';
+    if ((m.txHttp || 0) > 0) issueParts.push(`${m.txHttp} HTTP in TX`);
+    const duplicates = data.sql.filter(g => g.severity === 'dup' || (g.severity === 'n+1' && g.identical)).length;
+    const slow = [data.sql, data.http, data.redis].reduce((n, groups) => n + groups.filter(g => g.severity === 'slow').length, 0);
+    const failed = data.redis.filter(g => g.severity === 'fail').length;
+    if (duplicates) issueParts.push(`${duplicates} DUP`);
+    if (slow) issueParts.push(`${slow} slow`);
+    if (failed) issueParts.push(`${failed} failed`);
+    if (m.sessionFinding) issueParts.push(`Session ${fmtNs(m.sessionNs)}`);
+    const findingVal = issueParts[0] || (m.dropped ? 'Partial' : 'None');
+    const findingSub = m.dropped ? `Dropped ${m.dropped} events` : issueParts.slice(1).join(' · ');
+    const findingCls = issueParts.length || m.dropped ? ' is-alert' : '';
     return `<div class="kpi-grid">`
-      + `<div class="kpi-card"><span class="kpi-label">Wall Time</span><span class="kpi-val">${esc(fmtNs(m.wallNs || 0))}</span><span class="kpi-sub">${(m.cpuNs || 0) > 0 ? 'CPU ' + esc(fmtNs(m.cpuNs)) : 'Elapsed request'}</span></div>`
-      + `<div class="kpi-card"><span class="kpi-label">Peak Memory</span><span class="kpi-val">${esc(fmtB(m.peakMem || 0))}${m.peakMemNote ? esc(m.peakMemNote) : ''}</span><span class="kpi-sub">${esc(String(m.calls || 0))} calls</span></div>`
-      + `<div class="kpi-card"><span class="kpi-label">Database &amp; I/O</span><span class="kpi-val">${esc(ioMain)}</span><span class="kpi-sub">${ioTime > 0 ? esc(fmtNs(ioTime)) + ' total I/O' : 'No recorded I/O'}</span></div>`
-      + `<div class="kpi-card${findingCls}"><span class="kpi-label">Findings</span><span class="kpi-val">${esc(findingVal)}</span><span class="kpi-sub">${esc(findingSub)}</span></div>`
+      + `<div class="kpi-card"><span class="kpi-label">Wall time</span><span class="kpi-val">${esc(fmtNs(m.wallNs || 0))}</span><span class="kpi-sub">${(m.cpuNs || 0) > 0 ? 'CPU ' + esc(fmtNs(m.cpuNs)) : 'Elapsed request'}</span></div>`
+      + `<div class="kpi-card"><span class="kpi-label">Peak memory</span><span class="kpi-val">${esc(fmtB(m.peakMem || 0))}${m.peakMemNote ? esc(m.peakMemNote) : ''}</span><span class="kpi-sub">${(m.calls || 0).toLocaleString("en-US")} calls</span></div>`
+      + `<div class="kpi-card"><span class="kpi-label">I/O</span><span class="kpi-val">${esc(ioMain)}</span><span class="kpi-sub">${ioTime > 0 ? esc(fmtNs(ioTime)) + ' total I/O' : 'No recorded I/O'}</span></div>`
+      + `<div class="kpi-card${findingCls}"><span class="kpi-label">I/O warnings</span><span class="kpi-val">${esc(findingVal)}</span><span class="kpi-sub">${esc(findingSub)}</span></div>`
       + `</div>`;
   }
 
   function buildSectionNav(data) {
     const pills = [];
     if (data.diff) pills.push({ target: '.zt-diff-wrap', label: 'Comparison' });
-    pills.push({ target: '.zt-chart', label: 'Flamegraph' });
+    pills.push({ target: '.toolbar', label: 'Flamegraph' });
     const ioCount = (data.sql || []).length + (data.http || []).length + (data.redis || []).length;
-    if (ioCount > 0) pills.push({ target: '.zt-io-wrap', label: `Queries & I/O (${ioCount})` });
-    if ((data.classes || []).length > 0) pills.push({ target: '.zt-classes-wrap', label: `Classes (${data.classes.length})` });
-    if ((data.timeline || []).length > 0) pills.push({ target: '.zt-waterfall-wrap', label: `Waterfall (${data.timeline.length})` });
+    if (ioCount > 0) pills.push({ target: '.zt-io-wrap', label: 'I/O', count: ioCount });
+    if ((data.classes || []).length > 0) pills.push({ target: '.zt-classes-wrap', label: 'Classes', count: data.classes.length });
+    if ((data.timeline || []).length > 0) pills.push({ target: '.zt-waterfall-wrap', label: 'Waterfall', count: data.meta.timelineTotal });
     return `<nav class="section-nav" aria-label="Jump to section">`
-      + pills.map(p => `<button type="button" class="nav-pill" data-target="${p.target}">${esc(p.label)}</button>`).join('')
+      + pills.map(p => `<button type="button" class="nav-pill" data-target="${p.target}">${esc(p.label)}${p.count ? `<span class="nav-count">${p.count}</span>` : ''}</button>`).join('')
       + `</nav>`;
   }
 
@@ -1514,7 +1641,7 @@ JS;
     <span class="script">{{SCRIPT}}</span>
     <span class="php-ver">PHP {{PHP_VER}}</span>
   </div>
-  <div class="stats">
+  <noscript><div class="stats">
     <span>wall <b>{{WALL}}</b></span>
 {{CPU_STAT}}
     <span>peak <b>{{PEAK}}</b></span>
@@ -1529,7 +1656,7 @@ JS;
 {{LOOPS}}
 {{REDIS_LOOPS}}
 {{DROPPED}}
-  </div>
+  </div></noscript>
 </header>
 
 <div id="report-root"></div>
@@ -1547,10 +1674,10 @@ window.ZendTopReport.mount(document.getElementById('report-root'), DATA, { showT
 HTML;
 
         return strtr($template, [
-            '{{TITLE}}' => htmlspecialchars(null !== $diff ? 'zendtop diff · '.$diff->before->displayScript().' -> '.$diff->after->displayScript() : 'zendtop · '.$profile->displayScript(), \ENT_QUOTES, 'UTF-8'),
+            '{{TITLE}}' => htmlspecialchars(null !== $diff ? 'zendtop diff · '.$diff->before->reportScript().' -> '.$diff->after->reportScript() : 'zendtop · '.$profile->reportScript(), \ENT_QUOTES, 'UTF-8'),
             '{{SHARED_CSS}}' => $sharedCss,
             '{{SHARED_JS}}' => $sharedJs,
-            '{{SCRIPT}}' => htmlspecialchars($profile->displayScript(), \ENT_QUOTES, 'UTF-8'),
+            '{{SCRIPT}}' => htmlspecialchars($profile->reportScript(), \ENT_QUOTES, 'UTF-8'),
             '{{PHP_VER}}' => htmlspecialchars($profile->phpVersion, \ENT_QUOTES, 'UTF-8'),
             '{{WALL}}' => htmlspecialchars(Format::ns($profile->wallNs), \ENT_QUOTES, 'UTF-8'),
             '{{CPU_STAT}}' => $profile->cpuNs > 0 ? '<span>cpu <b>'.htmlspecialchars(Format::ns($profile->cpuNs), \ENT_QUOTES, 'UTF-8').'</b></span>' : '',

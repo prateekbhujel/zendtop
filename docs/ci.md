@@ -1,28 +1,23 @@
 # CI/CD performance gates
 
-`zendtop check` stops slow pull requests from merging automatically. Run one test or script under `zendtop`, set plain limits (for example: no N+1 queries, or at most 30 SQL queries), and your CI pipeline turns red when a change breaks them.
+`zendtop check` tests a profile against limits you choose. To block a merge when a limit fails, make the job a required check in your repository.
 
-Here is what a failing check looks like in CI logs:
+For example, run a checkout test with a budget of 30 queries. Here are the first lines of a failed check on the orders demo.
 
 ```text
-zendtop check [FAIL] (examples/demo_slow.php)
-  [FAIL] SQL N+1       2          (limit: 0)
-  [FAIL] SQL queries   607        (limit: <= 30)
-  [PASS] Peak memory   7.94 MB    (limit: <= 64.00 MB)
-
-Offenders:
-  [N+1] 300x (5.12ms) at demo_slow.php:65: SELECT * FROM order_items WHERE order_id = ?
+zendtop check [FAIL] - demo_slow.php
+  [FAIL] SQL N+1            2                            (limit 0)
+  [FAIL] SQL queries        607                          (limit <= 30)
+  [PASS] Peak memory        8.02 MB                      (limit <= 64.00 MB)
 ```
 
-CI tools (GitHub Actions, GitLab CI, Gitea Actions, Jenkins, or any shell script) decide green vs red from the command's exit status:
+| Exit status | Meaning |
+| --- | --- |
+| `0` | Every rule passed. |
+| `1` | A rule failed or the capture lacked data needed to check it. |
+| `2` | Check the command, rules, configuration and input files. |
 
-| Exit status | What it means | What CI does |
-| :--- | :--- | :--- |
-| `0` | Every rule passed with complete capture data | Green build |
-| `1` | A rule failed, a new loop/regression appeared vs baseline, or required capture data was incomplete (dropped events or sampled worker memory) | Red build (blocks merge) |
-| `2` | Bad flag, invalid `zendtop.json`, missing rules, or an empty/unreadable profile file | Red build (fix the CI step) |
-
-SQL query count, suspected N+1 count, and outgoing HTTP call count stay repeatable on fixed test inputs. Peak Zend heap memory varies across PHP versions, loaded extensions, and runners; worker mode (`zendtop.worker=1`) samples peak memory at call boundaries, so `--max-mem` and `--max-mem-delta` fail on sampled worker captures instead of approving incomplete data. Prefer query and HTTP counts over tight wall-time caps on noisy shared runners.
+Use fixed inputs. Query and HTTP counts are usually more repeatable than timings on a shared runner. Worker mode samples peak memory at call boundaries, so `--max-mem` and `--max-mem-delta` fail on sampled worker profiles.
 
 ## Budgets and flags
 

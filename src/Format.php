@@ -110,6 +110,20 @@ final class Format
         return self::strSub($s, 0, $max - 1).'…';
     }
 
+    public static function reportLabel(string $label): string
+    {
+        $label = self::sanitizeText($label);
+        $path = str_replace('\\', '/', $label);
+
+        if (preg_match('~^(?:https?:)?//~i', $path)) {
+            return basename(parse_url($path, \PHP_URL_PATH) ?: '') ?: '[request]';
+        }
+
+        return str_starts_with($path, '/') || preg_match('~^[a-z]:/~i', $path)
+            ? basename(substr($path, 0, strcspn($path, '?#')))
+            : $label;
+    }
+
     /**
      * Normalizes noisy PHP 8.4+ closure names and strips absolute paths from anonymous classes / closures:
      * `App\OrderService::{closure:App\OrderService::build():156}` -> `App\OrderService::build(){:156}`
@@ -123,7 +137,7 @@ final class Format
         }
         if (str_contains($name, '@anonymous')) {
             $name = preg_replace_callback(
-                '/([A-Za-z0-9_\\\\]*@anonymous)(?:\x00|\s*)((?:[A-Za-z]:)?[^\s:$]*(?:[\/\\\\][^\s:$]+)+):(\d+)(?:\$[0-9a-f]+)?/',
+                '/([A-Za-z0-9_\\\\]*@anonymous)(?:\x00|\s*)((?:[A-Za-z]:)?[\/\\\\][^:\x00]+):(\d+)(?:\$[0-9a-f]+)?/',
                 static fn (array $m): string => $m[1].' ('.basename(str_replace('\\', '/', $m[2])).':'.$m[3].')',
                 $name,
             ) ?? $name;

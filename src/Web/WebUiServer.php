@@ -30,7 +30,9 @@ final class WebUiServer
         string $targetLabel,
         private readonly ?string $appUrl = null,
     ) {
-        $this->targetLabel = Format::sanitizeText($targetLabel);
+        $this->targetLabel = Format::sanitizeText('watch' === $modeTitle
+            ? basename(str_replace('\\', '/', $targetLabel))
+            : $targetLabel);
     }
 
     public function setBoundPort(int $port): void
@@ -171,7 +173,7 @@ final class WebUiServer
      * Pure request dispatcher for both live sockets and direct unit tests.
      *
      * @param array<string, string> $headers Lowercase header names -> values
-     * @return array{status: int, reason: string, contentType: string, body: string, allow?: string}
+     * @return array{status: int, reason: string, contentType: string, body: string, allow?: string, nonce?: string}
      */
     public function handleHttpRequest(string $method, string $rawTarget, array $headers, string $body = ''): array
     {
@@ -180,7 +182,8 @@ final class WebUiServer
             return $this->jsonError(403, 'Forbidden', 'Invalid Host header.');
         }
 
-        if (str_contains($rawTarget, "\0") || str_contains($rawTarget, '\\')) {
+        if (!str_starts_with($rawTarget, '/') || str_starts_with($rawTarget, '//')
+            || str_contains($rawTarget, '\\') || preg_match('/[\x00-\x20\x7f#]/', $rawTarget)) {
             return $this->jsonError(400, 'Bad Request', 'Invalid request target.');
         }
 
@@ -195,15 +198,23 @@ final class WebUiServer
             parse_str($rawQuery, $query);
         }
 
+        if ('POST' === $method && \strlen($body) > self::MAX_BODY_BYTES) {
+            return $this->jsonError(413, 'Payload Too Large', 'Request body too large.');
+        }
+        if ('POST' === $method || str_starts_with($path, '/api/')) {
+            $origin = strtolower($headers['origin'] ?? '');
+            $site = strtolower($headers['sec-fetch-site'] ?? 'same-origin');
+            if ((isset($headers['origin']) || 'POST' === $method) && $origin !== 'http://'.strtolower($headers['host'])) {
+                return $this->jsonError(403, 'Forbidden', 'Origin does not match this viewer.');
+            }
+            if ('same-origin' !== $site && ('none' !== $site || 'POST' === $method)) {
+                return $this->jsonError(403, 'Forbidden', 'Cross-origin request rejected.');
+            }
+        }
+
         if ('POST' === $method) {
             if (($headers['x-zendtop-ui'] ?? '') !== '1') {
                 return $this->jsonError(403, 'Forbidden', 'Missing required UI header.');
-            }
-            if (!$this->isAllowedOrigin($headers['origin'] ?? null, $headers['sec-fetch-site'] ?? null)) {
-                return $this->jsonError(403, 'Forbidden', 'Cross-origin request rejected.');
-            }
-            if (\strlen($body) > self::MAX_BODY_BYTES) {
-                return $this->jsonError(413, 'Payload Too Large', 'Request body too large.');
             }
         } elseif ('GET' !== $method && 'HEAD' !== $method) {
             return [
@@ -216,12 +227,14 @@ final class WebUiServer
         }
 
         if (('GET' === $method || 'HEAD' === $method) && ('/' === $path || '/index.html' === $path)) {
-            $html = WebUiPage::render($this->modeTitle, $this->targetLabel, $this->appUrl);
+            $nonce = base64_encode(random_bytes(18));
+            $html = WebUiPage::render($this->modeTitle, $this->targetLabel, $this->appUrl, $nonce);
 
             return [
                 'status' => 200,
                 'reason' => 'OK',
                 'contentType' => 'text/html; charset=utf-8',
+                'nonce' => $nonce,
                 'body' => 'HEAD' === $method ? '' : $html,
             ];
         }
@@ -255,7 +268,7 @@ final class WebUiServer
             }
 
             return $this->jsonOk([
-                'capture' => CaptureStore::serializeEntry($loaded['id'], $loaded['seq'], $loaded['entry']),
+                'capture' => self::captureSummary($loaded),
                 'report' => HtmlFlamegraphExporter::buildViewModel($loaded['profile']),
             ], 'HEAD' === $method);
         }
@@ -272,7 +285,7 @@ final class WebUiServer
 
             return $this->jsonOk([
                 'pinId' => $pin['pinId'],
-                'capture' => CaptureStore::serializeEntry($pin['captureId'], $pin['seq'], $pin['entry']),
+                'capture' => self::captureSummary($pin),
                 'report' => HtmlFlamegraphExporter::buildViewModel($pin['profile']),
             ], 'HEAD' === $method);
         }
@@ -290,8 +303,8 @@ final class WebUiServer
 
             return $this->jsonOk([
                 'pinId' => $cmp['pin']['pinId'],
-                'baseline' => CaptureStore::serializeEntry($cmp['pin']['captureId'], $cmp['pin']['seq'], $cmp['pin']['entry']),
-                'target' => CaptureStore::serializeEntry($targetId, $cmp['targetSeq'], $cmp['targetEntry']),
+                'baseline' => self::captureSummary($cmp['pin']),
+                'target' => ['id' => $targetId, 'seq' => $cmp['targetSeq']] + $cmp['targetEntry'],
                 'report' => HtmlFlamegraphExporter::buildViewModel($cmp['targetProfile'], $cmp['diff']),
             ], 'HEAD' === $method);
         }
@@ -309,7 +322,7 @@ final class WebUiServer
 
             return $this->jsonOk([
                 'pinId' => $pin['pinId'],
-                'baseline' => CaptureStore::serializeEntry($pin['captureId'], $pin['seq'], $pin['entry']),
+                'baseline' => self::captureSummary($pin),
             ]);
         }
 
@@ -325,6 +338,11 @@ final class WebUiServer
         }
 
         return $this->jsonError(404, 'Not Found', 'Not found.');
+    }
+
+    private static function captureSummary(array $capture): array
+    {
+        return ['id' => $capture['id'] ?? $capture['captureId'], 'seq' => $capture['seq']] + $capture['entry'];
     }
 
     /** @param resource $client */
@@ -348,7 +366,7 @@ final class WebUiServer
                 }
             }
 
-            if (false === $headerEnd) {
+            if (false === $headerEnd || $headerEnd + 4 > self::MAX_HEADER_BYTES) {
                 if ('' !== $raw) {
                     $status = \strlen($raw) >= self::MAX_HEADER_BYTES ? 431 : 400;
                     $reason = 431 === $status ? 'Request Header Fields Too Large' : 'Bad Request';
@@ -362,7 +380,7 @@ final class WebUiServer
             $body = substr($raw, $headerEnd + 4);
             $lines = explode("\r\n", $headStr);
             $reqLine = array_shift($lines);
-            if (!\is_string($reqLine) || 1 !== preg_match('/^([A-Z]+)\s+(\S+)\s+HTTP\/1\.[01]$/', $reqLine, $m)) {
+            if (!\is_string($reqLine) || 1 !== preg_match('/^([A-Z]+) (\S+) HTTP\/1\.[01]\z/', $reqLine, $m)) {
                 $this->writeResponse($client, $this->jsonError(400, 'Bad Request', 'Malformed HTTP request line.'));
 
                 return;
@@ -370,20 +388,27 @@ final class WebUiServer
 
             $headers = [];
             foreach ($lines as $line) {
-                $colon = strpos($line, ':');
-                if (false === $colon) {
-                    continue;
+                if (!preg_match('/^([a-z0-9!#$%&\'*+.^_`|~-]+):([^\x00-\x08\x0a-\x1f\x7f]*)\z/i', $line, $parts)) {
+                    $this->writeResponse($client, $this->jsonError(400, 'Bad Request', 'Malformed header.'));
+
+                    return;
                 }
-                $name = strtolower(trim(substr($line, 0, $colon)));
-                $val = trim(substr($line, $colon + 1));
-                if ('' !== $name) {
-                    $headers[$name] = $val;
+                $name = strtolower($parts[1]);
+                if (isset($headers[$name]) && \in_array($name, ['host', 'origin', 'sec-fetch-site', 'x-zendtop-ui', 'content-length'], true)) {
+                    $this->writeResponse($client, $this->jsonError(400, 'Bad Request', 'Duplicate header.'));
+
+                    return;
                 }
+                $headers[$name] = trim($parts[2], " \t");
             }
 
-            $contentLength = isset($headers['content-length']) && ctype_digit($headers['content-length'])
-                ? (int) $headers['content-length']
-                : 0;
+            $length = $headers['content-length'] ?? '0';
+            if (isset($headers['transfer-encoding']) || !preg_match('/^\d+\z/', $length)) {
+                $this->writeResponse($client, $this->jsonError(400, 'Bad Request', 'Invalid body framing.'));
+
+                return;
+            }
+            $contentLength = (int) $length;
             if ($contentLength > self::MAX_BODY_BYTES) {
                 $this->writeResponse($client, $this->jsonError(413, 'Payload Too Large', 'Request body too large.'));
 
@@ -397,11 +422,16 @@ final class WebUiServer
                 }
                 $body .= $chunk;
             }
-            if (\strlen($body) > $contentLength) {
-                $body = substr($body, 0, $contentLength);
+            if (\strlen($body) !== $contentLength) {
+                $this->writeResponse($client, $this->jsonError(400, 'Bad Request', 'Body length mismatch.'));
+
+                return;
             }
 
             $response = $this->handleHttpRequest($m[1], $m[2], $headers, $body);
+            if ('HEAD' === $m[1]) {
+                $response['body'] = '';
+            }
             $this->writeResponse($client, $response);
         } catch (\Throwable) {
             $this->writeResponse($client, $this->jsonError(500, 'Internal Server Error', 'Internal error.'));
@@ -412,17 +442,19 @@ final class WebUiServer
 
     /**
      * @param resource $client
-     * @param array{status: int, reason: string, contentType: string, body: string, allow?: string} $res
+     * @param array{status: int, reason: string, contentType: string, body: string, allow?: string, nonce?: string} $res
      */
     private function writeResponse(mixed $client, array $res): void
     {
+        $scripts = isset($res['nonce']) ? "'nonce-{$res['nonce']}'" : "'none'";
         $len = \strlen($res['body']);
         $headers = [
             "HTTP/1.1 {$res['status']} {$res['reason']}",
             "Content-Type: {$res['contentType']}",
             "Content-Length: {$len}",
-            "Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
+            "Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; script-src {$scripts}; connect-src 'self'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
             'X-Content-Type-Options: nosniff',
+            'Cross-Origin-Resource-Policy: same-origin',
             'Referrer-Policy: no-referrer',
             'Cache-Control: no-store',
             'Connection: close',
@@ -445,33 +477,14 @@ final class WebUiServer
     private function isAllowedHost(?string $host): bool
     {
         if (null === $host || '' === $host) {
-            return $this->boundPort <= 0;
+            return false;
         }
-        $host = strtolower(trim($host));
+        $host = strtolower($host);
         if ($this->boundPort > 0) {
             return $host === '127.0.0.1:'.$this->boundPort || $host === 'localhost:'.$this->boundPort;
         }
 
-        return 1 === preg_match('/^(127\.0\.0\.1|localhost)(:\d{1,5})?$/', $host);
-    }
-
-    private function isAllowedOrigin(?string $origin, ?string $secFetchSite): bool
-    {
-        if (null !== $secFetchSite && '' !== $secFetchSite) {
-            $sfs = strtolower(trim($secFetchSite));
-            if ('same-origin' !== $sfs && 'none' !== $sfs) {
-                return false;
-            }
-        }
-        if (null === $origin || '' === $origin) {
-            return true;
-        }
-        $origin = strtolower(trim($origin));
-        if ($this->boundPort > 0) {
-            return $origin === 'http://127.0.0.1:'.$this->boundPort || $origin === 'http://localhost:'.$this->boundPort;
-        }
-
-        return 1 === preg_match('/^http:\/\/(127\.0\.0\.1|localhost)(:\d{1,5})?$/', $origin);
+        return 1 === preg_match('/^(127\.0\.0\.1|localhost)(:\d{1,5})?\z/', $host);
     }
 
     /**

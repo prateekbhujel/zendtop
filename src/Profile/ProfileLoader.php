@@ -184,7 +184,7 @@ final class ProfileLoader
                 $mode = 'direct';
             }
             $redisEvents[] = new RedisEvent(
-                cmd: $sanitize((string) ($r['cmd'] ?? 'RAW')),
+                cmd: self::redisCommand($r['cmd'] ?? '', 'RAW'),
                 mode: $mode,
                 cmds: max(0, (int) ($r['cmds'] ?? 1)),
                 keys: max(0, (int) ($r['keys'] ?? 0)),
@@ -194,7 +194,7 @@ final class ProfileLoader
                 file: $sanitize((string) ($r['file'] ?? '')),
                 line: (int) ($r['line'] ?? 0),
                 startNs: isset($r['start_ns']) ? (int) $r['start_ns'] : null,
-                ops: $sanitize((string) ($r['ops'] ?? '')),
+                ops: self::redisCommand($r['ops'] ?? '', ''),
                 discarded: (bool) ($r['discarded'] ?? false),
                 failed: (bool) ($r['failed'] ?? false),
                 txDriver: $sanitize((string) ($r['tx_driver'] ?? '')),
@@ -305,10 +305,21 @@ final class ProfileLoader
         );
     }
 
+    // Only the command token is recorded by the extension, never its arguments.
+    private static function redisCommand(mixed $value, string $fallback): string
+    {
+        return \is_string($value) && preg_match('/^[A-Za-z0-9_-]{1,27}\z/', $value) ? $value : $fallback;
+    }
+
     private static function requestPath(string $uri): string
     {
         // Older captures included the full request URI.
-        return trim(Format::sanitizeText(substr($uri, 0, strcspn($uri, '?#'))));
+        $path = trim(Format::sanitizeText(substr($uri, 0, strcspn($uri, '?#'))));
+        if (preg_match('~^(?:https?:)?//~i', $path)) {
+            return parse_url($path, \PHP_URL_PATH) ?: '/';
+        }
+
+        return $path;
     }
 
     /**

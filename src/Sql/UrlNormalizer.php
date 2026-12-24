@@ -19,8 +19,9 @@ final class UrlNormalizer
     {
         $url = Format::sanitizeText($url);
         $parts = parse_url($url);
-        if (!\is_array($parts) || empty($parts['host'])) {
-            return $url;
+        if (!\is_array($parts) || empty($parts['host']) || str_contains($parts['host'], '\\')) {
+            // A malformed or truncated authority may still contain credentials.
+            return '[unknown URL]';
         }
 
         $scheme = strtolower($parts['scheme'] ?? 'http');

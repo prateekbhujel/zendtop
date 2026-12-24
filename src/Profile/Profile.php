@@ -101,6 +101,12 @@ final class Profile
         public readonly bool $redisTracked = false,
     ) {}
 
+    public function hasSessionFinding(): bool
+    {
+        return $this->sessionCalls > 0 && $this->sessionNs >= 10_000_000
+            && ($this->sessionNs >= 50_000_000 || $this->sessionNs / max(1, $this->durationNs()) >= 0.05);
+    }
+
     public function hasCompleteWorkerDtors(): bool
     {
         return $this->workerCapture > 0
@@ -745,12 +751,8 @@ final class Profile
         }
 
         // session_start() includes handler I/O and decoding as well as any lock wait.
-        $hasSessionDiag = false;
-        if ($this->sessionCalls > 0
-            && $this->sessionNs >= 10_000_000
-            && (($this->sessionNs / $duration) >= 0.05 || $this->sessionNs >= 50_000_000)
-        ) {
-            $hasSessionDiag = true;
+        $hasSessionDiag = $this->hasSessionFinding();
+        if ($hasSessionDiag) {
             $sessNode = $this->nodes[$this->sessionNodeId] ?? $this->hottestNodeByName('session_start');
             $parentNode = (null !== $sessNode && $sessNode->parentId >= 0) ? ($this->nodes[$sessNode->parentId] ?? null) : null;
             $callerName = '' !== $this->sessionCaller
@@ -942,6 +944,16 @@ final class Profile
         }
 
         return '' !== $this->script ? basename($this->script) : Format::sanitizeText(basename($this->sourcePath));
+    }
+
+    /** The browser and saved reports may be opened on a different OS. */
+    public function reportScript(): string
+    {
+        if ('' !== $this->label) {
+            return Format::reportLabel($this->label);
+        }
+
+        return $this->isHttp() ? $this->displayScript() : basename(str_replace('\\', '/', $this->displayScript()));
     }
 
     public function isHttp(): bool
