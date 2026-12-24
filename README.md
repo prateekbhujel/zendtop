@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/prateekbhujel/zendtop/actions/workflows/ci.yml/badge.svg)](https://github.com/prateekbhujel/zendtop/actions/workflows/ci.yml)
 
-Find out why a PHP request is slow. `zendtop` records function calls, SQL queries and outgoing HTTP requests. Inspect them locally or check for regressions in CI.
+Find out why a PHP request is slow. `zendtop` records function calls, SQL queries, Redis operations and outgoing HTTP requests. Inspect them locally or check for regressions in CI.
 
 [Try the interactive report](https://prateekbhujel.github.io/zendtop/demo/flamegraph.html) · [Docs](https://prateekbhujel.github.io/zendtop/) · [Releases](https://github.com/prateekbhujel/zendtop/releases/latest) · [Packagist](https://packagist.org/packages/prateekbhujel/zendtop)
 
@@ -30,7 +30,7 @@ In `serve`, open [127.0.0.1:8000](http://127.0.0.1:8000), press `Enter` on a req
 
 ## Compare changes and gate CI
 
-Press `b` on the first request, then `d` on the second (or run `zendtop diff before.ztp after.ztp`). Diffs compare wall time, memory, function calls, SQL write counts (`INSERT`/`UPDATE`/`DELETE`) and HTTP calls inside open PDO transactions. In the [orders demo](examples/demo_slow.php), [batching two lookups](examples/demo_fast.php) cuts 607 queries to 9.
+Press `b` on the first request, then `d` on the second (or run `zendtop diff before.ztp after.ztp`). Diffs compare wall time, memory, function calls, SQL write counts (`INSERT`/`UPDATE`/`DELETE`), Redis direct vs batched work, cross-capture worker destructor SQL, and HTTP calls inside open database transactions. In the [orders demo](examples/demo_slow.php), [batching two lookups](examples/demo_fast.php) cuts 607 queries to 9.
 
 To catch regressions in CI, run `zendtop check pr.ztp` in a terminal to pick checks and save `zendtop.json`, then run `zendtop check` with no flags on pull requests.
 

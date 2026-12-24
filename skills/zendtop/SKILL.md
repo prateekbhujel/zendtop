@@ -1,6 +1,6 @@
 ---
 name: zendtop
-description: Profile slow PHP scripts, Laravel/Symfony commands, PHPUnit tests, local HTTP routes, long-lived workers, and production PHP-FPM requests with zendtop to find CPU hotspots, Zend heap allocations, GC pauses, file compiles, slow session startup, HTTP calls inside PDO transactions, SQL (PDO, mysqli, SQLite3, PostgreSQL) suspected N+1 callsites, and outgoing HTTP loops or sequential chains (curl, curl_multi, HTTP streams) in ~300 tokens before editing code. Use whenever a user reports slow PHP execution, high memory usage, N+1 queries, slow API calls, slow sessions, or asks for before/after performance numbers.
+description: Profile slow PHP scripts, Laravel/Symfony commands, PHPUnit tests, local HTTP routes, long-lived workers, and production PHP-FPM requests with zendtop to find CPU hotspots, Zend heap allocations, GC pauses, file compiles, slow session startup, HTTP calls inside PDO/mysqli/PostgreSQL transactions, SQL (PDO, mysqli, SQLite3, PostgreSQL) suspected N+1 callsites, native phpredis loops and pipelines, cross-capture worker destructor work, and outgoing HTTP loops or sequential chains (curl, curl_multi, HTTP streams) in ~120 tokens before editing code. Use whenever a user reports slow PHP execution, high memory usage, N+1 queries, slow Redis or API calls, slow sessions, or asks for before/after performance numbers.
 ---
 
 # zendtop profiling skill
@@ -44,7 +44,7 @@ On a fresh install, run `$ZT run --summary -- php -r "echo PHP_VERSION, PHP_EOL;
    ```sh
    $ZT run --summary -o /tmp/zt-before.ztp -- php artisan test --filter=OrderControllerTest
    ```
-   `--summary` prints ~25 lines (~300 tokens): wall and CPU time, peak RAM, GC pauses, file compiles, slow session startup (`[SESS]`), HTTP calls inside open PDO transactions (`[TX]`), total calls, dropped-event counts, top functions by self time, SQL groups (`[N+1]`, `[SLOW]`, `[DUP]` with driver tags), and outgoing HTTP groups (`[LOOP]`, `[SLOW]`, `[SEQ]`, covering `curl_exec`, `curl_multi_*`, and HTTP streams) with exact `file:line` callsites.
+   `--summary` (and piped non-TTY runs) prints a compact ~8-12 line summary (~120 tokens): wall and CPU time, peak RAM, GC pauses, file compiles, SQL/HTTP/Redis counts, dropped-event warnings, `Internals:` mode, top findings (`[N+1 ]`, `[SLOW]`, `[DUP ]`, `[LOOP]`, `[SEQ ]`, `[PIPE]`, `[MLTI]`, `[FAIL]`, `[TX  ]`, `[SESS]`, and worker destructor attribution), top `[HOT ]` functions with exact `file:line`, and the saved `Profile:` path when `-o` is used. Full detail stays in the saved `.ztp` file.
 2. Read only the files and line ranges cited by the hotspots, SQL, and HTTP findings. Avoid scanning unrelated directories.
 3. If you need memory-sorted functions or a specific query from the `.ztp` file, filter it with a one-liner instead of reading the raw JSON into context:
    ```sh
@@ -95,7 +95,7 @@ Note: if the project uses a custom router (for example Laravel `public/index.php
 - Never enable `zendtop.output_dir` on production PHP-FPM without either `zendtop.trigger=<random-secret>` or explicit sampling and disk bounds (`zendtop.sample_rate`, `zendtop.min_wall_ms`, `zendtop.max_nodes`, `zendtop.max_files`). Enable `zendtop.redact_sql=1` in production to strip SQL string/number literals and comments at capture time. Incoming `REQUEST_URI` query strings and outgoing URL credentials/query parameters are stripped automatically. All `zendtop.*` INI directives are `PHP_INI_SYSTEM`.
 - Store `zendtop.output_dir` outside the public web root (for example `/var/lib/zendtop`, `chmod 750`, owned by the PHP-FPM user).
 - Trigger a specific request via header (`curl -H "X-ZendTop: <secret>" https://...`) or cookie (`Cookie: zendtop=<secret>`). Untriggered and unsampled requests return `{NULL, NULL}` from `zend_observer` and write nothing to disk. When both `zendtop.trigger` and `zendtop.sample_rate` are set, a request must match both.
-- For multi-app servers, set `zendtop.app=<name>` per PHP-FPM pool and tell the user they can run `zendtop watch <dir1> [dir2 ...]` (pressing `a` to filter by app).
+- For multi-app servers, set `zendtop.app=<name>` per PHP-FPM pool (or configure `"apps"` in `zendtop.json`) and tell the user they can run `zendtop watch` or `zendtop watch api=/dir1 billing=/dir2` (pressing `a` to filter by app).
 - For sequential workers, set `zendtop.worker=1` and `zendtop.output_dir`. Always run the job. If `zendtop_start($label)` returned true, call `zendtop_stop()` in `finally`. The HTTP trigger is ignored in worker mode.
 - Never commit `.ztp` files to Git; they contain file paths, request URIs, and SQL query strings.
 
@@ -121,5 +121,5 @@ $ZT check /tmp/main.ztp /tmp/pr.ztp --no-new-n1 --max-sql-delta=0 --max-http-del
 - Never `cat` or `read_file` a raw `.ztp` JSON file into agent context.
 - Always pass `--summary` to `run` and `view`, or `--markdown` to `diff` and `check`, inside agent shells.
 - Never fabricate before/after numbers; always run `zendtop diff --markdown` on real captures.
-- Check for dropped events (`nodes_dropped`, `sql_dropped`, `http_dropped`) before treating a profile as complete.
+- Check for dropped events (`nodes_dropped`, `sql_dropped`, `http_dropped`, `redis_dropped`) before treating a profile as complete.
 - Remember that unobserved internal PHP functions roll their time and allocations into their PHP caller's `self_ns` / `self_alloc` (`meta.unobserved_internals_attribution: "caller_self"`). Use `--internals=<csv>` to measure specific internals separately without `--all-internals` overhead. When two runs traced different internals, `zendtop diff` prints `n/a` for the call-count delta instead of a misleading percentage.

@@ -4,6 +4,15 @@ All notable changes to `zendtop` are documented in this file.
 
 ## [Unreleased]
 
+### Capture, workers, and multi-project watch
+
+- Added native `phpredis` (`Redis` and `RedisCluster`) capture for direct commands, multi-key operations (`MGET`, `MSET`, `DEL`, `UNLINK`, `EXISTS`), `pipeline()`, `multi(Redis::PIPELINE)`, `multi()`/`exec()`, `discard()`, failed batches, first-class callables, and `rawCommand()`, recording only command names, mode, command/key counts, client time, and PHP callsites (never raw keys, values, or credentials).
+- Added cross-capture worker destructor attribution (`zendtop.worker=1`) linking SQL and Redis calls executed inside `__destruct()` back to an earlier observed constructor capture with zero PHP heap overhead, stripped on multi-process merge and withheld on partial captures.
+- Extended transaction-overlap (`[TX]`) tracking to `mysqli` (`begin_transaction`, `commit`, `rollback`, `autocommit`, `close`, and single-statement SQL) and `ext-pgsql` (single-statement SQL, preserving open transactions across `ROLLBACK TO SAVEPOINT`), added `pg_send_prepare`, and added PHP HTTP/HTTPS stream hooks (`fopen`, `readfile`, `file`, `copy`, `get_headers`) stripping URL credentials and query strings.
+- Added optional `"apps"` configuration in `zendtop.json` for zero-flag multi-project `zendtop watch`, `name=dir` CLI targets, per-app counts, and interactive checkbox selection, plus immutable pinned Watch baseline snapshots, preserved `zendtop run` picker flags, and Composer `bin`/test runner discovery.
+- Tightened non-interactive and piped `--summary` output to a compact list of wall/CPU time, peak memory, counts, top findings, and top hotspots with `file:line` (omitting healthy `[ OK ]` rows while keeping partial-capture warnings, exit codes, and `Profile:` paths when saved).
+- Skipped native TTY re-exec and extension setup when printing subcommand `-h`/`--help` usage.
+
 ## [0.3.0] - 2026-12-22
 
 Adds CI/CD regression checks, inline interactive terminal prompts, worker-mode profiling, PDO transaction HTTP tracking, database driver attribution, and capture-time SQL redaction.

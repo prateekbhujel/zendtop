@@ -70,10 +70,10 @@ zendtop.max_nodes=50000
 zendtop.max_files=200
 ```
 
-`max_nodes` caps the call tree. `max_files` prunes old captures in the output directory. Give each app its own directory and press `a` in the watcher to filter by app.
+`max_nodes` caps the call tree. `max_files` prunes old captures in the output directory. Give each app its own directory and press `a` in the watcher to filter by app, or save `"apps"` in `zendtop.json` so bare `zendtop watch` loads all projects automatically:
 
 ```sh
-zendtop watch /var/lib/zendtop/shop /var/lib/zendtop/billing
+zendtop watch shop=/var/lib/zendtop/shop billing=/var/lib/zendtop/billing
 ```
 
 When finished, remove the temporary configuration, reload PHP-FPM, and delete remaining profiles.
@@ -126,9 +126,10 @@ This local PHP-FPM 8.4 run used two static workers and 200 FastCGI requests afte
 
 PHP-FPM writes profiles synchronously during request shutdown. Use a trigger or a low sample rate and measure the impact on your app.
 
-- Timings for `pg_send_query`, `pg_send_query_params` and `pg_send_execute` cover dispatch only.
-- `TX` marks an HTTP call that started with a tracked PDO transaction open. For multi handles, zendtop checks on first dispatch. This does not prove a lock wait. Raw transaction SQL, mysqli and ext-pgsql are outside this check. SQLite on PHP before 8.4 can miss implicit rollbacks.
-- Redis (`phpredis`/`Predis`) and cross-request destructor attribution are not instrumented yet.
+- Timings for `pg_send_query`, `pg_send_query_params`, `pg_send_prepare` and `pg_send_execute` cover dispatch only.
+- `TX` marks an HTTP call that started with a tracked PDO, `mysqli`, or `ext-pgsql` transaction open (including `mysqli` methods/functions and single-statement transaction SQL; `ROLLBACK TO SAVEPOINT` keeps the transaction open). For `curl_multi` handles, zendtop checks on first dispatch. Multi-statement SQL strings are ignored, and transaction overlap alone does not prove lock contention. SQLite on PHP before 8.4 can miss implicit rollbacks.
+- Native Redis capture covers `phpredis` (`Redis` and `RedisCluster`) without recording keys, values, or credentials. `Predis` is not hooked natively, though its PHP methods still appear in the call tree.
+- Worker mode (`zendtop.worker=1`) links SQL and Redis calls executed inside userland `__destruct()` back to an earlier observed constructor capture within the same PHP worker process (capped at 512 live objects and 128 destructor calls per capture; withheld on partial captures or multi-process merges).
 
 ## Shared hosting
 
