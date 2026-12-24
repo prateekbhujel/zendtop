@@ -8,7 +8,7 @@ use ZendTop\Export\HtmlFlamegraphExporter;
 
 /**
  * Renders the self-contained local browser UI shell for `zendtop serve` and `zendtop watch`.
- * Reuses HtmlFlamegraphExporter's CSS and report renderer with zero third-party assets.
+ * Uses a full-width Requests table + full-width Detail view (no permanent sidebar) with zero third-party assets.
  */
 final class WebUiPage
 {
@@ -38,184 +38,232 @@ final class WebUiPage
   .shell-bar {
     position:sticky; top:0; z-index:20;
     background:var(--panel); border-bottom:1px solid var(--border);
-    padding:10px 18px; display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px 14px;
+  }
+  .shell-inner {
+    max-width:1440px; margin:0 auto; padding:10px clamp(16px, 2.4vw, 32px);
+    display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px 14px;
     min-height:52px;
   }
   .shell-left { display:flex; flex:1; align-items:center; gap:8px 12px; min-width:0; }
   .shell-right { display:flex; flex-wrap:wrap; align-items:center; gap:8px; }
+  .brand-btn {
+    background:transparent; border:0; padding:2px 0;
+    color:var(--copper); font:700 15px/1.2 var(--font-mono); letter-spacing:-0.01em;
+    white-space:nowrap; display:inline-flex; align-items:center; gap:9px;
+  }
+  .brand-btn:hover, .brand-btn:focus-visible { color:var(--copper); opacity:0.9; }
+  .brand-btn::before {
+    content:""; width:19px; height:16px; flex:none;
+    background:linear-gradient(currentColor 0 0) left top / 44% 25%,
+               linear-gradient(currentColor 0 0) left center / 72% 25%,
+               linear-gradient(currentColor 0 0) left bottom / 100% 25%;
+    background-repeat:no-repeat;
+  }
   .live-pill {
     display:inline-flex; align-items:center; gap:5px;
     font:600 11px/1 var(--font-mono); color:var(--green);
     background:var(--green-soft); border-radius:999px; padding:4px 9px; white-space:nowrap;
   }
   .live-pill.paused { color:var(--ochre); background:var(--ochre-soft); }
-  .target-label { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:var(--muted); font-size:12px; font-family:var(--font-mono); overflow-wrap:anywhere; }
-  .shell-left .brand { white-space:nowrap; display:flex; align-items:center; gap:9px; }
-  .shell-left .brand::before {
-    content:""; width:19px; height:16px;
-    background:linear-gradient(currentColor 0 0) left top / 44% 25%,
-               linear-gradient(currentColor 0 0) left center / 72% 25%,
-               linear-gradient(currentColor 0 0) left bottom / 100% 25%;
-    background-repeat:no-repeat;
+  .target-label {
+    overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
+    color:var(--muted); font-size:12px; font-family:var(--font-mono);
   }
   .app-link {
     color:var(--copper); font:600 12px/1.2 var(--font-sans); text-decoration:none;
     background:var(--copper-soft); border:1px solid var(--copper-border); border-radius:var(--radius-sm); padding:6px 11px;
   }
   .app-link:hover, .app-link:focus-visible { border-color:var(--copper); color:var(--fg-bright); }
-  .workspace {
-    display:grid; grid-template-columns:clamp(288px, 24vw, 360px) minmax(0, 1fr);
-    min-height:calc(100vh - 52px); max-width:1760px; margin:0 auto;
+  .page-wrap {
+    max-width:1440px; margin:0 auto; padding:22px clamp(16px, 2.4vw, 32px) 48px; min-width:0;
   }
-  .sidebar {
-    position:sticky; top:52px; height:calc(100vh - 52px);
-    border-right:1px solid var(--border); background:var(--panel);
-    padding:16px 12px; display:flex; flex-direction:column; gap:10px; overflow:auto; min-width:0;
+  .list-head {
+    display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:10px 16px;
+    margin-bottom:14px;
   }
-  .sidebar-head {
-    padding:0 5px;
-    display:flex; align-items:center; justify-content:space-between; gap:8px;
-    font-size:11px; font-weight:700; color:var(--muted); text-transform:uppercase; letter-spacing:0.06em;
-  }
+  .list-head-left { display:flex; align-items:center; gap:10px; }
+  .list-head h1 { font-size:19px; font-weight:600; color:var(--fg-bright); letter-spacing:-0.02em; }
   .count-pill {
     font-family:var(--font-mono); font-size:11px; font-weight:600; color:var(--fg-bright);
-    background:var(--surface); border:1px solid var(--border); border-radius:999px; padding:1px 8px;
+    background:var(--surface); border:1px solid var(--border); border-radius:999px; padding:2px 8px;
   }
-  .app-filters { display:flex; flex-wrap:wrap; gap:6px; max-height:120px; overflow:auto; flex:none; }
-  .app-btn { padding:5px 9px; overflow-wrap:anywhere; }
-  .pin-card {
-    background:var(--surface); border:1px solid var(--border-strong); border-left:3px solid var(--copper);
-    border-radius:var(--radius); padding:10px 12px; font-size:12px; display:flex; flex-direction:column; gap:6px;
+  .app-filters { display:flex; flex-wrap:wrap; gap:6px; }
+  .app-btn { padding:5px 10px; font-size:12px; }
+  .pin-strip {
+    background:var(--panel); border:1px solid var(--border-strong); border-left:3px solid var(--copper);
+    border-radius:var(--radius); padding:10px 14px; margin-bottom:14px;
+    display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px 14px;
   }
-  .pin-title { color:var(--fg-bright); font-weight:600; font-family:var(--font-mono); font-size:12px; overflow-wrap:anywhere; }
-  .pin-meta { color:var(--muted); font-size:11px; font-family:var(--font-mono); }
-  .pin-actions { display:flex; flex-wrap:wrap; gap:6px; margin-top:2px; }
-  .pin-actions button { padding:4px 9px; font-size:11px; }
-  .req-list {
-    list-style:none; overflow-y:auto; flex:1 1 auto; min-height:114px;
-    overflow-anchor:none; overscroll-behavior:contain;
+  .pin-info { display:flex; flex-wrap:wrap; align-items:baseline; gap:4px 10px; min-width:0; }
+  .pin-label { color:var(--copper); font:600 11px/1.2 var(--font-mono); text-transform:uppercase; letter-spacing:0.04em; }
+  .pin-title { color:var(--fg-bright); font:600 13px/1.3 var(--font-mono); overflow-wrap:anywhere; }
+  .pin-meta { color:var(--muted); font:12px/1.3 var(--font-mono); }
+  .pin-actions { display:flex; flex-wrap:wrap; gap:6px; }
+  .pin-actions button { padding:5px 10px; font-size:12px; }
+  .req-table-wrap { overflow-x:auto; }
+  table.req-table { width:100%; }
+  table.req-table th.col-act, table.req-table td.col-act { text-align:right; white-space:nowrap; }
+  table.req-table tr.req-row { cursor:pointer; transition:background 100ms ease; }
+  table.req-table tr.req-row:hover { background:var(--surface); }
+  table.req-table tr.req-row.is-pinned td:first-child { box-shadow:inset 3px 0 0 var(--ochre); }
+  table.req-table tr.req-row.is-selected { background:var(--copper-soft); }
+  table.req-table td.col-time { color:var(--muted); font-family:var(--font-mono); white-space:nowrap; font-size:12px; }
+  table.req-table td.col-req { min-width:220px; }
+  .req-open {
+    background:transparent; border:0; padding:0; text-align:left; max-width:100%;
+    color:var(--fg-bright); font:600 13px/1.35 var(--font-mono); overflow-wrap:anywhere;
+    display:inline-flex; flex-wrap:wrap; align-items:baseline; gap:6px;
   }
-  .req-list:empty { display:none; }
-  .req-list li + li { border-top:1px solid var(--border); }
-  .req-item:focus-visible { outline-offset:-2px; }
-  .req-item .flag { flex:none; }
-  .req-item .req-duration { color:var(--fg); }
-  .req-status { color:var(--green); font-weight:500; }
+  .req-open:hover, .req-open:focus-visible { color:var(--copper); }
+  .req-status { color:var(--green); font-weight:600; }
   .req-status.warn { color:var(--ochre); }
   .req-status.error { color:var(--red); }
-  .req-row-top, .req-row-bot { width:100%; }
-  .req-item.is-selected .req-title { color:var(--copper); }
-  .req-tags { min-width:0; overflow-wrap:anywhere; }
-  .req-item.is-selected .req-status { color:inherit; }
-  .req-item {
-    width:100%; text-align:left; background:transparent; border:1px solid transparent;
-    border-radius:var(--radius-sm); padding:11px 10px; display:flex; flex-direction:column; gap:6px;
-    transition:border-color 120ms ease, background 120ms ease;
-  }
-  .req-item:hover { border-color:var(--border-strong); background:var(--surface); }
-  .req-item.is-selected {
-    border-color:var(--copper-border); background:var(--copper-soft);
-    box-shadow:inset 3px 0 0 var(--copper);
-  }
-  .req-item.is-pinned { border-left:3px solid var(--ochre); }
+  .req-seq { color:var(--muted); font-weight:500; font-size:11px; }
+  .app-tag { color:var(--teal); font:600 11px/1.2 var(--font-mono); background:var(--teal-soft); padding:2px 6px; border-radius:4px; }
+  .pin-tag { color:var(--ochre); font:600 11px/1.2 var(--font-mono); background:var(--ochre-soft); padding:2px 6px; border-radius:4px; }
+  .req-wall { color:var(--fg-bright); font-weight:600; }
+  .req-io { color:var(--muted); }
+  .row-actions { display:inline-flex; gap:6px; justify-content:flex-end; }
+  .row-actions button { padding:4px 9px; font-size:11px; }
+  .row-actions button.is-compare { border-color:var(--copper-border); color:var(--copper); background:var(--copper-soft); }
+  .row-actions button.is-compare:hover { border-color:var(--copper); color:var(--fg-bright); }
   @keyframes zt-flash-copper {
-    0% { background:rgba(224, 142, 74, 0.24); border-color:var(--copper); }
+    0% { background:rgba(224, 142, 74, 0.24); }
   }
   @keyframes zt-flash-baseline {
     0% { background:rgba(223, 178, 91, 0.22); border-color:var(--copper); }
-    100% { background:var(--surface); }
+    100% { background:var(--panel); }
   }
-  .req-item.is-new { animation:zt-flash-copper 700ms ease-out 1; }
-  .pin-card.is-updated { animation:zt-flash-baseline 700ms ease-out 1; }
+  tr.req-row.is-new { animation:zt-flash-copper 700ms ease-out 1; }
+  .pin-strip.is-updated { animation:zt-flash-baseline 700ms ease-out 1; }
   @media (prefers-reduced-motion: reduce) {
-    .req-item.is-new, .pin-card.is-updated { animation:none !important; }
+    tr.req-row.is-new, .pin-strip.is-updated { animation:none !important; }
   }
-  .req-row-top { display:flex; align-items:center; justify-content:space-between; gap:8px; min-width:0; }
-  .req-title {
-    color:var(--fg-bright); font-weight:600; font-size:12px; font-family:var(--font-mono);
-    overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
-  }
-  .req-row-bot {
-    display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between;
-    gap:4px 8px; font-size:11px; color:var(--muted); font-family:var(--font-mono);
-  }
-  .req-tags { display:flex; flex-wrap:wrap; align-items:center; gap:6px; }
-  .app-tag { color:var(--teal); font-weight:600; background:var(--teal-soft); padding:1px 6px; border-radius:4px; }
-  .pin-tag { color:var(--ochre); font-weight:600; background:var(--ochre-soft); padding:1px 6px; border-radius:4px; }
-  .main-pane { padding:20px clamp(18px, 2.2vw, 36px) 44px; min-width:0; }
-  .detail-bar {
+  .detail-top {
     display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:10px 14px;
-    margin-bottom:18px;
+    margin-bottom:16px;
   }
-  .detail-title { flex:1 1 180px; min-width:0; }
-  .detail-title .script { display:block; font-size:21px; line-height:1.3; letter-spacing:-0.025em; }
+  .detail-nav { display:flex; flex-wrap:wrap; align-items:center; gap:8px 12px; min-width:0; }
+  .back-btn {
+    display:inline-flex; align-items:center; gap:7px;
+    background:var(--panel); border:1px solid var(--border-strong); color:var(--fg-bright);
+    padding:6px 11px; font-weight:600;
+  }
+  .back-btn:hover { border-color:var(--copper); color:var(--copper); }
+  .back-btn.has-new .count-pill { color:var(--copper); border-color:var(--copper-border); background:var(--copper-soft); }
+  .req-switcher {
+    max-width:340px; min-width:160px; background:var(--panel); color:var(--fg);
+    border:1px solid var(--border-strong); border-radius:var(--radius-sm);
+    padding:6px 10px; font:500 12px/1.2 var(--font-mono);
+  }
+  .detail-bar {
+    display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:10px 16px;
+    margin-bottom:16px;
+  }
+  .detail-title { flex:1 1 220px; min-width:0; }
+  .detail-title .script { display:block; font-size:22px; line-height:1.25; letter-spacing:-0.025em; }
   .detail-title .php-ver { display:block; margin-top:4px; }
-  .detail-actions #btn-pin { border-color:var(--copper-border); color:var(--copper); background:var(--copper-soft); }
   .detail-actions { display:flex; flex-wrap:wrap; gap:8px; }
+  .detail-actions #btn-pin { border-color:var(--copper-border); color:var(--copper); background:var(--copper-soft); }
   .banner {
-    margin-bottom:12px; padding:10px 14px; border-radius:var(--radius); font-size:12px;
+    margin-bottom:14px; padding:10px 14px; border-radius:var(--radius); font-size:12px;
     background:var(--ochre-soft); border:1px solid rgba(223,178,91,0.3); color:var(--ochre);
   }
   .empty-state {
     background:var(--panel); border:1px solid var(--border); border-radius:var(--radius);
-    padding:28px 20px; color:var(--muted); font-size:13px; text-align:left;
+    padding:28px 20px; color:var(--muted); font-size:13px;
   }
   .empty-state h2 { font-size:14px; font-weight:600; color:var(--fg-bright); margin-bottom:6px; }
   @media (max-width:960px) {
-    .workspace { grid-template-columns:1fr; }
-    .sidebar { position:static; height:auto; padding:12px; gap:6px; border-right:0; border-bottom:1px solid var(--border); }
-    .req-list { flex:auto; min-height:0; max-height:166px; }
-    .req-item { padding:8px 10px; gap:4px; }
     .shell-bar { position:static; }
-    .main-pane { padding:14px 12px 32px; }
   }
-  @media (max-width:680px) {
-    .shell-bar { padding:10px 12px; }
+  @media (max-width:720px) {
+    .shell-inner { padding:10px 12px; }
     .shell-left, .shell-right { flex:1 0 100%; max-width:100%; }
     .shell-right { gap:6px; }
-    .shell-right > * { flex:auto; text-align:center; padding:9px 7px; }
-    .req-list { max-height:104px; }
+    .shell-right > * { flex:auto; text-align:center; padding:8px 7px; }
+    .page-wrap { padding:14px 12px 36px; }
+    table.req-table, table.req-table tbody { display:block; }
+    table.req-table thead { display:none; }
+    table.req-table tr.req-row {
+      display:flex; flex-wrap:wrap; align-items:center; gap:4px 12px;
+      padding:10px 12px; border-bottom:1px solid var(--border);
+    }
+    table.req-table tbody tr.req-row:last-child { border-bottom:0; }
+    table.req-table tr.req-row.is-pinned { box-shadow:inset 3px 0 0 var(--ochre); }
+    table.req-table tr.req-row.is-pinned td:first-child { box-shadow:none; }
+    table.req-table td { border:0; padding:0; }
+    table.req-table td.col-req { order:1; flex:1 1 65%; min-width:0; }
+    table.req-table td.col-warn { order:2; margin-left:auto; }
+    table.req-table td.col-time { order:3; }
+    table.req-table td.col-wall { order:4; }
+    table.req-table td.col-mem { order:5; color:var(--muted); }
+    table.req-table td.col-io { order:6; }
+    table.req-table td.col-act { order:7; width:100%; text-align:left; margin-top:4px; }
+    .req-switcher { max-width:100%; width:100%; }
     .detail-title .script { font-size:18px; }
-    .detail-bar { gap:8px; margin-bottom:12px; }
-    .pin-actions button { padding:8px; }
-    .detail-actions button { padding:9px 10px; }
+    .detail-actions button, .pin-actions button { padding:8px 10px; }
   }
 </style>
 </head>
 <body>
 <header class="shell-bar">
-  <div class="shell-left">
-    <span class="brand">zendtop {{MODE}}</span>
-    <span id="live-pill" class="live-pill">&#9679; live</span>
-    {{TARGET_SPAN}}
-  </div>
-  <div class="shell-right">
-    {{APP_LINK}}
-    <button id="btn-poll" type="button" aria-pressed="true">Pause</button>
-    <button id="btn-refresh" type="button">Refresh</button>
-    <button id="btn-theme" type="button">Light / Dark</button>
+  <div class="shell-inner">
+    <div class="shell-left">
+      <button id="btn-brand" type="button" class="brand-btn">zendtop {{MODE}}</button>
+      <span id="live-pill" class="live-pill">&#9679; live</span>
+      {{TARGET_SPAN}}
+    </div>
+    <div class="shell-right">
+      {{APP_LINK}}
+      <button id="btn-poll" type="button" aria-pressed="true">Pause</button>
+      <button id="btn-refresh" type="button">Refresh</button>
+      <button id="btn-theme" type="button">Light / Dark</button>
+    </div>
   </div>
 </header>
 
-<div class="workspace">
-  <aside class="sidebar" aria-label="Recent requests">
-    <div class="sidebar-head">
-      <span>Recent Requests</span>
-      <span id="req-count" class="count-pill">0</span>
+<main class="page-wrap">
+  <section id="view-list" aria-label="Recent Requests">
+    <div class="list-head">
+      <div class="list-head-left">
+        <h1>Recent Requests</h1>
+        <span id="req-count" class="count-pill">0</span>
+      </div>
+      <div id="app-filters" class="app-filters" role="group" aria-label="Filter by app" hidden></div>
     </div>
-    <div id="app-filters" class="app-filters" role="group" aria-label="Filter by app" hidden></div>
-    <div id="pin-card" class="pin-card" hidden></div>
-    <ul id="req-list" class="req-list" role="listbox" aria-label="Captured requests"></ul>
-    <div id="sidebar-empty" class="empty-state">
-      <h2>No requests yet</h2>
-    </div>
-  </aside>
 
-  <main class="main-pane" aria-label="Request detail">
-    <div id="detail-bar" class="detail-bar" hidden>
-      <div class="detail-title">
-        <h1 id="detail-label" class="script"></h1>
-        <span id="detail-sub" class="php-ver"></span>
+    <div id="pin-strip-list" class="pin-strip" hidden></div>
+    <div id="list-banner" class="banner" role="status" aria-live="polite" hidden></div>
+
+    <div id="req-table-wrap" class="req-table-wrap" hidden>
+      <table class="req-table">
+        <thead>
+          <tr>
+            <th>Time</th>
+            <th>Request</th>
+            <th class="num">Wall</th>
+            <th class="num">Memory</th>
+            <th class="num">I/O</th>
+            <th>Warnings</th>
+            <th class="col-act">Actions</th>
+          </tr>
+        </thead>
+        <tbody id="req-tbody"></tbody>
+      </table>
+    </div>
+
+    <div id="list-empty" class="empty-state">
+      <h2>No requests yet</h2>
+      <p>Open a page in your app or wait for a new <code>.ztp</code> capture.</p>
+    </div>
+  </section>
+
+  <section id="view-detail" aria-label="Request detail" hidden>
+    <div class="detail-top">
+      <div class="detail-nav">
+        <button id="btn-back" type="button" class="back-btn">&larr; Requests <span id="back-count" class="count-pill">0</span></button>
+        <select id="req-switcher" class="req-switcher" aria-label="Switch request" hidden></select>
       </div>
       <div class="detail-actions">
         <button id="btn-pin" type="button">Pin as baseline</button>
@@ -223,12 +271,20 @@ final class WebUiPage
         <button id="btn-single" type="button" hidden>View single</button>
       </div>
     </div>
-    <div id="status-banner" class="banner" role="status" aria-live="polite" hidden></div>
-    <div id="detail-root">
-      <div class="empty-state">Open a page in the app or select a saved request.</div>
+
+    <div id="pin-strip-detail" class="pin-strip" hidden></div>
+
+    <div id="detail-bar" class="detail-bar" hidden>
+      <div class="detail-title">
+        <h1 id="detail-label" class="script"></h1>
+        <span id="detail-sub" class="php-ver"></span>
+      </div>
     </div>
-  </main>
-</div>
+
+    <div id="status-banner" class="banner" role="status" aria-live="polite" hidden></div>
+    <div id="detail-root"></div>
+  </section>
+</main>
 
 <script nonce="{{NONCE}}">
 if (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches) {
@@ -239,6 +295,7 @@ if (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matc
   const { esc, fmtNs, fmtB } = window.ZendTopReport;
 
   const state = {
+    view: 'list', // 'list' | 'detail'
     requests: [],
     apps: [],
     appFilter: null,
@@ -255,13 +312,23 @@ if (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matc
     total: 0,
     hasPolledOnce: false,
     freshIds: new Set(),
+    unseenInDetail: false,
   };
 
+  const viewListEl = document.getElementById('view-list');
+  const viewDetailEl = document.getElementById('view-detail');
   const reqCountEl = document.getElementById('req-count');
+  const backCountEl = document.getElementById('back-count');
+  const btnBrand = document.getElementById('btn-brand');
+  const btnBack = document.getElementById('btn-back');
+  const reqSwitcherEl = document.getElementById('req-switcher');
   const appFiltersEl = document.getElementById('app-filters');
-  const pinCardEl = document.getElementById('pin-card');
-  const reqListEl = document.getElementById('req-list');
-  const sidebarEmptyEl = document.getElementById('sidebar-empty');
+  const pinStripListEl = document.getElementById('pin-strip-list');
+  const pinStripDetailEl = document.getElementById('pin-strip-detail');
+  const listBannerEl = document.getElementById('list-banner');
+  const reqTableWrapEl = document.getElementById('req-table-wrap');
+  const reqTbodyEl = document.getElementById('req-tbody');
+  const listEmptyEl = document.getElementById('list-empty');
   const detailBarEl = document.getElementById('detail-bar');
   const detailLabelEl = document.getElementById('detail-label');
   const detailSubEl = document.getElementById('detail-sub');
@@ -276,19 +343,31 @@ if (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matc
   const btnTheme = document.getElementById('btn-theme');
 
   function setBanner(msg) {
+    const el = state.view === 'detail' ? statusBannerEl : listBannerEl;
+    const other = state.view === 'detail' ? listBannerEl : statusBannerEl;
+    other.hidden = true;
+    other.textContent = '';
     if (!msg) {
-      statusBannerEl.hidden = true;
-      statusBannerEl.textContent = '';
+      el.hidden = true;
+      el.textContent = '';
       return;
     }
-    statusBannerEl.hidden = false;
-    statusBannerEl.textContent = msg;
+    el.hidden = false;
+    el.textContent = msg;
   }
 
   function fmtTime(ts) {
     if (!ts) return '--:--:--';
     const d = new Date(ts * 1000);
     return [d.getHours(), d.getMinutes(), d.getSeconds()].map(v => String(v).padStart(2, '0')).join(':');
+  }
+
+  function fmtIoSummary(r) {
+    const parts = [];
+    if (r.totalSql > 0) parts.push(`${r.totalSql} SQL`);
+    if (r.totalHttp > 0) parts.push(`${r.totalHttp} HTTP`);
+    if (r.totalRedis > 0) parts.push(`${r.totalRedis} Redis`);
+    return parts.length ? parts.join(' · ') : '0';
   }
 
   function issueBadge(r) {
@@ -302,7 +381,26 @@ if (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matc
     if (r.gcNs >= 5000000) return `<span class="flag flag-dup">GC</span>`;
     if (r.totalHttp > 0) return `<span class="flag flag-http">HTTP(${r.totalHttp})</span>`;
     if (r.totalRedis > 0) return `<span class="flag flag-slow">RDS(${r.totalRedis})</span>`;
-    return '';
+    return `<span class="flag flag-ok">OK</span>`;
+  }
+
+  function setView(view) {
+    state.view = view;
+    viewListEl.hidden = view !== 'list';
+    viewDetailEl.hidden = view !== 'detail';
+    if (view === 'list') {
+      state.unseenInDetail = false;
+      btnBack.classList.remove('has-new');
+      renderPinStrips(false);
+      renderRequestTable();
+      const targetBtn = reqTbodyEl.querySelector(`.req-open[data-id="${CSS.escape(state.selectedId || '')}"]`)
+        || reqTbodyEl.querySelector('.req-open[tabindex="0"]');
+      if (targetBtn) targetBtn.focus({ preventScroll: true });
+    } else {
+      renderPinStrips(false);
+      renderSwitcher();
+      window.scrollTo(0, 0);
+    }
   }
 
   function renderAppFilters() {
@@ -313,8 +411,7 @@ if (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matc
     }
     appFiltersEl.hidden = false;
     const focused = appFiltersEl.contains(document.activeElement) ? document.activeElement.dataset.app : null;
-    const totalAll = state.total;
-    const items = [`<button type="button" class="app-btn ${state.appFilter === null ? 'active' : ''}" data-app="" aria-pressed="${state.appFilter === null ? 'true' : 'false'}">All (${totalAll})</button>`];
+    const items = [`<button type="button" class="app-btn ${state.appFilter === null ? 'active' : ''}" data-app="" aria-pressed="${state.appFilter === null ? 'true' : 'false'}">All (${state.total})</button>`];
     for (const a of state.apps) {
       const act = state.appFilter === a.name;
       items.push(`<button type="button" class="app-btn ${act ? 'active' : ''}" data-app="${esc(a.name)}" aria-pressed="${act ? 'true' : 'false'}">${esc(a.name)} (${a.count})</button>`);
@@ -327,48 +424,66 @@ if (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matc
         if (val === state.appFilter) return;
         state.appFilter = val;
         state.hasPolledOnce = false;
-        reqListEl.scrollTop = 0;
         pollRequests(true);
       });
     });
   }
 
-  function renderPinCard(highlight = false) {
+  function renderPinStrips(highlight = false) {
+    const strips = [pinStripListEl, pinStripDetailEl];
     if (!state.pinned) {
-      pinCardEl.hidden = true;
-      pinCardEl.innerHTML = '';
-      pinCardEl.classList.remove('is-updated');
+      for (const el of strips) {
+        el.hidden = true;
+        el.innerHTML = '';
+        el.classList.remove('is-updated');
+      }
       updateDetailButtons();
       return;
     }
     const b = state.pinned.baseline;
-    pinCardEl.hidden = false;
-    pinCardEl.innerHTML =
-      `<div class="pin-title">Baseline: ${esc(b.display)}</div>`
-      + `<div class="pin-meta">${b.app ? `[${esc(b.app)}] &middot; ` : ''}${fmtNs(b.wallNs)} &middot; ${b.totalSql} SQL &middot; ${fmtB(b.peakMemBytes)}</div>`
+    const html =
+      `<div class="pin-info">`
+      + `<span class="pin-label">Baseline</span>`
+      + `<span class="pin-title">${esc(b.display)}</span>`
+      + `<span class="pin-meta">${b.app ? `[${esc(b.app)}] &middot; ` : ''}${fmtNs(b.wallNs)} &middot; ${b.totalSql} SQL &middot; ${fmtB(b.peakMemBytes)}</span>`
+      + `</div>`
       + `<div class="pin-actions">`
-      + `<button type="button" id="pin-compare-btn" ${state.selectedId ? '' : 'disabled'}>Compare</button>`
-      + `<button type="button" id="pin-view-btn">View baseline</button>`
-      + `<button type="button" id="pin-clear-btn">Clear</button>`
+      + `<button type="button" class="pin-view-btn">View baseline</button>`
+      + `<button type="button" class="pin-clear-btn">Clear</button>`
       + `</div>`;
-    if (highlight) {
-      pinCardEl.classList.remove('is-updated');
-      void pinCardEl.offsetWidth;
-      pinCardEl.classList.add('is-updated');
+    for (const el of strips) {
+      el.hidden = false;
+      el.innerHTML = html;
+      if (highlight) {
+        el.classList.remove('is-updated');
+        void el.offsetWidth;
+        el.classList.add('is-updated');
+      }
+      el.querySelector('.pin-view-btn').addEventListener('click', () => loadPinnedDetail());
+      el.querySelector('.pin-clear-btn').addEventListener('click', () => clearPin());
     }
-    document.getElementById('pin-compare-btn').addEventListener('click', () => {
-      if (state.selectedId) loadComparison(state.selectedId);
-    });
-    document.getElementById('pin-view-btn').addEventListener('click', () => loadPinnedDetail());
-    document.getElementById('pin-clear-btn').addEventListener('click', () => clearPin());
     updateDetailButtons();
+  }
+
+  function renderSwitcher() {
+    if (!state.requests.length) {
+      reqSwitcherEl.hidden = true;
+      reqSwitcherEl.innerHTML = '';
+      return;
+    }
+    reqSwitcherEl.hidden = false;
+    reqSwitcherEl.innerHTML = state.requests.map(r => {
+      const label = `${r.isHttp && r.status ? r.status + ' ' : ''}${r.duplicateSecond ? '#' + r.seq + ' ' : ''}${r.display} (${fmtNs(r.wallNs)})`;
+      return `<option value="${esc(r.id)}" ${r.id === state.selectedId ? 'selected' : ''}>${esc(label)}</option>`;
+    }).join('');
+    if (state.selectedId && !state.requests.some(r => r.id === state.selectedId)) {
+      reqSwitcherEl.insertAdjacentHTML('afterbegin', `<option value="" selected>Snapshot (removed from list)</option>`);
+    }
   }
 
   function updateDetailButtons() {
     const hasSelected = state.requests.some(r => r.id === state.selectedId);
     const hasPin = Boolean(state.pinned);
-    const compare = document.getElementById('pin-compare-btn');
-    if (compare) compare.disabled = !hasSelected;
     btnPin.hidden = state.viewMode !== 'single';
     btnPin.disabled = !hasSelected || state.pinning || state.pinned?.captureId === state.selectedId;
     btnPin.textContent = state.pinned?.captureId === state.selectedId ? 'Pinned' : 'Pin as baseline';
@@ -376,10 +491,10 @@ if (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matc
     btnSingle.hidden = state.viewMode === 'single' || !hasSelected;
   }
 
-  function syncListTabStop(preferred = null) {
-    const buttons = Array.from(reqListEl.querySelectorAll('.req-item'));
+  function syncTableTabStop(preferred = null) {
+    const buttons = Array.from(reqTbodyEl.querySelectorAll('.req-open'));
     if (!buttons.length) return;
-    const stop = preferred && reqListEl.contains(preferred)
+    const stop = preferred && reqTbodyEl.contains(preferred)
       ? preferred
       : buttons.find(b => b.dataset.id === state.selectedId) || buttons[0];
     buttons.forEach(btn => {
@@ -387,64 +502,61 @@ if (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matc
     });
   }
 
-  function renderRequestList() {
-    const prevScrollTop = reqListEl.scrollTop;
-    const top = reqListEl.getBoundingClientRect().top;
-    const rows = Array.from(reqListEl.querySelectorAll('.req-item'));
-    const anchor = prevScrollTop > 0 && rows.find(b => b.getBoundingClientRect().bottom > top);
-    const offset = anchor ? anchor.getBoundingClientRect().top - top : 0;
-    const activeBtn = document.activeElement && document.activeElement.closest ? document.activeElement.closest('.req-item') : null;
-    const focusedId = activeBtn ? activeBtn.dataset.id : null;
+  function renderRequestTable() {
+    const activeOpen = document.activeElement && document.activeElement.closest ? document.activeElement.closest('.req-open') : null;
+    const focusedId = activeOpen ? activeOpen.dataset.id : null;
+    const focusedIdx = activeOpen ? Number(activeOpen.dataset.idx) : 0;
 
     reqCountEl.textContent = String(state.requests.length);
-    sidebarEmptyEl.hidden = state.requests.length > 0;
+    backCountEl.textContent = String(state.requests.length);
+    listEmptyEl.hidden = state.requests.length > 0;
+    reqTableWrapEl.hidden = state.requests.length === 0;
+
     const pinnedCaptureId = state.pinned ? state.pinned.captureId : null;
-    const html = state.requests.map((r, idx) => {
+    reqTbodyEl.innerHTML = state.requests.map((r, idx) => {
       const sel = r.id === state.selectedId;
       const isPin = r.id === pinnedCaptureId;
       const isNew = state.freshIds.has(r.id);
-      const label = r.duplicateSecond ? `#${r.seq} ${r.display}` : r.display;
       const statusClass = r.status >= 500 ? 'error' : r.status >= 400 ? 'warn' : '';
-      const status = r.isHttp && r.status ? `<span class="req-status ${statusClass}">${r.status}</span> ` : '';
-      return `<li><button type="button" class="req-item${sel ? ' is-selected' : ''}${isPin ? ' is-pinned' : ''}${isNew ? ' is-new' : ''}" role="option" aria-selected="${sel ? 'true' : 'false'}" data-id="${esc(r.id)}" data-idx="${idx}">`
-        + `<div class="req-row-top">`
-        + `<span class="req-title" title="${esc(label)}">${status}${esc(label)}</span>`
-        + issueBadge(r)
-        + `</div>`
-        + `<div class="req-row-bot">`
-        + `<span class="req-tags"><span>${fmtTime(r.startedAt)}</span>${r.app ? `<span class="app-tag">${esc(r.app)}</span>` : ''}${isPin ? `<span class="pin-tag">baseline</span>` : ''}</span>`
-        + `<span><b class="req-duration">${fmtNs(r.wallNs)}</b> &middot; ${r.totalSql} SQL</span>`
-        + `</div>`
-        + `</button></li>`;
+      const status = r.isHttp && r.status ? `<span class="req-status ${statusClass}">${r.status}</span>` : '';
+      const seqTag = r.duplicateSecond ? `<span class="req-seq">#${r.seq}</span>` : '';
+      const appTag = r.app ? `<span class="app-tag">${esc(r.app)}</span>` : '';
+      const pinTag = isPin ? `<span class="pin-tag">baseline</span>` : '';
+      const cmpBtn = state.pinned && !isPin
+        ? `<button type="button" class="row-cmp-btn is-compare" data-id="${esc(r.id)}">Compare</button>`
+        : '';
+      return `<tr class="req-row${sel ? ' is-selected' : ''}${isPin ? ' is-pinned' : ''}${isNew ? ' is-new' : ''}" data-id="${esc(r.id)}">`
+        + `<td class="col-time">${fmtTime(r.startedAt)}</td>`
+        + `<td class="col-req"><button type="button" class="req-open" data-id="${esc(r.id)}" data-idx="${idx}">${status}${seqTag}<span>${esc(r.display)}</span>${appTag}${pinTag}</button></td>`
+        + `<td class="num col-wall req-wall">${fmtNs(r.wallNs)}</td>`
+        + `<td class="num col-mem">${fmtB(r.peakMemBytes)}</td>`
+        + `<td class="num col-io req-io">${esc(fmtIoSummary(r))}</td>`
+        + `<td class="col-warn">${issueBadge(r)}</td>`
+        + `<td class="col-act"><span class="row-actions">${cmpBtn}<button type="button" class="row-pin-btn" data-id="${esc(r.id)}" ${isPin || state.pinning ? 'disabled' : ''}>${isPin ? 'Pinned' : 'Pin'}</button></span></td>`
+        + `</tr>`;
     }).join('');
-    reqListEl.innerHTML = html;
 
-    const buttons = Array.from(reqListEl.querySelectorAll('.req-item'));
-    // A full list can prepend and evict at once without changing scrollHeight.
-    const sameRow = anchor && buttons.find(b => b.dataset.id === anchor.dataset.id);
-    if (sameRow) {
-      reqListEl.scrollTop += sameRow.getBoundingClientRect().top - reqListEl.getBoundingClientRect().top - offset;
-    } else {
-      reqListEl.scrollTop = prevScrollTop;
-    }
-    const initialStop = buttons.find(b => b.dataset.id === (focusedId || state.selectedId)) || buttons[0];
-    syncListTabStop(initialStop);
-    buttons.forEach((btn, idx) => {
-      btn.addEventListener('focus', () => syncListTabStop(btn));
-      btn.addEventListener('click', () => selectCapture(btn.dataset.id));
+    const openButtons = Array.from(reqTbodyEl.querySelectorAll('.req-open'));
+    const initialStop = openButtons.find(b => b.dataset.id === (focusedId || state.selectedId)) || openButtons[0];
+    syncTableTabStop(initialStop);
+
+    openButtons.forEach((btn, idx) => {
+      btn.addEventListener('focus', () => syncTableTabStop(btn));
+      btn.addEventListener('click', e => {
+        e.stopPropagation();
+        selectCapture(btn.dataset.id);
+      });
       btn.addEventListener('keydown', e => {
         if (e.altKey || e.ctrlKey || e.metaKey) return;
         if (e.key === 'Home' || e.key === 'End') {
           e.preventDefault();
-          buttons[e.key === 'Home' ? 0 : buttons.length - 1].focus();
+          openButtons[e.key === 'Home' ? 0 : openButtons.length - 1].focus();
         } else if (e.key === 'ArrowDown' || e.key === 'j') {
           e.preventDefault();
-          const next = buttons[Math.min(buttons.length - 1, idx + 1)];
-          if (next) next.focus();
+          openButtons[Math.min(openButtons.length - 1, idx + 1)]?.focus();
         } else if (e.key === 'ArrowUp' || e.key === 'k') {
           e.preventDefault();
-          const prev = buttons[Math.max(0, idx - 1)];
-          if (prev) prev.focus();
+          openButtons[Math.max(0, idx - 1)]?.focus();
         } else if (e.key === 'b') {
           e.preventDefault();
           pinCapture(btn.dataset.id);
@@ -455,9 +567,31 @@ if (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matc
       });
     });
 
-    if (focusedId) {
-      const restored = buttons.find(b => b.dataset.id === focusedId)
-        || buttons[Math.min(Number(activeBtn.dataset.idx), buttons.length - 1)];
+    reqTbodyEl.querySelectorAll('.req-row').forEach(row => {
+      row.addEventListener('click', e => {
+        if (e.target.closest('button')) return;
+        const sel = window.getSelection ? window.getSelection() : null;
+        if (sel && String(sel).trim().length > 0) return;
+        selectCapture(row.dataset.id);
+      });
+    });
+
+    reqTbodyEl.querySelectorAll('.row-pin-btn').forEach(btn => {
+      btn.addEventListener('click', e => {
+        e.stopPropagation();
+        pinCapture(btn.dataset.id);
+      });
+    });
+    reqTbodyEl.querySelectorAll('.row-cmp-btn').forEach(btn => {
+      btn.addEventListener('click', e => {
+        e.stopPropagation();
+        loadComparison(btn.dataset.id);
+      });
+    });
+
+    if (focusedId && state.view === 'list') {
+      const restored = openButtons.find(b => b.dataset.id === focusedId)
+        || openButtons[Math.min(focusedIdx, openButtons.length - 1)];
       if (restored) restored.focus({ preventScroll: true });
     }
     state.freshIds = new Set();
@@ -467,11 +601,9 @@ if (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matc
     ++state.loadSeq;
     state.mountedReport?.destroy();
     state.mountedReport = null;
-    state.selectedId = null;
     state.viewMode = 'single';
     detailBarEl.hidden = true;
     detailRootEl.replaceChildren();
-    updateSelectionState();
     updateDetailButtons();
   }
 
@@ -486,27 +618,10 @@ if (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matc
     });
   }
 
-  function updateSelectionState() {
-    const pinnedCaptureId = state.pinned ? state.pinned.captureId : null;
-    reqListEl.querySelectorAll('.req-item').forEach(btn => {
-      const sel = btn.dataset.id === state.selectedId;
-      btn.classList.toggle('is-selected', sel);
-      btn.setAttribute('aria-selected', sel ? 'true' : 'false');
-      btn.classList.toggle('is-pinned', btn.dataset.id === pinnedCaptureId);
-    });
-    if (!reqListEl.contains(document.activeElement)) {
-      syncListTabStop();
-    }
-  }
-
   async function selectCapture(id) {
     state.selectedId = id;
-    if (state.viewMode === 'compare' && state.pinned) {
-      await loadComparison(id);
-      return;
-    }
     state.viewMode = 'single';
-    updateSelectionState();
+    setView('detail');
     updateDetailButtons();
     const token = ++state.loadSeq;
     setBanner('');
@@ -525,6 +640,7 @@ if (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matc
       detailLabelEl.textContent = cap.display;
       detailSubEl.textContent = [cap.app ? cap.app : '', phpVer, fmtTime(cap.startedAt), `#${cap.seq}`].filter(Boolean).join(' · ');
       mountReport(body.report);
+      renderSwitcher();
       updateDetailButtons();
     } catch {
       if (token === state.loadSeq) {
@@ -537,6 +653,7 @@ if (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matc
   async function loadPinnedDetail() {
     if (!state.pinned) return;
     state.viewMode = 'pinned';
+    setView('detail');
     updateDetailButtons();
     const token = ++state.loadSeq;
     setBanner('');
@@ -547,8 +664,8 @@ if (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matc
       if (!res.ok) {
         if (res.status === 404) {
           state.pinned = null;
-          renderPinCard();
-          renderRequestList();
+          renderPinStrips();
+          renderRequestTable();
         }
         clearReport();
         setBanner(body.error || 'Pinned baseline is unavailable.');
@@ -572,7 +689,7 @@ if (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matc
     if (!state.pinned || !targetId) return;
     state.selectedId = targetId;
     state.viewMode = 'compare';
-    updateSelectionState();
+    setView('detail');
     updateDetailButtons();
     const token = ++state.loadSeq;
     setBanner('');
@@ -590,6 +707,7 @@ if (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matc
       detailLabelEl.textContent = `${body.baseline.display} → ${body.target.display}`;
       detailSubEl.textContent = [body.baseline, body.target].map(r => [r.app, fmtTime(r.startedAt), `#${r.seq}`].filter(Boolean).join(' · ')).join(' → ');
       mountReport(body.report);
+      renderSwitcher();
       updateDetailButtons();
     } catch {
       if (token === state.loadSeq) {
@@ -617,15 +735,16 @@ if (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matc
       }
       if (state.pinned) releasePin(state.pinned.pinId);
       state.pinned = { pinId: body.pinId, captureId: id, baseline: body.baseline };
-      renderPinCard(true);
-      renderRequestList();
-      if (state.viewMode === 'compare') loadComparison(state.selectedId);
-      if (state.viewMode === 'pinned') loadPinnedDetail();
+      renderPinStrips(true);
+      renderRequestTable();
+      if (state.view === 'detail' && state.viewMode === 'compare') loadComparison(state.selectedId);
+      if (state.view === 'detail' && state.viewMode === 'pinned') loadPinnedDetail();
     } catch {
       setBanner('Failed to pin baseline.');
     } finally {
       state.pinning = false;
       updateDetailButtons();
+      if (state.view === 'list') renderRequestTable();
     }
   }
 
@@ -633,12 +752,12 @@ if (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matc
     if (!state.pinned) return;
     releasePin(state.pinned.pinId);
     state.pinned = null;
-    renderPinCard();
-    renderRequestList();
-    if (state.viewMode !== 'single') {
+    renderPinStrips();
+    renderRequestTable();
+    if (state.view === 'detail' && state.viewMode !== 'single') {
       state.viewMode = 'single';
       if (state.requests.some(r => r.id === state.selectedId)) selectCapture(state.selectedId);
-      else clearReport();
+      else setView('list');
     }
   }
 
@@ -673,7 +792,12 @@ if (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matc
       const incoming = data.requests || [];
       const switching = !state.hasPolledOnce;
       const previous = new Set(state.requests.map(r => r.id));
-      state.freshIds = new Set(switching ? [] : incoming.filter(r => !previous.has(r.id)).map(r => r.id));
+      const arrived = switching ? [] : incoming.filter(r => !previous.has(r.id)).map(r => r.id);
+      state.freshIds = new Set(arrived);
+      if (state.view === 'detail' && arrived.length) {
+        state.unseenInDetail = true;
+        btnBack.classList.add('has-new');
+      }
       state.hasPolledOnce = true;
       state.total = data.total;
       state.apps = data.apps || [];
@@ -683,21 +807,14 @@ if (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matc
       if (!forceRender && sig === state.listSignature) return;
       state.listSignature = sig;
       renderAppFilters();
-      renderRequestList();
+      renderRequestTable();
+      renderSwitcher();
       updateDetailButtons();
 
-      if (state.viewMode === 'pinned') return;
-      if (incoming.some(r => r.id === state.selectedId)) return;
-      if (state.selectedId !== null && !switching) {
-        setBanner('This capture is no longer in the list. The report is a snapshot.');
-        return;
-      }
-      if (incoming.length) {
-        const preferred = incoming.find(r => r.uri !== '/favicon.ico') || incoming[0];
-        selectCapture(preferred.id);
-      } else if (switching) {
-        clearReport();
-        setBanner('');
+      if (state.view === 'detail' && state.viewMode !== 'pinned' && state.selectedId !== null) {
+        if (!incoming.some(r => r.id === state.selectedId)) {
+          setBanner('This capture is no longer in the list. The report is a snapshot.');
+        }
       }
     } catch {
       if (seq === state.pollSeq) showConnection(false);
@@ -706,6 +823,16 @@ if (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matc
     }
   }
 
+  btnBrand.addEventListener('click', () => {
+    if (state.view !== 'list') setView('list');
+  });
+  btnBack.addEventListener('click', () => setView('list'));
+  reqSwitcherEl.addEventListener('change', () => {
+    const id = reqSwitcherEl.value;
+    if (!id) return;
+    if (state.viewMode === 'compare' && state.pinned) loadComparison(id);
+    else selectCapture(id);
+  });
   btnPin.addEventListener('click', () => { if (state.selectedId) pinCapture(state.selectedId); });
   btnCompare.addEventListener('click', () => { if (state.selectedId) loadComparison(state.selectedId); });
   btnSingle.addEventListener('click', () => {
