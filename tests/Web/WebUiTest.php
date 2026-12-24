@@ -378,6 +378,9 @@ final class WebUiTest extends TestCase
         $this->assertStringContainsString('table.diff-table td[data-label]::before', $html);
         $this->assertStringContainsString('tabindex="0" role="button"', $html);
         $this->assertStringContainsString('btn-match-jump', $html);
+        $this->assertStringContainsString('[hidden] { display:none !important; }', $html);
+        $this->assertStringContainsString('<td><span class="flag ', $html);
+        $this->assertStringContainsString('delta-good', $html);
     }
 
     public function testWatchAppWebKeyStartsLazilyAndFits80x22(): void

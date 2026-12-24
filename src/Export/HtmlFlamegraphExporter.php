@@ -395,163 +395,255 @@ final class HtmlFlamegraphExporter
     {
         return <<<'CSS'
   :root {
-    --bg:#131315; --panel:#1a1a1d; --surface:#222226; --border:#333339;
-    --fg:#e4e2dc; --fg-bright:#f5f3ed; --muted:#94928c; --subtle:#6a6864;
-    --copper:#e08e4a; --teal:#60aea8; --http:#74a4ca; --plum:#ae88c8;
-    --ochre:#d6aa56; --red:#de625c; --green:#74b884; --vendor:#3d3d43;
+    --bg:#0e0e11; --panel:#16161a; --surface:#1e1e24; --surface-hover:#25252d;
+    --border:rgba(255,255,255,0.08); --border-strong:rgba(255,255,255,0.15);
+    --fg:#e6e4de; --fg-bright:#f7f5f0; --muted:#97958f; --subtle:#6d6b66;
+    --copper:#e08e4a; --copper-fg:#12110f; --copper-soft:rgba(224,142,74,0.14); --copper-border:rgba(224,142,74,0.45);
+    --teal:#5cb5ae; --teal-soft:rgba(92,181,174,0.13);
+    --http:#6ea8d6; --http-soft:rgba(110,168,214,0.13);
+    --plum:#b58fd1; --plum-soft:rgba(181,143,209,0.13);
+    --ochre:#dfb25b; --ochre-soft:rgba(223,178,91,0.14);
+    --red:#ec6e68; --red-soft:rgba(236,110,104,0.14);
+    --green:#72c488; --green-soft:rgba(114,196,136,0.14);
+    --vendor:#35353d;
+    --font-sans:-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, system-ui, sans-serif;
+    --font-mono:ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    --radius:8px; --radius-sm:6px;
   }
   [data-theme="light"] {
-    --bg:#f6f5f0; --panel:#ffffff; --surface:#efede6; --border:#dcd9cf;
-    --fg:#242320; --fg-bright:#12110f; --muted:#68655e; --subtle:#939087;
-    --copper:#b85c22; --teal:#247872; --http:#2b6896; --plum:#784a96;
-    --ochre:#966d18; --red:#c43c36; --green:#2e7d46; --vendor:#d8d5cc;
+    --bg:#f5f4ef; --panel:#ffffff; --surface:#f0eee7; --surface-hover:#e8e5dc;
+    --border:rgba(20,18,14,0.09); --border-strong:rgba(20,18,14,0.18);
+    --fg:#262420; --fg-bright:#12110f; --muted:#68645c; --subtle:#918d84;
+    --copper:#b85c22; --copper-fg:#ffffff; --copper-soft:rgba(184,92,34,0.11); --copper-border:rgba(184,92,34,0.42);
+    --teal:#1f7a73; --teal-soft:rgba(31,122,115,0.11);
+    --http:#266594; --http-soft:rgba(38,101,148,0.11);
+    --plum:#764694; --plum-soft:rgba(118,70,148,0.11);
+    --ochre:#996c16; --ochre-soft:rgba(153,108,22,0.11);
+    --red:#c63b35; --red-soft:rgba(198,59,53,0.11);
+    --green:#267841; --green-soft:rgba(38,120,65,0.11);
+    --vendor:#d8d5cc;
   }
   * { box-sizing:border-box; margin:0; padding:0; }
+  [hidden] { display:none !important; }
   body {
     background:var(--bg); color:var(--fg);
-    font:13px/1.5 ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font:13px/1.5 var(--font-sans);
+    -webkit-font-smoothing:antialiased;
+  }
+  code, pre, .mono, td.num, th.num, td.loc, td.loc-http, .wf-dur, .wf-loc, .class-metric, .class-method-loc {
+    font-family:var(--font-mono); font-variant-numeric:tabular-nums;
   }
   .zt-header {
-    display:flex; flex-wrap:wrap; align-items:baseline; justify-content:space-between;
-    gap:10px 18px; padding-bottom:10px; border-bottom:1px solid var(--border);
+    display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between;
+    gap:10px 18px; padding-bottom:14px; margin-bottom:14px; border-bottom:1px solid var(--border);
   }
-  .brand-row { display:flex; flex-wrap:wrap; align-items:baseline; gap:4px 10px; max-width:100%; }
-  .brand { font-weight:700; color:var(--copper); font-size:14px; letter-spacing:0.02em; }
-  .script { color:var(--fg-bright); font-weight:600; overflow-wrap:anywhere; }
-  .php-ver { color:var(--muted); font-size:12px; }
-  .stats { display:flex; flex-wrap:wrap; gap:6px 14px; font-size:12px; color:var(--muted); }
-  .stats b { color:var(--fg-bright); font-weight:600; }
-  .stat-red { color:var(--red); font-weight:700; }
-  .anatomy { margin:12px 0 12px; }
-  .anatomy-bar { display:flex; height:8px; border-radius:2px; overflow:hidden; background:var(--surface); gap:1px; }
-  .anatomy-legend { display:flex; flex-wrap:wrap; gap:8px 16px; margin-top:6px; font-size:12px; color:var(--muted); }
-  .dot { display:inline-block; width:8px; height:8px; border-radius:1px; margin-right:5px; vertical-align:middle; }
-  .findings-bar { display:flex; flex-wrap:wrap; gap:6px; margin:0 0 12px; align-items:center; }
+  .brand-row { display:flex; flex-wrap:wrap; align-items:center; gap:8px 10px; max-width:100%; }
+  .brand { font-weight:700; color:var(--copper); font-size:15px; letter-spacing:-0.01em; font-family:var(--font-mono); }
+  .script { color:var(--fg-bright); font-weight:600; font-size:15px; letter-spacing:-0.01em; overflow-wrap:anywhere; }
+  .php-ver {
+    color:var(--muted); font-size:11px; font-family:var(--font-mono);
+    background:var(--surface); border:1px solid var(--border); border-radius:999px; padding:2px 8px;
+  }
+  .stats { display:flex; flex-wrap:wrap; gap:6px 12px; font-size:12px; color:var(--muted); align-items:center; }
+  .stats b { color:var(--fg-bright); font-weight:600; font-family:var(--font-mono); }
+  .stat-red {
+    color:var(--red); font-weight:600; background:var(--red-soft);
+    border-radius:999px; padding:2px 8px; font-size:11px; font-family:var(--font-mono);
+  }
+  .kpi-grid {
+    display:grid; grid-template-columns:repeat(4, minmax(0, 1fr)); gap:10px;
+    margin:0 0 14px;
+  }
+  .kpi-card {
+    background:var(--panel); border:1px solid var(--border); border-radius:var(--radius);
+    padding:11px 14px; display:flex; flex-direction:column; gap:3px; min-width:0;
+  }
+  .kpi-card.is-alert { border-color:rgba(236,110,104,0.32); background:linear-gradient(180deg, rgba(236,110,104,0.06), var(--panel)); }
+  .kpi-card.is-ok { border-color:rgba(114,196,136,0.22); }
+  .kpi-label { font-size:11px; font-weight:600; color:var(--muted); text-transform:uppercase; letter-spacing:0.05em; }
+  .kpi-val { font-size:19px; font-weight:700; color:var(--fg-bright); font-family:var(--font-mono); letter-spacing:-0.02em; line-height:1.2; }
+  .kpi-card.is-alert .kpi-val { color:var(--red); }
+  .kpi-card.is-ok .kpi-val { color:var(--green); }
+  .kpi-sub { font-size:11px; color:var(--muted); font-family:var(--font-mono); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .anatomy {
+    background:var(--panel); border:1px solid var(--border); border-radius:var(--radius);
+    padding:12px 14px; margin:0 0 12px;
+  }
+  .anatomy-bar { display:flex; height:10px; border-radius:999px; overflow:hidden; background:var(--surface); gap:2px; }
+  .anatomy-legend { display:flex; flex-wrap:wrap; gap:8px 16px; margin-top:8px; font-size:12px; color:var(--muted); }
+  .anatomy-legend b { color:var(--fg-bright); font-family:var(--font-mono); font-weight:600; }
+  .dot { display:inline-block; width:8px; height:8px; border-radius:999px; margin-right:6px; vertical-align:middle; }
+  .findings-bar { display:flex; flex-wrap:wrap; gap:8px; margin:0 0 14px; align-items:center; }
   .finding-chip {
-    display:inline-flex; align-items:center; gap:6px;
-    background:var(--panel); color:var(--fg); border:1px solid var(--border);
-    border-radius:4px; padding:4px 9px; font:inherit; font-size:12px; cursor:pointer;
-    max-width:100%; text-align:left;
+    display:inline-flex; align-items:center; gap:7px;
+    background:var(--panel); color:var(--fg); border:1px solid var(--border-strong);
+    border-radius:var(--radius-sm); padding:6px 11px; font:12px/1.2 var(--font-mono); cursor:pointer;
+    max-width:100%; text-align:left; transition:border-color 120ms ease, background 120ms ease;
   }
-  .finding-chip:hover, .finding-chip:focus-visible { border-color:var(--copper); outline:none; }
-  .finding-chip.unlinked { opacity:0.85; border-style:dashed; }
-  .toolbar { display:flex; flex-wrap:wrap; gap:8px; margin-bottom:10px; align-items:center; }
+  .finding-chip:hover, .finding-chip:focus-visible { border-color:var(--copper); background:var(--surface); outline:none; }
+  .finding-chip.unlinked { opacity:0.8; border-style:dashed; }
+  .section-nav { display:flex; flex-wrap:wrap; gap:6px; margin:0 0 14px; }
+  .nav-pill {
+    background:transparent; color:var(--muted); border:1px solid var(--border);
+    border-radius:999px; padding:4px 11px; font:500 12px/1.3 var(--font-sans);
+  }
+  .nav-pill:hover { color:var(--fg-bright); border-color:var(--border-strong); background:var(--surface); }
+  .toolbar {
+    display:flex; flex-wrap:wrap; gap:8px; margin-bottom:10px; align-items:center;
+    background:var(--panel); border:1px solid var(--border); border-radius:var(--radius);
+    padding:8px 10px;
+  }
+  .btn-seg { display:inline-flex; background:var(--bg); border:1px solid var(--border); border-radius:var(--radius-sm); padding:2px; gap:2px; }
+  .btn-seg button { border:0; background:transparent; border-radius:4px; padding:5px 10px; }
+  .btn-seg button:hover { background:var(--surface); color:var(--fg-bright); }
+  .btn-seg button.active { background:var(--copper); color:var(--copper-fg); font-weight:600; }
   button, input, select {
-    background:var(--panel); color:var(--fg); border:1px solid var(--border);
-    border-radius:4px; padding:5px 10px; font:inherit; font-size:12px;
+    background:var(--surface); color:var(--fg); border:1px solid var(--border-strong);
+    border-radius:var(--radius-sm); padding:6px 11px; font:500 12px/1.2 var(--font-sans);
+    transition:border-color 120ms ease, background 120ms ease, color 120ms ease;
   }
   button { cursor:pointer; }
-  button:hover { border-color:var(--copper); }
+  button:hover { border-color:var(--copper); color:var(--fg-bright); }
   button:focus-visible, input:focus-visible, select:focus-visible, summary:focus-visible {
-    outline:2px solid var(--copper); outline-offset:1px;
+    outline:2px solid var(--copper); outline-offset:2px;
   }
-  button.active { background:var(--copper); border-color:var(--copper); color:#131315; font-weight:700; }
-  button:disabled { opacity:0.45; cursor:default; border-color:var(--border); }
-  input[type="search"] { min-width:200px; }
+  button.active { background:var(--copper); border-color:var(--copper); color:var(--copper-fg); font-weight:600; }
+  button.primary { background:var(--copper); border-color:var(--copper); color:var(--copper-fg); font-weight:600; }
+  button.primary:hover { filter:brightness(1.06); color:var(--copper-fg); }
+  button:disabled { opacity:0.42; cursor:default; border-color:var(--border); }
+  input[type="search"] {
+    min-width:210px; background:var(--bg); border:1px solid var(--border-strong);
+    font-family:var(--font-mono); color:var(--fg-bright);
+  }
+  input[type="search"]::placeholder { color:var(--subtle); font-family:var(--font-sans); }
   .search-group { display:flex; flex-wrap:wrap; align-items:center; gap:6px; }
-  .search-status { font-size:12px; color:var(--muted); white-space:nowrap; }
+  .search-status { font-size:11px; color:var(--muted); font-family:var(--font-mono); white-space:nowrap; }
   .spacer { flex:1; }
-  .crumbs { display:flex; flex-wrap:wrap; align-items:center; gap:4px 6px; font-size:12px; color:var(--muted); margin-bottom:8px; overflow-wrap:anywhere; }
+  .crumbs { display:flex; flex-wrap:wrap; align-items:center; gap:4px 5px; font-size:12px; color:var(--subtle); margin-bottom:8px; overflow-wrap:anywhere; font-family:var(--font-mono); }
   .crumb-btn {
-    background:transparent; border:1px solid transparent; padding:2px 5px;
-    color:var(--copper); font:inherit; font-size:12px; border-radius:3px;
+    background:var(--surface); border:1px solid var(--border); padding:3px 8px;
+    color:var(--copper); font:500 11px/1.2 var(--font-mono); border-radius:4px;
   }
-  .crumb-btn:hover, .crumb-btn:focus-visible { border-color:var(--border); text-decoration:underline; }
+  .crumb-btn:hover, .crumb-btn:focus-visible { border-color:var(--copper); background:var(--copper-soft); color:var(--fg-bright); }
   .zt-chart {
-    background:var(--panel); border:1px solid var(--border); border-radius:4px;
-    padding:10px; overflow-x:auto; min-height:180px; scroll-margin-top:64px;
+    background:var(--panel); border:1px solid var(--border); border-radius:var(--radius);
+    padding:12px; overflow-x:auto; min-height:170px; scroll-margin-top:68px;
   }
   .zt-details {
     margin-top:8px; background:var(--panel); border:1px solid var(--border);
-    border-radius:4px; padding:8px 12px; color:var(--muted); font-size:12px; overflow-wrap:anywhere;
-    scroll-margin-top:64px;
+    border-radius:var(--radius); padding:10px 14px; color:var(--muted); font-size:12px;
+    overflow-wrap:anywhere; scroll-margin-top:68px;
   }
-  .zt-details b { color:var(--fg-bright); }
-  .zt-details .notice-warn { color:var(--ochre); }
+  .zt-details b { color:var(--fg-bright); font-family:var(--font-mono); font-weight:600; }
+  .zt-details .notice-warn { color:var(--ochre); font-weight:600; }
   .section-title {
-    margin:20px 0 8px; font-size:12px; font-weight:700; color:var(--muted);
-    text-transform:uppercase; letter-spacing:0.06em;
-    border-bottom:1px solid var(--border); padding-bottom:4px;
-    display:flex; flex-wrap:wrap; justify-content:space-between; gap:4px 12px;
+    margin:22px 0 10px; font-size:12px; font-weight:700; color:var(--fg-bright);
+    letter-spacing:0.01em; padding-bottom:6px; border-bottom:1px solid var(--border);
+    display:flex; flex-wrap:wrap; justify-content:space-between; align-items:baseline; gap:4px 12px;
+    scroll-margin-top:68px;
   }
+  .section-title .sec-meta { font-size:11px; font-weight:500; color:var(--muted); font-family:var(--font-mono); }
   .wf-wrap {
-    background:var(--panel); border:1px solid var(--border); border-radius:4px;
-    padding:10px 12px; max-height:320px; overflow-y:auto;
+    background:var(--panel); border:1px solid var(--border); border-radius:var(--radius);
+    padding:8px 12px; max-height:340px; overflow-y:auto;
   }
-  .wf-row { display:grid; grid-template-columns:56px 140px 1fr 70px; gap:8px; align-items:center; padding:3px 0; font-size:12px; border-bottom:1px solid var(--surface); }
+  .wf-row { display:grid; grid-template-columns:56px 150px 1fr 74px; gap:10px; align-items:center; padding:6px 2px; font-size:12px; border-bottom:1px solid var(--border); }
   .wf-row:last-child { border-bottom:none; }
-  .wf-track { position:relative; height:12px; background:var(--surface); border-radius:2px; overflow:hidden; }
-  .wf-bar { position:absolute; top:1px; bottom:1px; min-width:2px; border-radius:1px; }
-  .wf-loc { color:var(--muted); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-  .wf-dur { text-align:right; color:var(--fg); }
-  .wf-label { padding:4px 0 8px; color:var(--muted); overflow-wrap:anywhere; display:flex; flex-wrap:wrap; gap:6px 10px; align-items:center; }
-  table { width:100%; border-collapse:collapse; background:var(--panel); border:1px solid var(--border); border-radius:4px; overflow:hidden; font-size:12px; }
-  th, td { text-align:left; padding:7px 10px; border-bottom:1px solid var(--border); vertical-align:top; }
-  th { color:var(--muted); background:var(--surface); font-weight:600; }
+  .wf-track { position:relative; height:10px; background:var(--surface); border-radius:999px; overflow:hidden; }
+  .wf-bar { position:absolute; top:0; bottom:0; min-width:3px; border-radius:999px; }
+  .wf-loc { color:var(--muted); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:11px; }
+  .wf-dur { text-align:right; color:var(--fg-bright); font-size:11px; }
+  .wf-label { padding:6px 4px 10px; color:var(--muted); font-family:var(--font-mono); font-size:11px; overflow-wrap:anywhere; display:flex; flex-wrap:wrap; gap:6px 10px; align-items:center; }
+  table { width:100%; border-collapse:separate; border-spacing:0; background:var(--panel); border:1px solid var(--border); border-radius:var(--radius); overflow:hidden; font-size:12px; }
+  th, td { text-align:left; padding:9px 12px; border-bottom:1px solid var(--border); vertical-align:top; }
+  tbody tr:last-child td { border-bottom:0; }
+  th { color:var(--muted); background:var(--surface); font-weight:600; font-size:11px; text-transform:uppercase; letter-spacing:0.04em; }
   td.num, th.num { text-align:right; white-space:nowrap; }
-  td.loc { color:var(--teal); white-space:nowrap; }
-  td.loc-http { color:var(--http); white-space:nowrap; }
-  td.stmt { word-break:break-word; color:var(--fg); }
-  .io-row { cursor:pointer; }
+  td.loc { color:var(--teal); white-space:nowrap; font-size:12px; }
+  td.loc-http { color:var(--http); white-space:nowrap; font-size:12px; }
+  td.stmt { word-break:break-word; color:var(--fg); font-family:var(--font-mono); font-size:12px; line-height:1.45; }
+  .io-row { cursor:pointer; transition:background 100ms ease; }
   .io-row:hover { background:var(--surface); }
   .caller-btn {
-    background:transparent; border:0; padding:0; color:inherit; font:inherit;
-    text-align:left; text-decoration:underline; text-decoration-style:dotted; text-underline-offset:2px;
+    background:transparent; border:0; padding:0; color:inherit; font:500 12px/1.3 var(--font-mono);
+    text-align:left; text-decoration:underline; text-decoration-style:dotted; text-underline-offset:3px;
   }
   .caller-btn:hover, .caller-btn:focus-visible { color:var(--copper); text-decoration-style:solid; }
-  .caller-btn.unlinked { text-decoration:none; opacity:0.8; }
-  .caller-hint { display:block; font-size:11px; color:var(--muted); }
-  .flag { font-weight:700; white-space:nowrap; }
-  .flag-n1 { color:var(--red); }
-  .flag-slow { color:var(--ochre); }
-  .flag-dup { color:var(--plum); }
-  .flag-ok { color:var(--green); }
-  .flag-http { color:var(--http); }
+  .caller-btn.unlinked { text-decoration:none; opacity:0.75; }
+  .caller-hint { display:block; font-size:11px; color:var(--muted); margin-top:2px; font-family:var(--font-mono); }
+  .flag {
+    display:inline-block; font:700 10px/1.2 var(--font-mono); letter-spacing:0.03em;
+    padding:2px 6px; border-radius:4px; white-space:nowrap;
+  }
+  .flag-n1 { color:var(--red); background:var(--red-soft); }
+  .flag-slow { color:var(--ochre); background:var(--ochre-soft); }
+  .flag-dup { color:var(--plum); background:var(--plum-soft); }
+  .flag-ok { color:var(--green); background:var(--green-soft); }
+  .flag-http { color:var(--http); background:var(--http-soft); }
+  .zt-diff-wrap, .zt-io-wrap, .zt-classes-wrap, .zt-waterfall-wrap { scroll-margin-top:68px; }
   .zt-io-wrap { overflow-x:auto; }
+  .delta-good { color:var(--green); }
+  .delta-bad { color:var(--red); }
   .frame, summary { cursor:pointer; }
-  .frame:hover rect { stroke:var(--copper); stroke-width:1.4; }
+  .frame rect { transition:opacity 100ms ease; }
+  .frame:hover rect { stroke:var(--copper); stroke-width:1.5; }
   .frame:focus, .frame:focus-visible { outline:none; }
   .frame:focus rect, .frame:focus-visible rect { stroke:var(--fg-bright); stroke-width:2; }
   .frame.is-selected rect { stroke:var(--copper); stroke-width:2; }
-  .class-controls { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:6px 12px; margin-bottom:8px; font-size:12px; color:var(--muted); }
-  .class-sort-group { display:flex; flex-wrap:wrap; gap:6px; align-items:center; }
-  .class-sort-group button { padding:3px 8px; font-size:11px; }
-  .class-list { background:var(--panel); border:1px solid var(--border); border-radius:4px; overflow:hidden; }
+  .class-controls { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px 12px; margin-bottom:10px; font-size:12px; color:var(--muted); }
+  .class-sort-group { display:inline-flex; background:var(--panel); border:1px solid var(--border); border-radius:var(--radius-sm); padding:2px; gap:2px; }
+  .class-sort-group button { border:0; background:transparent; padding:4px 9px; font-size:11px; border-radius:4px; }
+  .class-sort-group button.active { background:var(--copper); color:var(--copper-fg); font-weight:600; }
+  .class-list { background:var(--panel); border:1px solid var(--border); border-radius:var(--radius); overflow:hidden; }
   .class-item { border-bottom:1px solid var(--border); }
   .class-item:last-child { border-bottom:0; }
   .class-summary {
-    display:grid; grid-template-columns:minmax(0, 1fr) 70px 128px 96px; gap:8px; align-items:center;
-    padding:7px 10px; font-size:12px; list-style:none;
+    display:grid; grid-template-columns:minmax(0, 1fr) 72px 132px 104px; gap:10px; align-items:center;
+    padding:10px 14px; font-size:12px; list-style:none; transition:background 100ms ease;
   }
   .class-summary::-webkit-details-marker { display:none; }
   .class-summary:hover { background:var(--surface); }
-  .class-name { color:var(--fg-bright); font-weight:600; overflow-wrap:anywhere; }
-  .class-name .class-meta { color:var(--muted); font-weight:400; font-size:11px; margin-left:6px; }
+  .class-chev {
+    display:inline-block; width:14px; color:var(--subtle); font-size:10px;
+    transition:transform 120ms ease;
+  }
+  .class-item[open] .class-chev { transform:rotate(90deg); color:var(--copper); }
+  .class-name { color:var(--fg-bright); font-weight:600; font-family:var(--font-mono); overflow-wrap:anywhere; display:flex; align-items:baseline; gap:6px; flex-wrap:wrap; }
+  .class-name .class-meta { color:var(--muted); font-family:var(--font-sans); font-weight:500; font-size:11px; }
   .class-item.is-vendor .class-name { color:var(--muted); font-weight:500; }
-  .class-metric { text-align:right; white-space:nowrap; font-variant-numeric:tabular-nums; }
-  .class-methods { padding:0 10px 8px 18px; background:var(--bg); border-top:1px solid var(--surface); }
+  .class-metric { text-align:right; white-space:nowrap; font-size:12px; }
+  .class-methods { padding:4px 14px 10px 32px; background:var(--bg); border-top:1px solid var(--border); }
   .class-method-row {
-    display:grid; grid-template-columns:minmax(0, 1fr) minmax(110px, 190px) 64px 82px 88px; gap:6px 10px;
-    align-items:baseline; padding:5px 0; font-size:12px; border-bottom:1px solid var(--surface);
+    display:grid; grid-template-columns:minmax(0, 1fr) minmax(120px, 210px) 66px 88px 96px; gap:6px 12px;
+    align-items:baseline; padding:7px 0; font-size:12px; border-bottom:1px solid var(--border);
   }
   .class-method-row:last-child { border-bottom:0; }
-  .class-method-name { color:var(--fg); overflow-wrap:anywhere; }
+  .class-method-name { color:var(--fg-bright); font-family:var(--font-mono); overflow-wrap:anywhere; }
   .class-method-loc { color:var(--teal); overflow-wrap:anywhere; }
-  .class-more { margin-top:8px; }
+  .class-more { margin-top:10px; }
+  .work-changes { list-style:none; display:flex; flex-direction:column; gap:6px; margin:0 0 14px; }
+  .work-changes li {
+    background:var(--panel); border:1px solid var(--border); border-radius:var(--radius-sm);
+    padding:7px 11px; font-size:12px; display:flex; justify-content:space-between; gap:10px; align-items:center;
+  }
+  @media (max-width:760px) {
+    .kpi-grid { grid-template-columns:repeat(2, minmax(0, 1fr)); }
+  }
   @media (max-width:680px) {
-    .wf-row { grid-template-columns:34px minmax(0, 1fr) minmax(60px, 1fr) 62px; gap:5px; }
-    .wf-wrap { padding:6px; }
+    .wf-row { grid-template-columns:46px minmax(0, 1fr) minmax(56px, 1fr) 62px; gap:6px; }
+    .wf-wrap { padding:6px 8px; }
     thead { display:none; }
-    tr { display:flex; flex-wrap:wrap; padding:6px; border-bottom:1px solid var(--border); }
-    td { border:0; padding:2px 5px; }
-    table.io-table td.col-avg::before { content:"avg "; color:var(--muted); }
-    table.diff-table td.diff-metric { width:100%; font-weight:600; color:var(--fg-bright); overflow-wrap:anywhere; }
-    table.diff-table td[data-label]::before { content:attr(data-label) " "; color:var(--muted); font-weight:400; }
+    tr { display:flex; flex-wrap:wrap; padding:8px 10px; border-bottom:1px solid var(--border); gap:2px 8px; }
+    tbody tr:last-child { border-bottom:0; }
+    td { border:0; padding:2px 0; }
+    table.io-table td.col-avg::before { content:"avg "; color:var(--muted); font-family:var(--font-sans); }
+    table.diff-table td.diff-metric { width:100%; font-weight:600; color:var(--fg-bright); overflow-wrap:anywhere; margin-bottom:2px; }
+    table.diff-table td[data-label]::before { content:attr(data-label) " "; color:var(--muted); font-weight:500; font-family:var(--font-sans); }
     td.loc, td.loc-http, td.stmt { white-space:normal; overflow-wrap:anywhere; width:100%; }
-    .class-summary { display:flex; flex-wrap:wrap; gap:3px 10px; padding:7px 8px; }
+    .class-summary { display:flex; flex-wrap:wrap; gap:4px 12px; padding:9px 10px; }
     .class-name { width:100%; }
-    .class-methods { padding:4px 8px 8px 12px; }
-    .class-method-row { display:flex; flex-wrap:wrap; gap:2px 10px; }
+    .class-methods { padding:4px 10px 8px 16px; }
+    .class-method-row { display:flex; flex-wrap:wrap; gap:3px 10px; }
     .class-method-name, .class-method-loc { width:100%; }
     input[type="search"] { min-width:0; flex:1 1 140px; }
     .spacer { display:none; }
@@ -631,14 +723,20 @@ window.ZendTopReport = (function () {
 
     const m = data.meta || {};
     const headerHtml = showHeader ? buildHeaderHtml(m) : '';
+    const kpiHtml = buildKpiHtml(m);
+    const navHtml = buildSectionNav(data);
     container.innerHTML =
       headerHtml
+      + kpiHtml
+      + navHtml
       + `<div class="zt-diff-wrap"></div>`
       + `<div class="anatomy zt-anatomy"></div>`
       + `<div class="findings-bar zt-findings" aria-label="Top findings"></div>`
       + `<div class="toolbar">`
+      + `<span class="btn-seg">`
       + `<button type="button" class="btn-time ${mode === 'time' ? 'active' : ''}">Time Flamegraph</button>`
       + `<button type="button" class="btn-mem ${mode === 'memory' ? 'active' : ''}">Memory Flamegraph</button>`
+      + `</span>`
       + `<button type="button" class="btn-vendor ${dimVendor ? 'active' : ''}">Dim vendor</button>`
       + `<button type="button" class="btn-reset">Reset Zoom</button>`
       + `<span class="search-group">`
@@ -656,6 +754,13 @@ window.ZendTopReport = (function () {
       + `<div class="zt-io-wrap"></div>`
       + `<div class="zt-classes-wrap"></div>`
       + `<div class="zt-waterfall-wrap"></div>`;
+
+    container.querySelectorAll('.nav-pill').forEach(pill => {
+      pill.addEventListener('click', () => {
+        const target = container.querySelector(pill.dataset.target);
+        if (target && target.scrollIntoView) target.scrollIntoView({ behavior: 'auto', block: 'start' });
+      });
+    });
 
     const diffEl = container.querySelector('.zt-diff-wrap');
     const anatomyEl = container.querySelector('.zt-anatomy');
@@ -859,7 +964,7 @@ window.ZendTopReport = (function () {
       const activeRoots = zoomNode ? [zoomNode] : roots;
       const total = activeRoots.reduce((s, r) => s + metric(r), 0) || 1;
       const W = Math.max(280, (chartEl.clientWidth || 640) - 22);
-      const rowH = 22, gap = 2;
+      const rowH = 24, gap = 2;
       const rects = [];
       let maxD = 0;
       const stack = [];
@@ -936,10 +1041,10 @@ window.ZendTopReport = (function () {
         const clipId = `ztc-${r.node.id}-${idx}`;
         svgParts.push(
           `<g class="${cls}" tabindex="0" role="button" data-i="${idx}" data-node-id="${r.node.id}" aria-label="${esc(aria)}">`
-          + `<rect x="${r.x.toFixed(1)}" y="${y}" width="${Math.max(1, r.w - 1).toFixed(1)}" height="${rowH}" rx="2" fill="${fill}"/>`
+          + `<rect x="${r.x.toFixed(1)}" y="${y}" width="${Math.max(1, r.w - 1).toFixed(1)}" height="${rowH}" rx="4" fill="${fill}"/>`
           + hiddenBar
-          + `<clipPath id="${clipId}"><rect x="${r.x.toFixed(1)}" y="${y}" width="${Math.max(1, r.w - 6).toFixed(1)}" height="${rowH}"/></clipPath>`
-          + `<text x="${(r.x + 5).toFixed(1)}" y="${y + 15}" fill="${fg}" font-size="11" clip-path="url(#${clipId})">${esc(label)}</text>`
+          + `<clipPath id="${clipId}"><rect x="${r.x.toFixed(1)}" y="${y}" width="${Math.max(1, r.w - 8).toFixed(1)}" height="${rowH}"/></clipPath>`
+          + `<text x="${(r.x + 6).toFixed(1)}" y="${y + 16}" fill="${fg}" font-size="11" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" clip-path="url(#${clipId})">${esc(label)}</text>`
           + `</g>`
         );
       });
@@ -1030,8 +1135,8 @@ window.ZendTopReport = (function () {
           + `<div class="wf-label"><span>+${fmtNs(ev.startNs)} &middot; ${esc(ev.label)}</span>${jumpBtn}</div></details>`;
       }).join('');
       const note = (m.timelineTotal || timeline.length) > timeline.length
-        ? `<span>First ${timeline.length} of ${m.timelineTotal}</span>`
-        : `<span>0ms &rarr; ${fmtNs(wall)}</span>`;
+        ? `<span class="sec-meta">First ${timeline.length} of ${m.timelineTotal}</span>`
+        : `<span class="sec-meta">0ms &rarr; ${fmtNs(wall)}</span>`;
       const txHint = m.txHttp
         ? `<div style="margin-bottom:8px;font-size:12px;color:var(--red)"><b>${m.txHttp} HTTP ${m.txHttp === 1 ? 'call' : 'calls'}</b> ran inside an open ${esc(m.txLabel || 'PDO')} transaction (${fmtNs(m.txHttpWallNs || 0)}).</div>`
         : '';
@@ -1055,32 +1160,33 @@ window.ZendTopReport = (function () {
         return;
       }
       const deltaPct = (b, a) => b === 0 ? (a === 0 ? '0.0%' : 'new') : ((a - b) / Math.abs(b) * 100).toFixed(1) + '%';
+      const deltaCls = diffVal => diffVal < 0 ? ' delta-good' : (diffVal > 0 ? ' delta-bad' : '');
       const rows = [
-        ['Wall time', fmtNs(d.beforeWallNs), fmtNs(d.afterWallNs), deltaPct(d.beforeWallNs, d.afterWallNs)],
-        ['Peak RAM', fmtB(d.beforePeakMem), fmtB(d.afterPeakMem), deltaPct(d.beforePeakMem, d.afterPeakMem)],
-        ['SQL queries', `${d.beforeSql} (${fmtNs(d.beforeSqlNs)})`, `${d.afterSql} (${fmtNs(d.afterSqlNs)})`, `${d.afterSql - d.beforeSql >= 0 ? '+' : ''}${d.afterSql - d.beforeSql}`],
-        ['SQL N+1', String(d.beforeN1), String(d.afterN1), `${d.afterN1 - d.beforeN1 >= 0 ? '+' : ''}${d.afterN1 - d.beforeN1}`],
+        ['Wall time', fmtNs(d.beforeWallNs), fmtNs(d.afterWallNs), deltaPct(d.beforeWallNs, d.afterWallNs), d.afterWallNs - d.beforeWallNs],
+        ['Peak RAM', fmtB(d.beforePeakMem), fmtB(d.afterPeakMem), deltaPct(d.beforePeakMem, d.afterPeakMem), d.afterPeakMem - d.beforePeakMem],
+        ['SQL queries', `${d.beforeSql} (${fmtNs(d.beforeSqlNs)})`, `${d.afterSql} (${fmtNs(d.afterSqlNs)})`, `${d.afterSql - d.beforeSql >= 0 ? '+' : ''}${d.afterSql - d.beforeSql}`, d.afterSql - d.beforeSql],
+        ['SQL N+1', String(d.beforeN1), String(d.afterN1), `${d.afterN1 - d.beforeN1 >= 0 ? '+' : ''}${d.afterN1 - d.beforeN1}`, d.afterN1 - d.beforeN1],
       ];
       if (d.beforeHttp || d.afterHttp) {
-        rows.push(['HTTP calls', `${d.beforeHttp} (${fmtNs(d.beforeHttpWallNs)})`, `${d.afterHttp} (${fmtNs(d.afterHttpWallNs)})`, `${d.afterHttp - d.beforeHttp >= 0 ? '+' : ''}${d.afterHttp - d.beforeHttp}`]);
+        rows.push(['HTTP calls', `${d.beforeHttp} (${fmtNs(d.beforeHttpWallNs)})`, `${d.afterHttp} (${fmtNs(d.afterHttpWallNs)})`, `${d.afterHttp - d.beforeHttp >= 0 ? '+' : ''}${d.afterHttp - d.beforeHttp}`, d.afterHttp - d.beforeHttp]);
       }
       if (d.beforeRedis || d.afterRedis) {
-        rows.push(['Redis calls', `${d.beforeRedis} (${fmtNs(d.beforeRedisNs)})`, `${d.afterRedis} (${fmtNs(d.afterRedisNs)})`, `${d.afterRedis - d.beforeRedis >= 0 ? '+' : ''}${d.afterRedis - d.beforeRedis}`]);
+        rows.push(['Redis calls', `${d.beforeRedis} (${fmtNs(d.beforeRedisNs)})`, `${d.afterRedis} (${fmtNs(d.afterRedisNs)})`, `${d.afterRedis - d.beforeRedis >= 0 ? '+' : ''}${d.afterRedis - d.beforeRedis}`, d.afterRedis - d.beforeRedis]);
       }
       const summaryRows = rows.map(r =>
-        `<tr><td class="diff-metric">${esc(r[0])}</td><td class="num" data-label="before">${esc(r[1])}</td><td class="num" data-label="after">${esc(r[2])}</td><td class="num" data-label="delta"><b>${esc(r[3])}</b></td></tr>`
+        `<tr><td class="diff-metric">${esc(r[0])}</td><td class="num" data-label="before">${esc(r[1])}</td><td class="num" data-label="after">${esc(r[2])}</td><td class="num${deltaCls(r[4])}" data-label="delta"><b>${esc(r[3])}</b></td></tr>`
       ).join('');
       let extra = '';
       if (d.tracingNote) {
         extra += `<div style="margin:6px 0;color:var(--ochre);font-size:12px">${esc(d.tracingNote)}</div>`;
       }
       if (d.workChanges && d.workChanges.length) {
-        const items = d.workChanges.slice(0, 12).map(c => `<li><code>${esc(c.label)}</code>: <b>${c.before} &rarr; ${c.after}</b></li>`).join('');
-        extra += `<div class="section-title"><span>Observed Call Changes</span><span>${d.workChanges.length}</span></div><ul style="margin:0 0 12px 18px;font-size:12px">${items}</ul>`;
+        const items = d.workChanges.slice(0, 12).map(c => `<li><code>${esc(c.label)}</code><b>${c.before} &rarr; ${c.after}</b></li>`).join('');
+        extra += `<div class="section-title"><span>Observed Call Changes</span><span class="sec-meta">${d.workChanges.length}</span></div><ul class="work-changes">${items}</ul>`;
       }
       if (d.functions && d.functions.length) {
         const fRows = d.functions.map(f =>
-          `<tr><td class="diff-metric">${esc(f.name)}</td><td class="num" data-label="calls">${f.beforeCalls} &rarr; ${f.afterCalls}</td><td class="num" data-label="self">${fmtNs(f.beforeSelfNs)} &rarr; ${fmtNs(f.afterSelfNs)}</td><td class="num" data-label="delta"><b>${f.selfDeltaNs >= 0 ? '+' : ''}${fmtNs(f.selfDeltaNs)}</b></td></tr>`
+          `<tr><td class="diff-metric">${esc(f.name)}</td><td class="num" data-label="calls">${f.beforeCalls} &rarr; ${f.afterCalls}</td><td class="num" data-label="self">${fmtNs(f.beforeSelfNs)} &rarr; ${fmtNs(f.afterSelfNs)}</td><td class="num${deltaCls(f.selfDeltaNs)}" data-label="delta"><b>${f.selfDeltaNs >= 0 ? '+' : ''}${fmtNs(f.selfDeltaNs)}</b></td></tr>`
         ).join('');
         extra += `<div class="section-title"><span>Top Function Deltas</span></div><table class="diff-table"><thead><tr><th>Function</th><th class="num">Calls</th><th class="num">Self Time</th><th class="num">Delta</th></tr></thead><tbody>${fRows}</tbody></table>`;
       }
@@ -1105,14 +1211,14 @@ window.ZendTopReport = (function () {
           const linked = g.nodeId !== null && g.nodeId !== undefined;
           const callerLine = g.caller ? `<span class="caller-hint">${esc(g.caller)}</span>` : '';
           return `<tr class="io-row" data-kind="sql" data-idx="${idx}">`
-            + `<td class="flag ${cls}">${esc(label)}</td>`
+            + `<td><span class="flag ${cls}">${esc(label)}</span></td>`
             + `<td class="num">${g.count}x</td>`
             + `<td class="num">${fmtNs(g.totalNs)}</td>`
             + `<td class="num col-avg">${fmtNs(g.avgNs)}</td>`
             + `<td class="loc"><button type="button" class="caller-btn ${linked ? '' : 'unlinked'}" data-kind="sql" data-idx="${idx}" title="${esc(g.caller)}">${esc(g.loc)}</button>${callerLine}</td>`
             + `<td class="stmt">${esc(prefix + g.sql)}${dtorHtml}</td></tr>`;
         }).join('');
-        html += `<div class="section-title"><span>SQL Queries (${sql.length} unique)</span><span>${m.sql || 0} total &middot; ${fmtNs(m.sqlNs || 0)}</span></div>`
+        html += `<div class="section-title"><span>SQL Queries (${sql.length} unique)</span><span class="sec-meta">${m.sql || 0} total &middot; ${fmtNs(m.sqlNs || 0)}</span></div>`
           + `<table class="io-table"><thead><tr><th>Flag</th><th class="num">Count</th><th class="num">Total</th><th class="num">Avg</th><th>Location</th><th>Normalized SQL</th></tr></thead><tbody>${rows}</tbody></table>`;
       }
       if (http.length) {
@@ -1122,14 +1228,14 @@ window.ZendTopReport = (function () {
           const linked = g.nodeId !== null && g.nodeId !== undefined;
           const callerLine = g.caller ? `<span class="caller-hint">${esc(g.caller)}</span>` : '';
           return `<tr class="io-row" data-kind="http" data-idx="${idx}">`
-            + `<td class="flag ${cls}">${tag}</td>`
+            + `<td><span class="flag ${cls}">${tag}</span></td>`
             + `<td class="num">${g.count}x</td>`
             + `<td class="num">${fmtNs(g.wallNs)}</td>`
             + `<td class="num col-avg">${fmtNs(g.avgNs)}</td>`
             + `<td class="loc-http"><button type="button" class="caller-btn ${linked ? '' : 'unlinked'}" data-kind="http" data-idx="${idx}" title="${esc(g.caller)}">${esc(g.loc)}</button>${callerLine}</td>`
             + `<td class="stmt">${esc(g.url)}</td></tr>`;
         }).join('');
-        html += `<div class="section-title"><span>Outgoing HTTP (${http.length} endpoints)</span><span>${m.http || 0} reqs &middot; ${fmtNs(m.httpWallNs || 0)}</span></div>`
+        html += `<div class="section-title"><span>Outgoing HTTP (${http.length} endpoints)</span><span class="sec-meta">${m.http || 0} reqs &middot; ${fmtNs(m.httpWallNs || 0)}</span></div>`
           + `<table class="io-table"><thead><tr><th>Flag</th><th class="num">Count</th><th class="num">Elapsed</th><th class="num">Avg</th><th>Location</th><th>Endpoint (sanitized)</th></tr></thead><tbody>${rows}</tbody></table>`;
       }
       if (redis.length) {
@@ -1140,14 +1246,14 @@ window.ZendTopReport = (function () {
           const linked = g.nodeId !== null && g.nodeId !== undefined;
           const callerLine = g.caller ? `<span class="caller-hint">${esc(g.caller)}</span>` : '';
           return `<tr class="io-row" data-kind="redis" data-idx="${idx}">`
-            + `<td class="flag ${cls}">${tag}</td>`
+            + `<td><span class="flag ${cls}">${tag}</span></td>`
             + `<td class="num">${g.count}x</td>`
             + `<td class="num">${fmtNs(g.totalNs)}</td>`
             + `<td class="num col-avg">${fmtNs(g.avgNs)}</td>`
             + `<td class="loc"><button type="button" class="caller-btn ${linked ? '' : 'unlinked'}" data-kind="redis" data-idx="${idx}" title="${esc(g.caller)}">${esc(g.loc)}</button>${callerLine}</td>`
             + `<td class="stmt">${esc(g.label)}${dtorHtml}</td></tr>`;
         }).join('');
-        html += `<div class="section-title"><span>Redis (${redis.length} groups)</span><span>${m.redis || 0} calls &middot; ${fmtNs(m.redisNs || 0)}</span></div>`
+        html += `<div class="section-title"><span>Redis (${redis.length} groups)</span><span class="sec-meta">${m.redis || 0} calls &middot; ${fmtNs(m.redisNs || 0)}</span></div>`
           + `<table class="io-table"><thead><tr><th>Flag</th><th class="num">Count</th><th class="num">Client</th><th class="num">Avg</th><th>Location</th><th>Operation (keys/values omitted)</th></tr></thead><tbody>${rows}</tbody></table>`;
       }
       ioEl.innerHTML = html;
@@ -1205,7 +1311,7 @@ window.ZendTopReport = (function () {
         }).join('');
         return `<details class="class-item${dimVendor && g.vendor ? ' is-vendor' : ''}">`
           + `<summary class="class-summary">`
-          + `<span class="class-name">${esc(g.name)}<span class="class-meta">${methodWord}</span></span>`
+          + `<span class="class-name"><span class="class-chev" aria-hidden="true">&#9656;</span><span>${esc(g.name)}</span><span class="class-meta">${methodWord}</span></span>`
           + `<span class="class-metric" style="color:var(--muted)">${g.calls}x</span>`
           + `<span class="class-metric" title="Summed self time">${fmtNs(g.selfNs)} <span style="color:var(--muted)">(${pct})</span></span>`
           + `<span class="class-metric" title="Signed net memory while inside these calls">${fmtSignedB(g.selfNet)}</span>`
@@ -1219,7 +1325,7 @@ window.ZendTopReport = (function () {
         : '';
 
       classesEl.innerHTML =
-        `<div class="section-title"><span>Classes &amp; Scopes (${sorted.length})</span><span>Self time &middot; Signed net memory</span></div>`
+        `<div class="section-title"><span>Classes &amp; Scopes (${sorted.length})</span><span class="sec-meta">Self time &middot; Signed net memory</span></div>`
         + `<div class="class-controls">`
         + `<span>Net memory reflects allocations minus frees inside those calls, not whether the caller retained the result.</span>`
         + `<span class="class-sort-group">`
@@ -1323,26 +1429,49 @@ window.ZendTopReport = (function () {
     };
   }
 
+  function buildKpiHtml(m) {
+    const issues = (m.nPlusOne || 0) + (m.httpLoops || 0) + (m.redisLoops || 0) + (m.txHttp || 0);
+    const ioParts = [];
+    if ((m.sql || 0) > 0) ioParts.push(`${m.sql} SQL`);
+    if ((m.http || 0) > 0) ioParts.push(`${m.http} HTTP`);
+    if ((m.redis || 0) > 0) ioParts.push(`${m.redis} Redis`);
+    const ioMain = ioParts.length ? ioParts.join(' · ') : '0 calls';
+    const ioTime = (m.sqlNs || 0) + (m.httpWallNs ?? m.httpNs ?? 0) + (m.redisNs || 0);
+    const issueParts = [];
+    if ((m.nPlusOne || 0) > 0) issueParts.push(`${m.nPlusOne} N+1`);
+    if ((m.httpLoops || 0) > 0) issueParts.push(`${m.httpLoops} HTTP loop`);
+    if ((m.redisLoops || 0) > 0) issueParts.push(`${m.redisLoops} Redis loop`);
+    if ((m.txHttp || 0) > 0) issueParts.push(`${m.txHttp} TX`);
+    const findingVal = issueParts.length ? issueParts.join(' · ') : 'No loops';
+    const findingSub = (m.dropped || 0) > 0
+      ? `Dropped ${m.dropped} events`
+      : ((m.gcRuns || 0) > 0 ? `GC ${m.gcRuns}x (${fmtNs(m.gcNs || 0)})` : ((m.compileCount || 0) > 0 ? `Compile ${m.compileCount} (${fmtNs(m.compileNs || 0)})` : 'Complete capture'));
+    const findingCls = issues > 0 || (m.dropped || 0) > 0 ? ' is-alert' : ' is-ok';
+    return `<div class="kpi-grid">`
+      + `<div class="kpi-card"><span class="kpi-label">Wall Time</span><span class="kpi-val">${esc(fmtNs(m.wallNs || 0))}</span><span class="kpi-sub">${(m.cpuNs || 0) > 0 ? 'CPU ' + esc(fmtNs(m.cpuNs)) : 'Elapsed request'}</span></div>`
+      + `<div class="kpi-card"><span class="kpi-label">Peak Memory</span><span class="kpi-val">${esc(fmtB(m.peakMem || 0))}${m.peakMemNote ? esc(m.peakMemNote) : ''}</span><span class="kpi-sub">${esc(String(m.calls || 0))} calls</span></div>`
+      + `<div class="kpi-card"><span class="kpi-label">Database &amp; I/O</span><span class="kpi-val">${esc(ioMain)}</span><span class="kpi-sub">${ioTime > 0 ? esc(fmtNs(ioTime)) + ' total I/O' : 'No recorded I/O'}</span></div>`
+      + `<div class="kpi-card${findingCls}"><span class="kpi-label">Findings</span><span class="kpi-val">${esc(findingVal)}</span><span class="kpi-sub">${esc(findingSub)}</span></div>`
+      + `</div>`;
+  }
+
+  function buildSectionNav(data) {
+    const pills = [];
+    if (data.diff) pills.push({ target: '.zt-diff-wrap', label: 'Comparison' });
+    pills.push({ target: '.zt-chart', label: 'Flamegraph' });
+    const ioCount = (data.sql || []).length + (data.http || []).length + (data.redis || []).length;
+    if (ioCount > 0) pills.push({ target: '.zt-io-wrap', label: `Queries & I/O (${ioCount})` });
+    if ((data.classes || []).length > 0) pills.push({ target: '.zt-classes-wrap', label: `Classes (${data.classes.length})` });
+    if ((data.timeline || []).length > 0) pills.push({ target: '.zt-waterfall-wrap', label: `Waterfall (${data.timeline.length})` });
+    return `<nav class="section-nav" aria-label="Jump to section">`
+      + pills.map(p => `<button type="button" class="nav-pill" data-target="${p.target}">${esc(p.label)}</button>`).join('')
+      + `</nav>`;
+  }
+
   function buildHeaderHtml(m) {
-    const parts = [
-      `<span>wall <b>${esc(fmtNs(m.wallNs || 0))}</b></span>`,
-      m.cpuNs > 0 ? `<span>cpu <b>${esc(fmtNs(m.cpuNs))}</b></span>` : '',
-      `<span>peak <b>${esc(fmtB(m.peakMem || 0))}${m.peakMemNote ? esc(m.peakMemNote) : ''}</b></span>`,
-      `<span>calls <b>${esc(String(m.calls || 0))}</b></span>`,
-      m.sql > 0 ? `<span>sql <b>${m.sql}</b> (${esc(fmtNs(m.sqlNs || 0))})</span>` : '',
-      m.http > 0 ? `<span>http <b>${m.http}</b> (${esc(fmtNs(m.httpWallNs ?? m.httpNs ?? 0))})</span>` : '',
-      m.redis > 0 ? `<span>redis <b>${m.redis}</b> (${esc(fmtNs(m.redisNs || 0))})</span>` : '',
-      (m.sessionNs || 0) >= 10000000 ? `<span>session <b>${esc(fmtNs(m.sessionNs))}</b></span>` : '',
-      m.gcRuns > 0 ? `<span>gc <b>${m.gcRuns}x</b> (${esc(fmtNs(m.gcNs || 0))})</span>` : '',
-      m.compileCount > 0 ? `<span>compile <b>${m.compileCount}</b> (${esc(fmtNs(m.compileNs || 0))})</span>` : '',
-      m.nPlusOne > 0 ? `<span class="stat-red">${m.nPlusOne} N+1</span>` : '',
-      m.httpLoops > 0 ? `<span class="stat-red">${m.httpLoops} HTTP ${m.httpLoops === 1 ? 'loop' : 'loops'}</span>` : '',
-      m.redisLoops > 0 ? `<span class="stat-red">${m.redisLoops} Redis ${m.redisLoops === 1 ? 'loop' : 'loops'}</span>` : '',
-      m.dropped > 0 ? `<span class="stat-red">Dropped ${m.dropped} events</span>` : '',
-    ].filter(Boolean).join('');
     return `<header class="zt-header"><div class="brand-row"><span class="script">${esc(m.script || '')}</span>`
-      + (m.app ? `<span class="php-ver">[${esc(m.app)}]</span>` : '')
-      + `<span class="php-ver">PHP ${esc(m.php || '')}</span></div><div class="stats">${parts}</div></header>`;
+      + (m.app ? `<span class="php-ver">${esc(m.app)}</span>` : '')
+      + `<span class="php-ver">PHP ${esc(m.php || '')}</span></div></header>`;
   }
 
   return { esc, fmtNs, fmtB, fmtSignedB, mount };
