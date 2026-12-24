@@ -533,4 +533,75 @@ final class TuiTest extends TestCase
         $watch->handleKey('a');
         $this->assertNull($watch->appFilter);
     }
+
+    public function testWatchAppPinsImmutableBaselineSnapshotAcrossReplaceDeleteClearAndRepin(): void
+    {
+        $dir = $this->tmpDir().'/watch-pin';
+        mkdir($dir, 0700, true);
+        $fileA = $dir.'/A.ztp';
+        $fileB = $dir.'/B.ztp';
+        $write = static function (string $path, string $label, int $wallNs): void {
+            file_put_contents($path, json_encode([
+                'version' => 1,
+                'meta' => ['label' => $label, 'script' => $label.'.php', 'wall_ns' => $wallNs, 'peak_mem_bytes' => 1_000_000],
+            ], \JSON_THROW_ON_ERROR));
+        };
+        $write($fileA, 'A', 1_000_000);
+        $write($fileB, 'B', 6_000_000);
+
+        $watch = new WatchApp(self::dummyDriver(), $dir, 'watch', $dir, '');
+        $this->assertSame(2, $watch->pollDirectory());
+        // Newest-first by sorted filename: B is index 0, A is index 1
+        $watch->handleKey('down');
+        $this->assertSame('A', $watch->profiles[$watch->cursor]->label);
+
+        // Pin A
+        $this->assertSame('stay', $watch->handleKey('b'));
+        $this->assertNotNull($watch->baseline);
+        $this->assertNotNull($watch->baselineProfile);
+        $this->assertSame('A', $watch->baselineProfile->label);
+        $this->assertSame(1_000_000, $watch->baselineProfile->wallNs);
+
+        // Atomically replace A.ztp on disk with B.ztp's contents: pinned baseline MUST stay A!
+        $tmpReplace = $dir.'/replace.tmp';
+        file_put_contents($tmpReplace, (string) file_get_contents($fileB));
+        rename($tmpReplace, $fileA);
+        $watch->pollDirectory();
+
+        $watch->handleKey('up');
+        $this->assertSame('diff', $watch->handleKey('d'));
+        $base = $watch->resolveBaselineProfile();
+        $sel = $watch->loadFullProfile($watch->profiles[$watch->cursor]);
+        $this->assertNotNull($base);
+        $this->assertNotNull($sel);
+        $this->assertSame('A', $base->label);
+        $this->assertSame(1_000_000, $base->wallNs);
+        $this->assertSame('B', $sel->label);
+        $this->assertSame(6_000_000, $sel->wallNs);
+
+        // Delete A.ztp completely: pinned baseline STILL resolves cleanly to A!
+        unlink($fileA);
+        $baseAfterDelete = $watch->resolveBaselineProfile();
+        $this->assertNotNull($baseAfterDelete);
+        $this->assertSame('A', $baseAfterDelete->label);
+
+        // Trying to repin deleted A must fail gracefully and keep existing pinned baseline
+        $watch->handleKey('down');
+        $this->assertSame('stay', $watch->handleKey('b'));
+        $this->assertStringContainsString('Cannot open profile', (string) $watch->flashMessage);
+        $this->assertSame('A', $watch->baselineProfile->label);
+
+        // Repin on B updates both baseline entry and pinned snapshot
+        $watch->handleKey('up');
+        $this->assertSame('stay', $watch->handleKey('b'));
+        $this->assertSame('B', $watch->baseline->label);
+        $this->assertSame('B', $watch->baselineProfile->label);
+        $this->assertSame(6_000_000, $watch->baselineProfile->wallNs);
+
+        // Clear drops both baseline entry and pinned snapshot
+        $this->assertSame('stay', $watch->handleKey('c'));
+        $this->assertNull($watch->baseline);
+        $this->assertNull($watch->baselineProfile);
+        $this->assertNull($watch->resolveBaselineProfile());
+    }
 }

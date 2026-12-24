@@ -272,6 +272,18 @@ final class InteractiveUxTest extends TestCase
         $scripts = Application::discoverPhpScripts($dir);
         $this->assertSame(['artisan', 'report.php'], $scripts);
 
+        // Composer package repo: composer.json bin entries + PHP test runners (non-PHP bins excluded)
+        $pkgDir = $this->tmpDir().'/pkg';
+        mkdir($pkgDir.'/bin', 0700, true);
+        mkdir($pkgDir.'/vendor/bin', 0700, true);
+        file_put_contents($pkgDir.'/composer.json', json_encode([
+            'bin' => ['bin/my-tool', 'bin/shell-only', '../escape.php'],
+        ], \JSON_THROW_ON_ERROR));
+        file_put_contents($pkgDir.'/bin/my-tool', "#!/usr/bin/env php\n<?php echo 1;\n");
+        file_put_contents($pkgDir.'/bin/shell-only', "#!/bin/sh\necho hi\n");
+        file_put_contents($pkgDir.'/vendor/bin/simple-phpunit', "#!/usr/bin/env php\n<?php\n");
+        $this->assertSame(['bin/my-tool', 'vendor/bin/simple-phpunit'], Application::discoverPhpScripts($pkgDir));
+
         $ztps = Application::discoverZtpFiles($dir);
         $this->assertSame(['profiles/new.ztp', 'old.ztp'], $ztps);
         $this->assertSame(['old.ztp'], Application::discoverZtpFiles($dir, 'profiles/new.ztp'));
@@ -439,5 +451,37 @@ PY;
         $this->assertStringContainsString('[PASS] HTTP calls delta', $out);
         $this->assertSame(['kind' => 'abs', 'value' => 0], ConfigLoader::loadRulesFromCwd(true, $dir)['max_sql_delta']);
         $this->assertNull(ConfigLoader::loadRulesFromCwd(false, $dir));
+
+        // 5. Interactive `zendtop run` retains pre-parsed flags (--all-internals, --internals, --summary, -o)
+        $flagsDir = $this->tmpDir().'/pty-flags';
+        mkdir($flagsDir, 0700, true);
+        file_put_contents($flagsDir.'/report.php', '<?php echo strlen("ok")."\n";');
+
+        [$rcKeep, $outKeep] = self::runShell([
+            'python3', '-c', $py,
+            json_encode([
+                ['report.php', 'a'],
+                ['Summary + save', 'b'],
+                ['Save profile as', "\r"],
+            ]),
+            $flagsDir,
+            PHP_BINARY, self::binPath(), 'run', '--all-internals',
+        ]);
+        $this->assertSame(0, $rcKeep, Ansi::strip($outKeep));
+        $keptMeta = json_decode((string) file_get_contents($flagsDir.'/report.ztp'), true, 512, \JSON_THROW_ON_ERROR)['meta'] ?? [];
+        $this->assertSame('all', $keptMeta['internals_mode'] ?? null);
+
+        $customOut = $flagsDir.'/custom-flag.ztp';
+        [$rcOut, $outOut] = self::runShell([
+            'python3', '-c', $py,
+            json_encode([['report.php', 'a']]),
+            $flagsDir,
+            PHP_BINARY, self::binPath(), 'run', '--summary', '--internals=str_*', '-o', $customOut,
+        ]);
+        $this->assertSame(0, $rcOut, Ansi::strip($outOut));
+        $this->assertFileExists($customOut);
+        $customMeta = json_decode((string) file_get_contents($customOut), true, 512, \JSON_THROW_ON_ERROR)['meta'] ?? [];
+        $this->assertSame('custom', $customMeta['internals_mode'] ?? null);
+        $this->assertSame(['str_*'], $customMeta['extra_internals'] ?? null);
     }
 }
