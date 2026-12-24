@@ -1056,9 +1056,13 @@ PHP);
         $this->assertStringNotContainsString('/src export-ignore', $attrs);
         $this->assertStringNotContainsString('/ext export-ignore', $attrs);
         $this->assertStringNotContainsString('/bin export-ignore', $attrs);
+        $this->assertStringNotContainsString('/llms.txt export-ignore', $attrs);
+        $this->assertStringNotContainsString('/skills export-ignore', $attrs);
 
         $inst = (string) file_get_contents(self::rootDir().'/install.sh');
         $this->assertStringNotContainsString('"${SRC_DIR}/examples"', $inst);
         $this->assertStringContainsString('scripts/build-ext.sh', $inst);
+        $this->assertStringContainsString('llms.txt', $inst);
+        $this->assertStringContainsString('skills', $inst);
     }
 }

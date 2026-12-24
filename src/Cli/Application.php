@@ -33,10 +33,12 @@ final class Application
     public const VERSION = '0.3.0';
 
     // An explicit CLI capture should also work with a worker's php.ini.
-    private const CAPTURE_SETTINGS = ['zendtop.worker=0', 'zendtop.sample_rate=1', 'zendtop.min_wall_ms=0'];
+    protected const CAPTURE_SETTINGS = ['zendtop.worker=0', 'zendtop.sample_rate=1', 'zendtop.min_wall_ms=0'];
+
+    protected ?ExtensionManager $extensions = null;
 
     public function __construct(
-        private readonly string $rootDir,
+        protected readonly string $rootDir,
     ) {}
 
     /** @param list<string> $argv */
@@ -71,7 +73,7 @@ final class Application
     }
 
     /** @param list<string> $args */
-    private function dispatch(string $cmd, array $args, bool $hasCmd): int
+    protected function dispatch(string $cmd, array $args, bool $hasCmd): int
     {
         return match ($cmd) {
             '' => $this->isInteractiveTty() ? $this->cmdInteractiveHome() : $this->cmdHelp(false),
@@ -93,7 +95,7 @@ final class Application
     }
 
     /** @param list<string> $args */
-    private function cmdUnknown(string $cmd, array $args = []): int
+    protected function cmdUnknown(string $cmd, array $args = []): int
     {
         $suggestion = self::suggestCommand($cmd);
         if (null !== $suggestion && $this->isInteractiveTty()) {
@@ -154,7 +156,7 @@ final class Application
     }
 
     /** @param list<string> $args */
-    private function cmdRun(array $args): int
+    protected function cmdRun(array $args): int
     {
         $outPath = null;
         $htmlPath = null;
@@ -395,7 +397,7 @@ final class Application
     }
 
     /** @param list<string> $args */
-    private function cmdServe(array $args): int
+    protected function cmdServe(array $args): int
     {
         $host = '127.0.0.1';
         $port = 8000;
@@ -738,7 +740,7 @@ final class Application
     }
 
     /** @param list<string> $args */
-    private function cmdWatch(array $args): int
+    protected function cmdWatch(array $args): int
     {
         $webEnabled = false;
         $webPort = 0;
@@ -906,7 +908,7 @@ final class Application
         }
     }
 
-    private static function parseWebPort(string $raw): ?int
+    protected static function parseWebPort(string $raw): ?int
     {
         if (!ctype_digit($raw)) {
             return null;
@@ -916,7 +918,7 @@ final class Application
         return ($port >= 1 && $port <= 65535) ? $port : null;
     }
 
-    private static function openBrowserUrl(string $url): void
+    protected static function openBrowserUrl(string $url): void
     {
         if ('1' === trim((string) getenv('ZENDTOP_NO_BROWSER'))) {
             return;
@@ -937,7 +939,7 @@ final class Application
     }
 
     /** @param list<string> $args */
-    private function cmdView(array $args): int
+    protected function cmdView(array $args): int
     {
         $path = null;
         $summaryOnly = false;
@@ -985,7 +987,7 @@ final class Application
     }
 
     /** @param list<string> $args */
-    private function cmdDiff(array $args): int
+    protected function cmdDiff(array $args): int
     {
         $markdown = false;
         $files = [];
@@ -1040,7 +1042,7 @@ final class Application
     }
 
     /** @param list<string> $args */
-    private function cmdCheck(array $args): int
+    protected function cmdCheck(array $args): int
     {
         $files = [];
         $markdown = false;
@@ -1321,7 +1323,7 @@ TEXT;
     }
 
     /** @param list<string> $args */
-    private function cmdHtml(array $args): int
+    protected function cmdHtml(array $args): int
     {
         $in = null;
         $out = null;
@@ -1351,7 +1353,7 @@ TEXT;
         return self::writeHtml(ProfileLoader::loadFile($in), $out) ? 0 : 1;
     }
 
-    private static function writeHtml(Profile $profile, string $out): bool
+    protected static function writeHtml(Profile $profile, string $out): bool
     {
         if (is_file($out) && realpath($out) === realpath($profile->sourcePath)) {
             fwrite(\STDERR, "Choose a different HTML path. {$out} is the profile.\n");
@@ -1370,397 +1372,13 @@ TEXT;
     }
 
     /** @param list<string> $args */
-    private function cmdScale(array $args): int
+    protected function cmdScale(array $args): int
     {
-        $usage = "Usage:\n"
-            ."  zendtop scale 10=n10.ztp 50=n50.ztp 200=n200.ztp [--json] [--no-quadratic] [--max-sql-order=constant]\n"
-            ."  zendtop scale --sizes=10,50,200 [--json] [--no-quadratic] [--max-sql-order=constant] -- php script.php {n}\n";
-
-        $sizes = [];
-        $filePairs = [];
-        $cmdTokens = [];
-        $inCmd = false;
-        $jsonOut = false;
-        $noQuadratic = false;
-        $maxSqlOrder = null;
-        $allInternals = false;
-        $extraInternals = [];
-
-        foreach ($args as $a) {
-            if ($inCmd) {
-                $cmdTokens[] = $a;
-                continue;
-            }
-            if ('--' === $a) {
-                $inCmd = true;
-                continue;
-            }
-            if ('-h' === $a || '--help' === $a) {
-                fwrite(\STDOUT, $usage);
-
-                return 0;
-            }
-            if ('--json' === $a) {
-                $jsonOut = true;
-                continue;
-            }
-            if ('--no-quadratic' === $a) {
-                $noQuadratic = true;
-                continue;
-            }
-            if (str_starts_with($a, '--max-sql-order=')) {
-                $val = strtolower(trim(substr($a, 16)));
-                if (!\in_array($val, ['constant', 'o(1)', 'linear', 'o(n)'], true)) {
-                    fwrite(\STDERR, "Invalid --max-sql-order value: {$val}. Use constant or linear.\n");
-
-                    return 2;
-                }
-                $maxSqlOrder = ('o(1)' === $val || 'constant' === $val) ? 'constant' : 'linear';
-                continue;
-            }
-            if (str_starts_with($a, '--sizes=')) {
-                foreach (explode(',', substr($a, 8)) as $part) {
-                    $part = trim($part);
-                    if ('' === $part || !ctype_digit($part) || (int) $part <= 0) {
-                        fwrite(\STDERR, "Invalid size in --sizes: {$part}\n");
-
-                        return 2;
-                    }
-                    $sizes[] = (int) $part;
-                }
-                continue;
-            }
-            if ('--all-internals' === $a) {
-                $allInternals = true;
-                continue;
-            }
-            if (str_starts_with($a, '--internals=')) {
-                $extraInternals[] = substr($a, 12);
-                continue;
-            }
-            if (str_starts_with($a, '-')) {
-                fwrite(\STDERR, "Unknown option for scale: {$a}\n{$usage}");
-
-                return 2;
-            }
-            if (1 === preg_match('/^(\d+)=(.+)$/', $a, $m)) {
-                $n = (int) $m[1];
-                if ($n <= 0) {
-                    fwrite(\STDERR, "Input size must be positive: {$a}\n");
-
-                    return 2;
-                }
-                $filePairs[] = ['n' => $n, 'path' => $m[2]];
-                continue;
-            }
-            $cmdTokens[] = $a;
-            $inCmd = true;
-        }
-
-        if ([] !== $filePairs && [] !== $cmdTokens) {
-            fwrite(\STDERR, "Pass either N=file.ztp pairs or a command after --, not both.\n{$usage}");
-
-            return 2;
-        }
-
-        $runs = [];
-        $tmpDir = null;
-
-        try {
-            if ([] !== $filePairs) {
-                if (\count($filePairs) < 2) {
-                    fwrite(\STDERR, "Scaling analysis requires at least 2 N=file.ztp inputs.\n{$usage}");
-
-                    return 2;
-                }
-                foreach ($filePairs as $pair) {
-                    if (!is_file($pair['path'])) {
-                        fwrite(\STDERR, "Profile file not found: {$pair['path']}\n");
-
-                        return 2;
-                    }
-                    $runs[] = [
-                        'n' => $pair['n'],
-                        'profile' => ProfileLoader::loadFile($pair['path']),
-                    ];
-                }
-            } elseif ([] !== $cmdTokens) {
-                if ([] === $sizes) {
-                    $sizes = [10, 50, 200];
-                }
-                $sizes = array_values(array_unique($sizes));
-                sort($sizes);
-                if (\count($sizes) < 2) {
-                    fwrite(\STDERR, "Provide at least 2 distinct sizes via --sizes=10,50,200.\n{$usage}");
-
-                    return 2;
-                }
-
-                $needsExtension = !$this->isPreloadedGlobally() || self::hasNoIniFlag($cmdTokens);
-                $extPath = $needsExtension ? $this->ensureExtensionPath() : null;
-                if ($needsExtension && null === $extPath) {
-                    fwrite(\STDERR, "zendtop.so not found. Run `zendtop build` first.\n");
-
-                    return 1;
-                }
-
-                $tmpDir = sys_get_temp_dir().'/zendtop-scale-'.getmypid().'-'.bin2hex(random_bytes(4));
-                if (!@mkdir($tmpDir, 0700, true)) {
-                    fwrite(\STDERR, "Cannot create temporary directory for scale runs.\n");
-
-                    return 1;
-                }
-
-                foreach ($sizes as $n) {
-                    $outFile = $tmpDir."/n-{$n}.ztp";
-                    $tokens = array_map(
-                        static fn (string $tok): string => str_replace('{n}', (string) $n, $tok),
-                        $cmdTokens,
-                    );
-                    $profCmd = $this->injectPhpFlags($tokens, $extPath);
-                    $env = getenv();
-                    $env['ZENDTOP_OUT'] = $outFile;
-                    $env['ZENDTOP_N'] = (string) $n;
-                    unset($env['ZENDTOP_OUT_DIR'], $env['ZENDTOP_TRIGGER']);
-                    if ($allInternals) {
-                        $env['ZENDTOP_ALL_INTERNALS'] = '1';
-                    } elseif ([] !== $extraInternals) {
-                        $env['ZENDTOP_INTERNALS'] = implode(',', $extraInternals);
-                    }
-
-                    $proc = proc_open(
-                        $profCmd,
-                        [0 => \STDIN, 1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
-                        $pipes,
-                        getcwd() ?: null,
-                        $env,
-                    );
-                    if (!\is_resource($proc)) {
-                        fwrite(\STDERR, "Failed to launch command for N={$n}.\n");
-
-                        return 1;
-                    }
-                    stream_get_contents($pipes[1]);
-                    $stderr = (string) stream_get_contents($pipes[2]);
-                    fclose($pipes[1]);
-                    fclose($pipes[2]);
-                    $rc = proc_close($proc);
-                    if (0 !== $rc) {
-                        fwrite(\STDERR, "Command failed for N={$n} (exit {$rc}).\n");
-                        if ('' !== trim($stderr)) {
-                            fwrite(\STDERR, trim($stderr)."\n");
-                        }
-
-                        return 1;
-                    }
-                    if (!is_file($outFile)) {
-                        fwrite(\STDERR, "No profile written for N={$n}.\n");
-
-                        return 1;
-                    }
-                    $runs[] = ['n' => $n, 'profile' => ProfileLoader::loadFile($outFile)];
-                }
-            } else {
-                fwrite(\STDERR, $usage);
-
-                return 2;
-            }
-
-            $report = ScalingAnalyzer::analyze($runs);
-        } catch (\Throwable $e) {
-            fwrite(\STDERR, 'zendtop scale error: '.$e->getMessage()."\n");
-
-            return 2;
-        } finally {
-            if (null !== $tmpDir && is_dir($tmpDir)) {
-                foreach (glob($tmpDir.'/*') ?: [] as $f) {
-                    @unlink($f);
-                }
-                @rmdir($tmpDir);
-            }
-        }
-
-        $failures = [];
-        if ($noQuadratic) {
-            foreach (['sql' => 'SQL queries', 'http' => 'HTTP calls', 'redis' => 'Redis calls', 'calls' => 'PHP calls', 'peakMem' => 'Peak RAM'] as $k => $lbl) {
-                $ord = $report['totals'][$k]['order'];
-                if (ScalingAnalyzer::ORDER_QUADRATIC === $ord) {
-                    $failures[] = "{$lbl} scales {$ord}";
-                } elseif (ScalingAnalyzer::ORDER_INCOMPLETE === $ord) {
-                    $failures[] = "{$lbl} capture is incomplete";
-                }
-            }
-            foreach ($report['functionHotspots'] as $fn) {
-                if (ScalingAnalyzer::ORDER_QUADRATIC === $fn['series']['order']) {
-                    $failures[] = "{$fn['name']} ({$fn['metric']}) scales O(N^2)";
-                }
-            }
-            foreach ($report['sqlHotspots'] as $sq) {
-                if (ScalingAnalyzer::ORDER_QUADRATIC === $sq['series']['order']) {
-                    $failures[] = "SQL at {$sq['loc']} scales O(N^2)";
-                }
-            }
-        }
-        if (null !== $maxSqlOrder) {
-            $sqlOrd = $report['totals']['sql']['order'];
-            if (ScalingAnalyzer::ORDER_INCOMPLETE === $sqlOrd) {
-                $failures[] = 'SQL capture is incomplete';
-            } elseif ('constant' === $maxSqlOrder && ScalingAnalyzer::ORDER_CONSTANT !== $sqlOrd && ScalingAnalyzer::ORDER_SUBLINEAR !== $sqlOrd) {
-                $failures[] = "SQL queries scale {$sqlOrd} (limit: O(1))";
-            } elseif ('linear' === $maxSqlOrder && ScalingAnalyzer::ORDER_QUADRATIC === $sqlOrd) {
-                $failures[] = 'SQL queries scale O(N^2) (limit: O(N))';
-            }
-        }
-
-        $report['passed'] = [] === $failures;
-        $report['failures'] = $failures;
-
-        if ($jsonOut) {
-            fwrite(\STDOUT, json_encode($report, \JSON_PRETTY_PRINT | \JSON_UNESCAPED_SLASHES | \JSON_THROW_ON_ERROR)."\n");
-        } else {
-            $this->printScaleReport($report);
-        }
-
-        return [] === $failures ? 0 : 1;
-    }
-
-    /** @param array<string, mixed> $report */
-    private function printScaleReport(array $report): void
-    {
-        $sizes = $report['sizes'];
-        $sizeHeader = implode(', ', $sizes);
-        fwrite(\STDOUT, sprintf("zendtop scale - %s (N = %s)\n", $report['script'], $sizeHeader));
-
-        foreach ($report['warnings'] as $w) {
-            fwrite(\STDOUT, "  [WARN] {$w}\n");
-        }
-
-        $fmtVal = static fn (int $v, string $unit): string => match ($unit) {
-            'bytes' => Format::bytes($v),
-            'ns' => Format::ns($v),
-            default => Format::count($v),
-        };
-        $fmtNote = static function (array $s): string {
-            $parts = [];
-            if (null !== $s['perItem'] && $s['perItem'] > 0) {
-                $parts[] = 'bytes' === $s['unit']
-                    ? '+'.Format::bytes($s['perItem']).'/item'
-                    : sprintf('+%.2f/item', $s['perItem']);
-            }
-            if (null !== $s['projectedAt'] && null !== $s['projectedValue']) {
-                $pv = 'bytes' === $s['unit']
-                    ? Format::bytes($s['projectedValue'])
-                    : Format::count($s['projectedValue']);
-                $parts[] = sprintf('~%s at N=%s', $pv, Format::count($s['projectedAt']));
-            }
-
-            return implode('  ', $parts);
-        };
-
-        $hdr = sprintf('  %-12s', 'Metric');
-        foreach ($sizes as $n) {
-            $hdr .= sprintf(' %11s', 'N='.Format::count($n));
-        }
-        $hdr .= sprintf("  %-10s %s\n", 'Order', 'Rate / Projection');
-        fwrite(\STDOUT, $hdr);
-
-        $rows = [
-            ['SQL queries', $report['totals']['sql']],
-            ['HTTP calls', $report['totals']['http']],
-            ['Redis calls', $report['totals']['redis']],
-            ['Peak RAM', $report['totals']['peakMem']],
-            ['PHP calls', $report['totals']['calls']],
-            ['Wall time', $report['totals']['wallNs']],
-        ];
-        foreach ($rows as [$label, $series]) {
-            if (('HTTP calls' === $label || 'Redis calls' === $label) && 0 === max($series['values'])) {
-                continue;
-            }
-            $line = sprintf('  %-12s', $label);
-            foreach ($series['values'] as $v) {
-                $line .= sprintf(' %11s', $fmtVal($v, $series['unit']));
-            }
-            $ord = 'timing' === $series['order'] ? '(timing)' : $series['order'];
-            $line .= sprintf("  %-10s %s\n", $ord, $fmtNote($series));
-            fwrite(\STDOUT, $line);
-        }
-
-        if ([] !== $report['sqlHotspots']) {
-            fwrite(\STDOUT, "\nGrowing SQL call sites:\n");
-            foreach ($report['sqlHotspots'] as $sq) {
-                $s = $sq['series'];
-                $seq = implode(' -> ', array_map(static fn (int $v): string => Format::count($v), $s['values']));
-                $drv = '' !== $sq['driver'] ? "[{$sq['driver']}] " : '';
-                fwrite(\STDOUT, sprintf(
-                    "  [%-7s] %s  %s  (%s)\n            %s%s\n",
-                    $s['order'],
-                    $seq,
-                    $sq['caller'],
-                    $sq['loc'],
-                    $drv,
-                    Format::truncate($sq['sql'], 92),
-                ));
-            }
-        }
-
-        if ([] !== $report['redisHotspots']) {
-            fwrite(\STDOUT, "\nGrowing Redis call sites:\n");
-            foreach ($report['redisHotspots'] as $rq) {
-                $s = $rq['series'];
-                $seq = implode(' -> ', array_map(static fn (int $v): string => Format::count($v), $s['values']));
-                fwrite(\STDOUT, sprintf(
-                    "  [%-7s] %s  %s  (%s)  %s\n",
-                    $s['order'],
-                    $seq,
-                    $rq['caller'],
-                    $rq['loc'],
-                    $rq['label'],
-                ));
-            }
-        }
-
-        if ([] !== $report['httpHotspots']) {
-            fwrite(\STDOUT, "\nGrowing HTTP call sites:\n");
-            foreach ($report['httpHotspots'] as $hq) {
-                $s = $hq['series'];
-                $seq = implode(' -> ', array_map(static fn (int $v): string => Format::count($v), $s['values']));
-                fwrite(\STDOUT, sprintf(
-                    "  [%-7s] %s  %s  (%s)  %s\n",
-                    $s['order'],
-                    $seq,
-                    $hq['caller'],
-                    $hq['loc'],
-                    $hq['url'],
-                ));
-            }
-        }
-
-        if ([] !== $report['functionHotspots']) {
-            fwrite(\STDOUT, "\nGrowing PHP functions:\n");
-            foreach ($report['functionHotspots'] as $fn) {
-                $s = $fn['series'];
-                $seq = implode(' -> ', array_map(static fn (int $v): string => $fmtVal($v, $s['unit']), $s['values']));
-                fwrite(\STDOUT, sprintf(
-                    "  [%-7s] %-5s %s  %s (%s)\n",
-                    $s['order'],
-                    $fn['metric'],
-                    $seq,
-                    $fn['name'],
-                    $fn['loc'],
-                ));
-            }
-        }
-
-        if ([] !== $report['failures']) {
-            fwrite(\STDOUT, "\nScale gate failed:\n");
-            foreach ($report['failures'] as $fail) {
-                fwrite(\STDOUT, "  [FAIL] {$fail}\n");
-            }
-        }
+        return ScaleCommand::run($this, $args);
     }
 
     /** @param list<string> $args */
-    private function cmdBench(array $args): int
+    protected function cmdBench(array $args): int
     {
         $runs = 5;
         $cmdTokens = [];
@@ -1870,7 +1488,7 @@ TEXT;
         return 0;
     }
 
-    private function cmdBuild(): int
+    protected function cmdBuild(): int
     {
         $script = $this->rootDir.'/scripts/build-ext.sh';
         if (!is_file($script)) {
@@ -1884,7 +1502,7 @@ TEXT;
         return $code;
     }
 
-    private function cmdDoctor(): int
+    protected function cmdDoctor(): int
     {
         $preloaded = $this->isPreloadedGlobally();
         $override = trim((string) getenv('ZENDTOP_EXTENSION'));
@@ -1916,34 +1534,19 @@ TEXT;
         return $extValid ? 0 : 1;
     }
 
-    private function canLoadExtension(string $path): bool
+    protected function canLoadExtension(string $path): bool
     {
-        $nullDev = 'Windows' === \PHP_OS_FAMILY ? 'NUL' : '/dev/null';
-        $proc = @proc_open(
-            [PHP_BINARY, '-n', '-d', self::iniSetting('extension', $path), '-r', 'echo extension_loaded("zendtop") ? "OK" : "NO";'],
-            [0 => ['file', $nullDev, 'r'], 1 => ['pipe', 'w'], 2 => ['file', $nullDev, 'w']],
-            $pipes,
-            getcwd() ?: null,
-            getenv(),
-        );
-        if (!\is_resource($proc)) {
-            return false;
-        }
-        $out = trim((string) stream_get_contents($pipes[1]));
-        fclose($pipes[1]);
-        $code = proc_close($proc);
-
-        return 0 === $code && 'OK' === $out;
+        return $this->extensions()->canLoadExtension($path);
     }
 
-    private function cmdVersion(): int
+    protected function cmdVersion(): int
     {
         fwrite(\STDOUT, 'zendtop '.self::VERSION."\n");
 
         return 0;
     }
 
-    private function cmdHelp(bool $full): int
+    protected function cmdHelp(bool $full): int
     {
         $ver = self::VERSION;
         fwrite(\STDOUT, <<<TEXT
@@ -1989,250 +1592,15 @@ TEXT);
         return 0;
     }
 
+    /**
+     * Print a compact plain-text summary of a captured profile.
+     */
     public function printSummary(Profile $p, ?string $savedPath = null): void
     {
-        fwrite(\STDOUT, sprintf(
-            "zendtop summary - %s (PHP %s)\n",
-            $p->displayScript(),
-            $p->phpVersion,
-        ));
-        $parts = [
-            'Wall: '.Format::ns($p->wallNs),
-        ];
-        if ($p->cpuNs > 0) {
-            $parts[] = 'CPU: '.Format::ns($p->cpuNs);
-        }
-        $parts[] = 'Peak RAM: '.Format::bytes($p->peakMemBytes).('sampled' === $p->peakMemMode ? ' (sampled)' : '');
-        $parts[] = 'Calls: '.Format::count($p->totalCalls);
-        if ($p->totalSql > 0) {
-            $parts[] = sprintf('SQL: %d (%s)', $p->totalSql, Format::ns($p->totalSqlNs));
-        }
-        if ($p->nPlusOneCount() > 0) {
-            $parts[] = 'N+1: '.$p->nPlusOneCount();
-        }
-        if ($p->totalHttp > 0) {
-            $parts[] = sprintf('HTTP: %d (%s)', $p->totalHttp, Format::ns($p->httpWallNs()));
-        }
-        if ($p->totalRedis > 0) {
-            $parts[] = sprintf('Redis: %d (%s)', $p->totalRedis, Format::ns($p->totalRedisNs));
-        }
-        $txHttp = $p->transactionHttpEvents();
-        if ([] !== $txHttp) {
-            $parts[] = sprintf('TX HTTP: %d (%s)', \count($txHttp), Format::ns($p->transactionHttpWallNs()));
-        }
-        if ($p->sessionNs >= 10_000_000) {
-            $parts[] = 'Session: '.Format::ns($p->sessionNs);
-        }
-        if ($p->gcRuns > 0) {
-            $parts[] = sprintf('GC: %d (%s, %s collected)', $p->gcRuns, Format::ns($p->gcNs), Format::count($p->gcCollected));
-        }
-        if ($p->compileCount > 0) {
-            $parts[] = sprintf('Compile: %d (%s)', $p->compileCount, Format::ns($p->compileNs));
-        }
-        if ('' !== $p->app) {
-            $parts[] = 'App: '.$p->app;
-        }
-        if ($p->processes > 1) {
-            $parts[] = 'Procs: '.$p->processes;
-        }
-        fwrite(\STDOUT, '  '.implode(' | ', $parts)."\n");
-        if ($p->sqlDropped || $p->httpDropped || $p->redisDropped || $p->nodesDropped) {
-            $suffix = $p->nodesDropped ? " and {$p->nodesDropped} call nodes" : '';
-            if ($p->redisDropped > 0) {
-                fwrite(\STDOUT, "  Partial capture. Dropped {$p->sqlDropped} SQL, {$p->httpDropped} HTTP, and {$p->redisDropped} Redis events{$suffix}.\n");
-            } else {
-                fwrite(\STDOUT, "  Partial capture. Dropped {$p->sqlDropped} SQL and {$p->httpDropped} HTTP events{$suffix}.\n");
-            }
-        }
-
-        $internalsNote = match ($p->internalsMode) {
-            'all' => 'all',
-            'custom' => 'default + '.implode(', ', $p->extraInternals).' (untracked roll into caller)',
-            default => 'default (untracked roll into caller self time)',
-        };
-        fwrite(\STDOUT, "  Internals: {$internalsNote}\n");
-
-        $shownSql = 0;
-        foreach ($p->sqlGroups() as $g) {
-            $dtorNote = $p->sqlGroupDtorSummary($g);
-            if (SqlGroup::SEVERITY_OK === $g->severity && null === $dtorNote) {
-                continue;
-            }
-            if ($shownSql >= 5) {
-                break;
-            }
-            $shownSql++;
-            $tag = match ($g->severity) {
-                SqlGroup::SEVERITY_N_PLUS_ONE => $g->identicalRaw ? '[DUP!]' : '[N+1 ]',
-                SqlGroup::SEVERITY_SLOW => '[SLOW]',
-                SqlGroup::SEVERITY_DUP => '[DUP ]',
-                default => '[SQL ]',
-            };
-            $sqlLabel = ($g->async ? 'async ' : '').$g->normalizedSql;
-            if ('' !== $g->driver) {
-                $sqlLabel = '['.$g->driver.'] '.$sqlLabel;
-            }
-            fwrite(\STDOUT, sprintf(
-                "  %s %4dx %8s  %-24s  %s\n",
-                $tag,
-                $g->count,
-                Format::ns($g->totalNs),
-                Format::truncate($g->tableLocation(), 24),
-                Format::truncate($sqlLabel, 72),
-            ));
-            if (null !== $dtorNote) {
-                fwrite(\STDOUT, "         └─ {$dtorNote}\n");
-            }
-        }
-
-        $shownHttp = 0;
-        foreach ($p->httpGroups() as $hg) {
-            if (HttpGroup::SEVERITY_OK === $hg->severity) {
-                continue;
-            }
-            if ($shownHttp >= 3) {
-                break;
-            }
-            $shownHttp++;
-            $tag = HttpGroup::SEVERITY_N_PLUS_ONE === $hg->severity ? '[LOOP]' : '[SLOW]';
-            fwrite(\STDOUT, sprintf(
-                "  %s %4dx %8s  %-24s  %s\n",
-                $tag,
-                $hg->count,
-                Format::ns($hg->wallNs()),
-                Format::truncate($hg->tableLocation(), 24),
-                Format::truncate($hg->normalizedUrl, 72),
-            ));
-        }
-        foreach (\array_slice($p->httpChains(), 0, 2) as $chain) {
-            if ($chain->saveableNs() < 2_000_000) {
-                continue;
-            }
-            fwrite(\STDOUT, sprintf(
-                "  [SEQ ] %4dx %8s  %-24s  longest %s\n",
-                $chain->count,
-                Format::ns($chain->totalNs),
-                Format::truncate($chain->tableLocation(), 24),
-                Format::ns($chain->longestNs),
-            ));
-        }
-
-        $shownRedis = 0;
-        foreach ($p->redisGroups() as $rg) {
-            $dtorNote = $p->redisGroupDtorSummary($rg);
-            if (RedisGroup::SEVERITY_OK === $rg->severity && 'direct' === $rg->mode && null === $dtorNote) {
-                continue;
-            }
-            if ($shownRedis >= 4) {
-                break;
-            }
-            $shownRedis++;
-            $tag = match (true) {
-                RedisGroup::SEVERITY_LOOP === $rg->severity => '[LOOP]',
-                RedisGroup::SEVERITY_FAIL === $rg->severity => '[FAIL]',
-                RedisGroup::SEVERITY_SLOW === $rg->severity => '[SLOW]',
-                'pipeline' === $rg->mode => '[PIPE]',
-                'multi' === $rg->mode => '[MLTI]',
-                default => '[RDS ]',
-            };
-            fwrite(\STDOUT, sprintf(
-                "  %s %4dx %8s  %-24s  %s\n",
-                $tag,
-                $rg->count,
-                Format::ns($rg->totalNs),
-                Format::truncate($rg->tableLocation(), 24),
-                Format::truncate($rg->summaryLabel(), 72),
-            ));
-            if (null !== $dtorNote) {
-                fwrite(\STDOUT, "         └─ {$dtorNote}\n");
-            }
-        }
-
-        foreach ($p->diagnostics() as $diag) {
-            if (Diagnostic::KIND_RETENTION === $diag->kind) {
-                fwrite(\STDOUT, sprintf(
-                    "  [RET ] %8s  %-24s  %s\n",
-                    Format::signedBytes($p->workerRetainedBytes ?? 0),
-                    Format::truncate($diag->title, 24),
-                    $diag->summary,
-                ));
-                break;
-            }
-        }
-        foreach ($p->diagnostics() as $diag) {
-            if (Diagnostic::KIND_TX_HTTP === $diag->kind) {
-                fwrite(\STDOUT, sprintf(
-                    "  [TX  ] %8s  %-24s  %s\n",
-                    $diag->impact,
-                    Format::truncate($diag->shortLocation(), 24),
-                    $diag->summary,
-                ));
-                break;
-            }
-        }
-        foreach ($p->diagnostics() as $diag) {
-            if (Diagnostic::KIND_SESSION === $diag->kind) {
-                fwrite(\STDOUT, sprintf(
-                    "  [SESS] %8s  %-24s  %s\n",
-                    $p->sessionMaxNs > 0 ? 'max '.Format::ns($p->sessionMaxNs) : 'total '.Format::ns($p->sessionNs),
-                    Format::truncate($diag->shortLocation(), 24),
-                    $diag->advice,
-                ));
-                break;
-            }
-        }
-
-        $sortedFuncs = $p->sortedFuncs('self_ns');
-        $hotFuncs = [];
-        foreach ($sortedFuncs as $f) {
-            if ($f->selfNs <= 0) {
-                continue;
-            }
-            if ($f->isEngineSynthetic()
-                || ($f->internal && (
-                    str_starts_with($f->name, 'PDO')
-                    || str_starts_with($f->name, 'mysqli')
-                    || str_starts_with($f->name, 'SQLite3')
-                    || str_starts_with($f->name, 'pg_')
-                    || str_starts_with($f->name, 'curl_')
-                    || str_starts_with($f->name, 'Redis::')
-                    || str_starts_with($f->name, 'RedisCluster::')
-                ))
-            ) {
-                continue;
-            }
-            $hotFuncs[] = $f;
-            if (\count($hotFuncs) >= 3) {
-                break;
-            }
-        }
-        if ([] === $hotFuncs) {
-            foreach (\array_slice($sortedFuncs, 0, 3) as $f) {
-                if ($f->selfNs > 0) {
-                    $hotFuncs[] = $f;
-                }
-            }
-        }
-        $totalTime = $p->totalMetric('time');
-        foreach ($hotFuncs as $f) {
-            fwrite(\STDOUT, sprintf(
-                "  [HOT ] %5s %8s  %-24s  %s (%sx, %s incl, %s)\n",
-                Format::pct($f->selfNs, $totalTime),
-                Format::ns($f->selfNs),
-                Format::truncate($f->shortLocation(), 24),
-                Format::shortName($f->name, 40),
-                Format::count($f->calls),
-                Format::ns($f->inclNs),
-                Format::bytes($f->inclAlloc),
-            ));
-        }
-
-        if (null !== $savedPath && '' !== $savedPath) {
-            fwrite(\STDOUT, "  Profile: {$savedPath}\n");
-        }
+        SummaryPrinter::print($p, $savedPath);
     }
 
-    private function createDriver(): TerminalDriver
+    protected function createDriver(): TerminalDriver
     {
         if (NativeTerminalDriver::isAvailable()) {
             return new NativeTerminalDriver();
@@ -2247,12 +1615,12 @@ TEXT);
         return new PosixTerminalDriver();
     }
 
-    private function isPreloadedGlobally(): bool
+    public function isPreloadedGlobally(): bool
     {
         return \extension_loaded('zendtop') && '1' !== getenv('ZENDTOP_TUI_REEXEC');
     }
 
-    private function isInteractiveTty(): bool
+    protected function isInteractiveTty(): bool
     {
         if ('1' === trim((string) getenv('ZENDTOP_NON_INTERACTIVE'))) {
             return false;
@@ -2262,7 +1630,7 @@ TEXT);
     }
 
     /** @param list<string> $args */
-    private function shouldReexecForNativeTty(string $cmd, array $args): bool
+    protected function shouldReexecForNativeTty(string $cmd, array $args): bool
     {
         if ('1' === trim((string) getenv('ZENDTOP_TUI_REEXEC')) || '1' === trim((string) getenv('ZENDTOP_NO_REEXEC'))) {
             return false;
@@ -2331,7 +1699,7 @@ TEXT);
     }
 
     /** @param list<string> $args */
-    private static function runArgsHaveCommand(array $args): bool
+    protected static function runArgsHaveCommand(array $args): bool
     {
         for ($i = 0, $n = \count($args); $i < $n; $i++) {
             $a = $args[$i];
@@ -2352,7 +1720,7 @@ TEXT);
         return false;
     }
 
-    private function cmdInteractiveHome(): int
+    protected function cmdInteractiveHome(): int
     {
         $cwd = getcwd() ?: '.';
         $docrootHint = is_dir($cwd.'/public') ? 'public/' : basename($cwd);
@@ -2395,7 +1763,7 @@ TEXT);
         };
     }
 
-    private function cmdInteractiveServe(): int
+    protected function cmdInteractiveServe(): int
     {
         $cwd = getcwd() ?: '.';
         $defaultDoc = is_dir($cwd.'/public') ? 'public' : '.';
@@ -2427,7 +1795,7 @@ TEXT);
         return $this->cmdServe(['--port='.$port, '--docroot='.$doc]);
     }
 
-    private function cmdInteractiveWatch(): int
+    protected function cmdInteractiveWatch(): int
     {
         $defaultDir = sys_get_temp_dir().\DIRECTORY_SEPARATOR.'zendtop-watch';
         try {
@@ -2513,7 +1881,7 @@ TEXT);
         return $this->cmdWatch([$dir]);
     }
 
-    private function promptInteractiveMultiProjectWatch(): int
+    protected function promptInteractiveMultiProjectWatch(): int
     {
         $raw = ChoiceMenu::text(
             $this->createDriver(),
@@ -2580,7 +1948,7 @@ TEXT);
     }
 
     /** @return list<string>|null */
-    private function pickInteractiveRunArgs(bool $askOutput = true): ?array
+    protected function pickInteractiveRunArgs(bool $askOutput = true): ?array
     {
         $cwd = getcwd() ?: '.';
         $scripts = self::discoverPhpScripts($cwd);
@@ -2654,7 +2022,7 @@ TEXT);
         return ['--', ...$cmdTokens];
     }
 
-    private function pickInteractiveZtpFile(string $title, ?string $exclude = null): ?string
+    protected function pickInteractiveZtpFile(string $title, ?string $exclude = null): ?string
     {
         $cwd = getcwd() ?: '.';
         $files = self::discoverZtpFiles($cwd, $exclude);
@@ -2692,7 +2060,7 @@ TEXT);
      * @param list<string> $files
      * @return array{rules: array<string, mixed>, markdown: bool, hint: string}|null
      */
-    private function pickInteractiveCheckPreset(array $files): ?array
+    protected function pickInteractiveCheckPreset(array $files): ?array
     {
         $isCompare = 2 === \count($files);
 
@@ -2824,7 +2192,7 @@ TEXT);
         return \array_slice($found, 0, $limit);
     }
 
-    private static function looksLikePhpScript(string $path): bool
+    protected static function looksLikePhpScript(string $path): bool
     {
         if (str_ends_with(strtolower($path), '.php')) {
             return true;
@@ -2932,189 +2300,27 @@ TEXT);
 
     public function resolveExtensionPath(): ?string
     {
-        $override = trim((string) getenv('ZENDTOP_EXTENSION'));
-        if ('' !== $override) {
-            if (is_file($override) && is_readable($override)) {
-                $head = @file_get_contents($override, false, null, 0, 4);
-                if (\is_string($head) && self::looksLikeSharedLibrary($head)) {
-                    return $override;
-                }
-            }
-
-            return null;
-        }
-
-        $extFile = 'Windows' === \PHP_OS_FAMILY ? 'php_zendtop.dll' : 'zendtop.so';
-        $candidates = [
-            $this->rootDir.'/ext/modules/'.$extFile,
-        ];
-
-        $cached = $this->cachedBinaryPath();
-        if (null !== $cached) {
-            $candidates[] = $cached;
-        }
-
-        foreach ($candidates as $c) {
-            if ('' !== $c && is_file($c) && is_readable($c)) {
-                $head = @file_get_contents($c, false, null, 0, 4);
-                if (\is_string($head) && self::looksLikeSharedLibrary($head)) {
-                    return $c;
-                }
-            }
-        }
-
-        return null;
+        return $this->extensions()->resolveExtensionPath();
     }
 
-    private function ensureExtensionPath(): ?string
+    public function ensureExtensionPath(): ?string
     {
-        $existing = $this->resolveExtensionPath();
-        if (null !== $existing || '' !== trim((string) getenv('ZENDTOP_EXTENSION'))) {
-            return $existing;
-        }
-
-        $downloaded = $this->downloadPrebuiltExtension();
-        if (null !== $downloaded) {
-            return $downloaded;
-        }
-
-        if ('Windows' !== \PHP_OS_FAMILY && 0 === $this->cmdBuild()) {
-            return $this->resolveExtensionPath();
-        }
-
-        return null;
-    }
-
-    private function cachedBinaryPath(): ?string
-    {
-        $asset = $this->prebuiltAssetName();
-        if (null === $asset) {
-            return null;
-        }
-        if ('Windows' === \PHP_OS_FAMILY) {
-            $base = getenv('LOCALAPPDATA') ?: getenv('USERPROFILE') ?: sys_get_temp_dir();
-
-            return rtrim($base, '\\/').\DIRECTORY_SEPARATOR.'zendtop'.\DIRECTORY_SEPARATOR.'v'.self::VERSION.'-'.$asset;
-        }
-        $home = getenv('HOME') ?: sys_get_temp_dir();
-
-        return rtrim($home, '/').'/.cache/zendtop/v'.self::VERSION.'-'.$asset;
-    }
-
-    private function prebuiltAssetName(): ?string
-    {
-        if ('Windows' === \PHP_OS_FAMILY) {
-            $arch = \PHP_INT_SIZE === 8 ? 'x64' : null;
-            if (null === $arch) {
-                return null;
-            }
-            $ts = \PHP_ZTS ? 'ts' : 'nts';
-
-            return sprintf('php_zendtop-php%d.%d-win-%s-%s.dll', \PHP_MAJOR_VERSION, \PHP_MINOR_VERSION, $arch, $ts);
-        }
-
-        if (\PHP_ZTS) {
-            return null;
-        }
-        $os = match (\PHP_OS_FAMILY) {
-            'Darwin' => 'darwin',
-            'Linux' => self::isMuslLinux() ? 'linux-musl' : 'linux',
-            default => null,
-        };
-        if (null === $os) {
-            return null;
-        }
-        $machine = strtolower(php_uname('m'));
-        $arch = match (true) {
-            str_contains($machine, 'arm64') || str_contains($machine, 'aarch64') => 'arm64',
-            str_contains($machine, 'x86_64') || str_contains($machine, 'amd64') => 'x86_64',
-            default => null,
-        };
-        if (null === $arch) {
-            return null;
-        }
-
-        return sprintf('zendtop-php%d.%d-%s-%s.so', \PHP_MAJOR_VERSION, \PHP_MINOR_VERSION, $os, $arch);
-    }
-
-    private static function isMuslLinux(): bool
-    {
-        if (is_file('/etc/alpine-release')) {
-            return true;
-        }
-
-        return [] !== (glob('/lib/ld-musl-*.so*') ?: []);
-    }
-
-    private function downloadPrebuiltExtension(): ?string
-    {
-        $asset = $this->prebuiltAssetName();
-        $dest = $this->cachedBinaryPath();
-        if (null === $asset || null === $dest) {
-            return null;
-        }
-
-        $dir = \dirname($dest);
-        if (!is_dir($dir) && !@mkdir($dir, 0755, true) && !is_dir($dir)) {
-            return null;
-        }
-
-        $baseUrl = sprintf('https://github.com/prateekbhujel/zendtop/releases/download/v%s', self::VERSION);
-        $url = $baseUrl.'/'.$asset;
-        fwrite(\STDERR, "Downloading prebuilt {$asset}...\n");
-
-        $bin = self::fetchUrl($url);
-        if (null === $bin || \strlen($bin) < 4096 || !self::looksLikeSharedLibrary($bin)) {
-            return null;
-        }
-
-        $sums = self::fetchUrl($baseUrl.'/SHA256SUMS.txt') ?? self::fetchUrl($baseUrl.'/SHA256SUMS');
-        if (null === $sums || !self::verifyAssetChecksum($bin, $sums, $asset)) {
-            fwrite(\STDERR, "Checksum verification failed for {$asset}; refusing to install unverified binary.\n");
-
-            return null;
-        }
-
-        $tmp = $dest.'.tmp.'.getmypid();
-        if (false === @file_put_contents($tmp, $bin)) {
-            return null;
-        }
-        @chmod($tmp, 0755);
-        if (!@rename($tmp, $dest)) {
-            @unlink($tmp);
-
-            return null;
-        }
-
-        return $dest;
+        return $this->extensions()->ensureExtensionPath();
     }
 
     public static function parseSha256Sums(string $content, string $asset): ?string
     {
-        foreach (preg_split('/\r?\n/', $content) ?: [] as $line) {
-            $line = trim($line);
-            if ('' === $line || str_starts_with($line, '#')) {
-                continue;
-            }
-            if (preg_match('/^([0-9a-fA-F]{64})\s+\*?(.+)$/', $line, $m)) {
-                $name = basename(trim($m[2]));
-                if ($name === $asset) {
-                    return strtolower($m[1]);
-                }
-            }
-        }
-
-        return null;
+        return ExtensionManager::parseSha256Sums($content, $asset);
     }
 
     public static function verifyAssetChecksum(string $bytes, string $sumsContent, string $asset): bool
     {
-        $expected = self::parseSha256Sums($sumsContent, $asset);
-        if (null === $expected) {
-            return false;
-        }
+        return ExtensionManager::verifyAssetChecksum($bytes, $sumsContent, $asset);
+    }
 
-        return hash_equals($expected, hash('sha256', $bytes));
+    protected function extensions(): ExtensionManager
+    {
+        return $this->extensions ??= new ExtensionManager($this->rootDir);
     }
 
     public static function buildServeRouterCode(string $docroot, string $indexFile): string
@@ -3189,7 +2395,7 @@ require \$indexReal;
 PHP;
     }
 
-    private static function saveProfileFile(string $src, string $dest): bool
+    protected static function saveProfileFile(string $src, string $dest): bool
     {
         if (@rename($src, $dest)) {
             return true;
@@ -3219,58 +2425,7 @@ PHP;
         return true;
     }
 
-    private static function fetchUrl(string $url): ?string
-    {
-        if (\filter_var(\ini_get('allow_url_fopen'), \FILTER_VALIDATE_BOOLEAN)) {
-            $ctx = stream_context_create([
-                'http' => [
-                    'timeout' => 20,
-                    'follow_location' => 1,
-                    'user_agent' => 'zendtop/'.self::VERSION,
-                ],
-            ]);
-            $bin = @file_get_contents($url, false, $ctx);
-            if (\is_string($bin) && '' !== $bin) {
-                return $bin;
-            }
-        }
-
-        // Fallback to curl CLI when allow_url_fopen is disabled or TLS streams fail
-        $proc = @proc_open(
-            ['curl', '-fsSL', '--max-time', '25', $url],
-            [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
-            $pipes,
-        );
-        if (!\is_resource($proc)) {
-            return null;
-        }
-        fclose($pipes[0]);
-        $out = stream_get_contents($pipes[1]);
-        fclose($pipes[1]);
-        fclose($pipes[2]);
-        $code = proc_close($proc);
-
-        return 0 === $code && \is_string($out) && '' !== $out ? $out : null;
-    }
-
-    private static function looksLikeSharedLibrary(string $bytes): bool
-    {
-        if ('MZ' === substr($bytes, 0, 2)) {
-            return true;
-        }
-        $magic = substr($bytes, 0, 4);
-
-        return "\x7fELF" === $magic
-            || "\xcf\xfa\xed\xfe" === $magic
-            || "\xfe\xed\xfa\xcf" === $magic
-            || "\xca\xfe\xba\xbe" === $magic;
-    }
-
-    /**
-     * @param list<string> $cmd
-     * @return list<string>
-     */
-    private function injectPhpFlags(array $cmd, ?string $extPath): array
+    public function injectPhpFlags(array $cmd, ?string $extPath): array
     {
         $flags = [];
         if (null !== $extPath) {
@@ -3295,7 +2450,7 @@ PHP;
      * @param list<string> $cmd
      * @return list<string>
      */
-    private function buildRunCommand(array $cmd, ?string $extPath, ?string $outDir, bool $allInternals, string $internalsSpec = ''): array
+    protected function buildRunCommand(array $cmd, ?string $extPath, ?string $outDir, bool $allInternals, string $internalsSpec = ''): array
     {
         $flags = [];
         if (null !== $extPath) {
@@ -3327,7 +2482,7 @@ PHP;
         return $key.'="'.self::sanitizeIniValue($value).'"';
     }
 
-    private static function sanitizeIniValue(string $value): string
+    protected static function sanitizeIniValue(string $value): string
     {
         return str_replace(['"', "\r", "\n", "\0"], '', $value);
     }
@@ -3337,7 +2492,7 @@ PHP;
      * @param list<string> $flags
      * @return list<string>
      */
-    private static function prependPhpFlags(array $cmd, array $flags): array
+    protected static function prependPhpFlags(array $cmd, array $flags): array
     {
         $first = $cmd[0];
         $hasDir = str_contains($first, '/') || str_contains($first, '\\');
@@ -3353,7 +2508,7 @@ PHP;
     }
 
     /** @param list<string> $cmd */
-    private static function hasNoIniFlag(array $cmd): bool
+    public static function hasNoIniFlag(array $cmd): bool
     {
         $start = 0;
         $base = strtolower(basename($cmd[0] ?? ''));
@@ -3377,7 +2532,7 @@ PHP;
         return false;
     }
 
-    private static function removeDirRecursive(string $dir): void
+    protected static function removeDirRecursive(string $dir): void
     {
         if (!is_dir($dir)) {
             return;
@@ -3396,7 +2551,7 @@ PHP;
         @rmdir($dir);
     }
 
-    private function parseTab(string $name): int
+    protected function parseTab(string $name): int
     {
         return match (strtolower($name)) {
             'flame', 'flamegraph', '2' => AppState::TAB_FLAME,
@@ -3411,7 +2566,7 @@ PHP;
      * @param array<string, string> $env
      * @return array{0: int, 1: int}
      */
-    private function timeCommand(array $cmd, array $env): array
+    protected function timeCommand(array $cmd, array $env): array
     {
         $nullDev = 'Windows' === \PHP_OS_FAMILY ? 'NUL' : '/dev/null';
         $t0 = hrtime(true);

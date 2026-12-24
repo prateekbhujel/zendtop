@@ -40,8 +40,8 @@ final class DashboardRenderer
 
         $bodyLines = match ($state->tab) {
             AppState::TAB_FLAME => self::renderFlamegraph($state, $innerCols, $bodyHeight),
-            AppState::TAB_SQL => self::renderIo($state, $innerCols, $bodyHeight),
-            AppState::TAB_DIFF => self::renderDiff($state, $innerCols, $bodyHeight),
+            AppState::TAB_SQL => IoTabRenderer::render($state, $innerCols, $bodyHeight),
+            AppState::TAB_DIFF => DiffTabRenderer::render($state, $innerCols, $bodyHeight),
             default => self::renderOverview($state, $innerCols, $bodyHeight),
         };
 
@@ -77,7 +77,7 @@ final class DashboardRenderer
     /**
      * @return array{0: array<int, list<FlameSpan>>, 1: int, 2: int}
      */
-    private static function computeFlameGeometry(AppState $state, int $innerCols, int $bodyHeight): array
+    protected static function computeFlameGeometry(AppState $state, int $innerCols, int $bodyHeight): array
     {
         $wsH = max(12, $bodyHeight - 2);
         $maxCapTopH = max(7, (int) round($wsH * 0.56));
@@ -114,7 +114,7 @@ final class DashboardRenderer
         return $out;
     }
 
-    private static function renderTopBar(AppState $state, int $cols): string
+    protected static function renderTopBar(AppState $state, int $cols): string
     {
         $bg = Theme::BAR_BG;
         $p = $state->profile;
@@ -175,7 +175,7 @@ final class DashboardRenderer
      * One-line Request Anatomy bar showing proportional time breakdown (PHP, SQL, HTTP, GC, Compile)
      * plus compact core numbers, replacing 4-row KPI cards.
      */
-    private static function renderAnatomyStrip(Profile $p, int $cols): string
+    public static function renderAnatomyStrip(Profile $p, int $cols): string
     {
         $barW = $cols >= 104 ? 16 : 10;
         $bar = self::renderAnatomyBar($p, $barW);
@@ -248,7 +248,7 @@ final class DashboardRenderer
         return Ansi::fitAnsi($line, $cols, Theme::BG);
     }
 
-    private static function renderAnatomyBar(Profile $p, int $width): string
+    protected static function renderAnatomyBar(Profile $p, int $width): string
     {
         $sqlNs = max(0, $p->totalSqlNs);
         $httpNs = $p->httpWallNs();
@@ -317,7 +317,7 @@ final class DashboardRenderer
     }
 
     /** @return list<string> */
-    private static function renderOverview(AppState $state, int $cols, int $height): array
+    protected static function renderOverview(AppState $state, int $cols, int $height): array
     {
         $p = $state->profile;
         $duration = max(1, $p->durationNs());
@@ -498,7 +498,7 @@ final class DashboardRenderer
     }
 
     /** @return list<string> */
-    private static function renderOverviewInspector(
+    protected static function renderOverviewInspector(
         AppState $state,
         ?Diagnostic $diag,
         ?FunctionStat $func,
@@ -658,7 +658,7 @@ final class DashboardRenderer
     }
 
     /** @return list<string> */
-    private static function renderFlamegraph(AppState $state, int $cols, int $height): array
+    protected static function renderFlamegraph(AppState $state, int $cols, int $height): array
     {
         $p = $state->profile;
         $lines = [
@@ -778,7 +778,7 @@ final class DashboardRenderer
     }
 
     /** @return list<string> */
-    private static function renderFlameDetailPanel(AppState $state, ?CallNode $node, int $width, int $height): array
+    protected static function renderFlameDetailPanel(AppState $state, ?CallNode $node, int $width, int $height): array
     {
         if (null === $node) {
             return [Ansi::style(Theme::MUTED, Theme::BG).'No frames.'];
@@ -858,7 +858,7 @@ final class DashboardRenderer
     }
 
     /** @return list<string> */
-    private static function renderFlameSourcePanel(AppState $state, ?CallNode $node, int $width, int $height): array
+    protected static function renderFlameSourcePanel(AppState $state, ?CallNode $node, int $width, int $height): array
     {
         if (null === $node) {
             return [UiBox::sectionHeader('Source', $width)];
@@ -886,579 +886,8 @@ final class DashboardRenderer
         );
     }
 
-    /** @return list<string> */
-    private static function renderIo(AppState $state, int $cols, int $height): array
-    {
-        $p = $state->profile;
-        $query = strtolower($state->searchQuery);
 
-        /** @var list<array{kind: 'sql', group: SqlGroup}|array{kind: 'http', group: HttpGroup}> $entries */
-        $entries = [];
-        foreach ($p->sqlGroups() as $g) {
-            if ('' !== $query
-                && !str_contains(strtolower($g->normalizedSql), $query)
-                && !str_contains(strtolower($g->driver), $query)
-                && !($g->async && str_contains('async send', $query))
-                && !str_contains(strtolower($g->caller), $query)
-                && !str_contains(strtolower($g->displayCaller()), $query)
-                && !str_contains(strtolower($g->tableLocation()), $query)
-            ) {
-                continue;
-            }
-            $entries[] = ['kind' => 'sql', 'group' => $g];
-        }
-        foreach ($p->httpGroups() as $hg) {
-            if ('' !== $query
-                && !str_contains(strtolower($hg->normalizedUrl), $query)
-                && !str_contains(strtolower($hg->caller), $query)
-                && !str_contains(strtolower($hg->tableLocation()), $query)
-            ) {
-                continue;
-            }
-            $entries[] = ['kind' => 'http', 'group' => $hg];
-        }
-        foreach ($p->redisGroups() as $rg) {
-            if ('' !== $query
-                && !str_contains(strtolower($rg->summaryLabel()), $query)
-                && !str_contains(strtolower($rg->caller), $query)
-                && !str_contains(strtolower($rg->tableLocation()), $query)
-            ) {
-                continue;
-            }
-            $entries[] = ['kind' => 'redis', 'group' => $rg];
-        }
-
-        $lines = [
-            self::renderAnatomyStrip($p, $cols),
-            UiBox::rule($cols),
-        ];
-
-        $wsH = max(12, $height - 2);
-        $topH = max(5, min(13, (int) round($wsH * 0.44), max(5, $wsH - 7)));
-        $bottomH = max(6, $wsH - $topH - 1); // 1 row for horizontal divider
-
-        $count = \count($entries);
-        $listH = max(2, $topH - 2); // 1 header + 1 col header
-        $state->sqlCursor = $count > 0 ? max(0, min($state->sqlCursor, $count - 1)) : 0;
-        $state->sqlScroll = max(0, min($state->sqlScroll, max(0, $count - $listH)));
-        if ($state->sqlCursor < $state->sqlScroll) {
-            $state->sqlScroll = $state->sqlCursor;
-        } elseif ($state->sqlCursor >= $state->sqlScroll + $listH) {
-            $state->sqlScroll = $state->sqlCursor - $listH + 1;
-        }
-
-        $n1 = $p->nPlusOneCount() + $p->httpNPlusOneCount() + $p->redisLoopCount();
-        $rightStatus = Ansi::style($n1 > 0 ? Theme::RED : Theme::GREEN, Theme::BG, $n1 > 0).self::loopLabel($p, $n1);
-
-        $ioParts = [];
-        if ($p->totalSql > 0) {
-            $ioParts[] = sprintf('%d sql (%s)', $p->totalSql, Format::ns($p->totalSqlNs));
-        }
-        if ($p->totalHttp > 0) {
-            $ioParts[] = sprintf('%d http (%s)', $p->totalHttp, Format::ns($p->httpWallNs()));
-        }
-        if ($p->totalRedis > 0) {
-            $ioParts[] = sprintf('%d redis (%s)', $p->totalRedis, Format::ns($p->totalRedisNs));
-        }
-        if (\count($ioParts) > 1) {
-            $headerTitle = 'I/O · '.implode(' · ', $ioParts);
-        } elseif ($p->totalRedis > 0) {
-            $headerTitle = sprintf(
-                'Redis · %d groups · %s calls · %s',
-                \count($p->redisGroups()),
-                Format::count($p->totalRedis),
-                Format::ns($p->totalRedisNs),
-            );
-        } elseif ($p->totalHttp > 0) {
-            $headerTitle = sprintf(
-                'Outgoing HTTP · %d endpoints · %d reqs · %s',
-                \count($p->httpGroups()),
-                $p->totalHttp,
-                Format::ns($p->httpWallNs()),
-            );
-        } else {
-            $headerTitle = sprintf(
-                'SQL Queries · %d unique · %s total · %s',
-                \count($p->sqlGroups()),
-                Format::count($p->totalSql),
-                Format::ns($p->totalSqlNs),
-            );
-        }
-
-        $lines[] = UiBox::sectionHeader($headerTitle, $cols, null, Theme::TEXT_BRIGHT, $rightStatus);
-
-        $showAvg = $cols >= 94;
-        $locW = $showAvg ? min(26, max(18, intdiv($cols, 5))) : min(20, max(15, intdiv($cols, 4)));
-        $fixedW = 2 + 4 + 1 + 6 + 1 + 9 + ($showAvg ? 1 + 9 : 0) + 1 + 6 + 1 + $locW + 1;
-        $stmtW = max(14, $cols - $fixedW);
-        $duration = max(1, $p->durationNs());
-
-        $lines[] = Ansi::style(Theme::SUBTLE, Theme::BG, true)
-            .'  '.Ansi::pad('Flag', 4)
-            .' '.sprintf('%6s', 'Count')
-            .' '.sprintf('%9s', 'Total')
-            .($showAvg ? ' '.sprintf('%9s', 'Avg') : '')
-            .' '.sprintf('%6s', 'Share')
-            .' '.Ansi::pad('Location', $locW)
-            .' '.Ansi::pad(($p->totalHttp > 0 || $p->totalRedis > 0) ? 'Query / Operation' : 'Normalized SQL', $stmtW);
-
-        if (0 === $count) {
-            $lines[] = '  '.Ansi::style(Theme::MUTED, Theme::BG).('' === $query ? 'No SQL, HTTP, or Redis calls captured.' : 'No matches.');
-            for ($i = 1; $i < $listH; $i++) {
-                $lines[] = '';
-            }
-        } else {
-            for ($i = 0; $i < $listH; $i++) {
-                $idx = $state->sqlScroll + $i;
-                if (!isset($entries[$idx])) {
-                    $lines[] = '';
-                    continue;
-                }
-                $entry = $entries[$idx];
-                $sel = ($idx === $state->sqlCursor);
-                $rowBg = $sel ? Theme::SELECT_BG : Theme::BG;
-                $gutter = $sel ? Ansi::style(Theme::BRAND, $rowBg, true).'▌' : Ansi::bgRgb($rowBg).' ';
-                $textColor = $sel ? Theme::TEXT_BRIGHT : Theme::TEXT;
-                $secColor = $sel ? Theme::TEXT : Theme::MUTED;
-
-                if ('sql' === $entry['kind']) {
-                    /** @var SqlGroup $g */
-                    $g = $entry['group'];
-                    [$flag, $flagColor] = match (true) {
-                        SqlGroup::SEVERITY_N_PLUS_ONE === $g->severity && $g->identicalRaw => ['DUP ', Theme::RED],
-                        SqlGroup::SEVERITY_N_PLUS_ONE === $g->severity => ['N+1 ', Theme::RED],
-                        SqlGroup::SEVERITY_SLOW === $g->severity => ['SLOW', Theme::AMBER],
-                        SqlGroup::SEVERITY_DUP === $g->severity => ['DUP ', Theme::PURPLE],
-                        default => ['OK  ', Theme::GREEN],
-                    };
-                    $isHot = SqlGroup::SEVERITY_N_PLUS_ONE === $g->severity;
-                    $locColor = $sel ? Theme::TEXT_BRIGHT : Theme::TEAL;
-                    $cnt = $g->count;
-                    $totNs = $g->totalNs;
-                    $avgNs = $g->avgNs();
-                    $locStr = $g->tableLocation();
-                    $stmtStr = ($g->async ? 'async ' : '').$g->normalizedSql;
-                } elseif ('http' === $entry['kind']) {
-                    /** @var HttpGroup $hg */
-                    $hg = $entry['group'];
-                    [$flag, $flagColor] = match ($hg->severity) {
-                        HttpGroup::SEVERITY_N_PLUS_ONE => ['LOOP', Theme::RED],
-                        HttpGroup::SEVERITY_SLOW => ['SLOW', Theme::AMBER],
-                        default => ['HTTP', Theme::HTTP],
-                    };
-                    $isHot = HttpGroup::SEVERITY_N_PLUS_ONE === $hg->severity;
-                    $locColor = $sel ? Theme::TEXT_BRIGHT : Theme::HTTP;
-                    $cnt = $hg->count;
-                    $totNs = $hg->wallNs();
-                    $avgNs = $hg->avgNs();
-                    $locStr = $hg->tableLocation();
-                    $stmtStr = $hg->normalizedUrl;
-                } else {
-                    /** @var RedisGroup $rg */
-                    $rg = $entry['group'];
-                    [$flag, $flagColor] = match (true) {
-                        RedisGroup::SEVERITY_LOOP === $rg->severity => ['LOOP', Theme::RED],
-                        RedisGroup::SEVERITY_FAIL === $rg->severity => ['FAIL', Theme::RED],
-                        RedisGroup::SEVERITY_SLOW === $rg->severity => ['SLOW', Theme::AMBER],
-                        'pipeline' === $rg->mode => ['PIPE', Theme::GREEN],
-                        'multi' === $rg->mode => ['MLTI', Theme::PURPLE],
-                        default => ['RDS ', Theme::AMBER],
-                    };
-                    $isHot = RedisGroup::SEVERITY_LOOP === $rg->severity || RedisGroup::SEVERITY_FAIL === $rg->severity;
-                    $locColor = $sel ? Theme::TEXT_BRIGHT : Theme::AMBER;
-                    $cnt = $rg->count;
-                    $totNs = $rg->totalNs;
-                    $avgNs = $rg->avgNs();
-                    $locStr = $rg->tableLocation();
-                    $stmtStr = $rg->summaryLabel();
-                }
-
-                $lines[] = $gutter.' '
-                    .Ansi::style($flagColor, $rowBg, true).$flag
-                    .' '.Ansi::style($isHot ? Theme::RED : $textColor, $rowBg, $sel || $isHot).sprintf('%5dx', $cnt)
-                    .' '.Ansi::style($textColor, $rowBg, $sel).sprintf('%9s', Format::ns($totNs))
-                    .($showAvg ? ' '.Ansi::style($secColor, $rowBg).sprintf('%9s', Format::ns($avgNs)) : '')
-                    .' '.Ansi::style($secColor, $rowBg).sprintf('%6s', Format::pct($totNs, $duration))
-                    .' '.Ansi::style($locColor, $rowBg).Ansi::pad(Format::truncate($locStr, $locW), $locW)
-                    .' '.Ansi::style($sel ? Theme::TEXT_BRIGHT : Theme::MUTED, $rowBg).Ansi::pad(Format::truncate($stmtStr, $stmtW), $stmtW);
-            }
-        }
-
-        $lines[] = UiBox::rule($cols);
-
-        $leftW = min($cols - 31, max(40, (int) round(($cols - 3) * 0.55)));
-        $rightW = $cols - 3 - $leftW;
-        $selected = $entries[$state->sqlCursor] ?? null;
-
-        if (null === $selected) {
-            return array_merge($lines, UiBox::vsplit(
-                [UiBox::sectionHeader('Details', $leftW)],
-                $leftW,
-                [UiBox::sectionHeader('Source', $rightW)],
-                $rightW,
-                $bottomH,
-            ));
-        }
-
-        $compactBottom = $bottomH <= 11;
-        if ('sql' === $selected['kind']) {
-            /** @var SqlGroup $g */
-            $g = $selected['group'];
-            $srcFile = $g->sourceFile();
-            $srcLine = $g->sourceLine();
-            $locTag = '' !== $srcFile ? basename($srcFile).($srcLine > 0 ? ':'.$srcLine : '') : $g->displayCaller();
-            $pattern = match (true) {
-                SqlGroup::SEVERITY_N_PLUS_ONE === $g->severity && $g->identicalRaw => sprintf('identical query repeated %dx', $g->count),
-                SqlGroup::SEVERITY_N_PLUS_ONE === $g->severity => sprintf('N+1 loop (%dx from same callsite)', $g->count),
-                SqlGroup::SEVERITY_DUP === $g->severity => sprintf('duplicate (%dx)', $g->count),
-                SqlGroup::SEVERITY_SLOW === $g->severity => 'slow (>10ms)',
-                default => 'ok',
-            };
-
-            $title = '' !== $g->driver ? 'SQL · '.$g->driver : 'SQL Details';
-            if ($g->async) {
-                $title .= ' · async send';
-            }
-            $detailRows = [
-                UiBox::sectionHeader($title, $leftW, Format::truncate($locTag, max(8, $leftW - Format::strLen($title) - 4)), Theme::TEXT_BRIGHT),
-            ];
-            $detailRows = array_merge($detailRows, self::renderMetricGrid([
-                [$g->async ? 'Sends' : 'Executions', Format::count($g->count).'x'],
-                [$g->async ? 'Total send' : 'Total SQL', Format::ns($g->totalNs).' ('.Format::pct($g->totalNs, $duration).')'],
-                [$g->async ? 'Avg send' : 'Avg Query', Format::ns($g->avgNs())],
-                [$g->async ? 'Max send' : 'Max Query', Format::ns($g->maxNs)],
-            ], $leftW, $compactBottom));
-            $detailRows[] = Ansi::style(Theme::MUTED, Theme::BG).'Caller   '
-                .Ansi::style(Theme::TEAL, Theme::BG, true).Format::truncate($g->displayCaller(), max(10, $leftW - 9));
-            $detailRows[] = Ansi::style(Theme::MUTED, Theme::BG).'Pattern  '
-                .Ansi::style(SqlGroup::SEVERITY_N_PLUS_ONE === $g->severity ? Theme::RED : Theme::TEXT, Theme::BG).Format::truncate($pattern, max(10, $leftW - 9));
-            $dtorNote = $p->sqlGroupDtorSummary($g);
-            if (null !== $dtorNote) {
-                $dtorW = max(10, $leftW - 9);
-                $dtorLines = Ansi::wrapText($dtorNote, $dtorW, $compactBottom ? 1 : 2);
-                foreach ($dtorLines as $idx => $dl) {
-                    $prefix = 0 === $idx ? 'Destruct ' : '         ';
-                    $detailRows[] = Ansi::style(Theme::MUTED, Theme::BG).$prefix
-                        .Ansi::style(Theme::AMBER, Theme::BG).Format::truncate($dl, $dtorW);
-                }
-            }
-
-            if (!$compactBottom && \count($detailRows) + 3 <= $bottomH) {
-                $detailRows[] = '';
-            }
-            $sqlBudget = max(1, $bottomH - \count($detailRows) - 1);
-            $detailRows[] = UiBox::sectionHeader('Normalized SQL', $leftW);
-            foreach (Ansi::wrapText($g->normalizedSql, $leftW, $sqlBudget) as $sqlLine) {
-                $detailRows[] = Syntax::sqlLine($sqlLine, Theme::BG);
-            }
-
-            $srcRows = array_merge(
-                [UiBox::sectionHeader('Source', $rightW, $locTag)],
-                self::renderSourceBlock(
-                    $srcFile,
-                    $srcLine,
-                    $rightW,
-                    max(1, $bottomH - 1),
-                    SqlGroup::SEVERITY_N_PLUS_ONE === $g->severity ? Theme::HOT_LINE_BG : Theme::HOT_LINE_AMBER_BG,
-                ),
-            );
-        } elseif ('http' === $selected['kind']) {
-            /** @var HttpGroup $hg */
-            $hg = $selected['group'];
-            $locTag = $hg->tableLocation();
-            $pattern = match ($hg->severity) {
-                HttpGroup::SEVERITY_N_PLUS_ONE => sprintf('HTTP loop (%dx)', $hg->count),
-                HttpGroup::SEVERITY_SLOW => 'slow HTTP (>100ms)',
-                default => 'ok',
-            };
-
-            $detailRows = [
-                UiBox::sectionHeader('HTTP Details', $leftW, $locTag, Theme::TEXT_BRIGHT),
-            ];
-            $detailRows = array_merge($detailRows, self::renderMetricGrid([
-                ['Requests', Format::count($hg->count).'x'],
-                ['HTTP time', Format::ns($hg->wallNs()).' ('.Format::pct($hg->wallNs(), $duration).')'],
-                ['Avg Req', Format::ns($hg->avgNs())],
-                ['Max Req', Format::ns($hg->maxNs)],
-            ], $leftW, $compactBottom));
-            $detailRows[] = Ansi::style(Theme::MUTED, Theme::BG).'Caller   '
-                .Ansi::style(Theme::HTTP, Theme::BG, true).Format::truncate($hg->displayCaller(), max(10, $leftW - 9));
-            $detailRows[] = Ansi::style(Theme::MUTED, Theme::BG).'Pattern  '
-                .Ansi::style(HttpGroup::SEVERITY_N_PLUS_ONE === $hg->severity ? Theme::RED : Theme::TEXT, Theme::BG).Format::truncate($pattern, max(10, $leftW - 9));
-
-            if (!$compactBottom && \count($detailRows) + 3 <= $bottomH) {
-                $detailRows[] = '';
-            }
-            $urlBudget = max(1, $bottomH - \count($detailRows) - 1);
-            $detailRows[] = UiBox::sectionHeader('Endpoint', $leftW);
-            foreach (Ansi::wrapText($hg->normalizedUrl, $leftW, $urlBudget) as $uLine) {
-                $detailRows[] = Ansi::style(Theme::HTTP, Theme::BG).$uLine;
-            }
-
-            $srcRows = array_merge(
-                [UiBox::sectionHeader('Source', $rightW, $locTag)],
-                self::renderSourceBlock(
-                    $hg->file,
-                    $hg->line,
-                    $rightW,
-                    max(1, $bottomH - 1),
-                    HttpGroup::SEVERITY_N_PLUS_ONE === $hg->severity ? Theme::HOT_LINE_BG : Theme::HOT_LINE_AMBER_BG,
-                ),
-            );
-        } else {
-            /** @var RedisGroup $rg */
-            $rg = $selected['group'];
-            $locTag = $rg->tableLocation();
-            $pattern = match (true) {
-                RedisGroup::SEVERITY_LOOP === $rg->severity => sprintf('direct Redis loop (%dx)', $rg->count),
-                $rg->discarded => 'discarded batch',
-                $rg->failed => 'failed execution',
-                RedisGroup::SEVERITY_SLOW === $rg->severity => 'slow Redis (>10ms)',
-                'pipeline' === $rg->mode => 'pipelined batch',
-                'multi' === $rg->mode => 'MULTI/EXEC transaction',
-                default => 'direct command',
-            };
-
-            $title = 'Redis · '.$rg->mode;
-            $detailRows = [
-                UiBox::sectionHeader($title, $leftW, Format::truncate($locTag, max(8, $leftW - Format::strLen($title) - 4)), Theme::TEXT_BRIGHT),
-            ];
-            $detailRows = array_merge($detailRows, self::renderMetricGrid([
-                ['Calls', Format::count($rg->count).'x ('.Format::count($rg->totalCmds).' cmds)'],
-                ['Client', Format::ns($rg->totalNs).' ('.Format::pct($rg->totalNs, $duration).')'],
-                ['Keys', Format::count($rg->totalKeys)],
-                ['Avg / Max', Format::ns($rg->avgNs()).' / '.Format::ns($rg->maxNs)],
-            ], $leftW, $compactBottom));
-            $detailRows[] = Ansi::style(Theme::MUTED, Theme::BG).'Caller   '
-                .Ansi::style(Theme::AMBER, Theme::BG, true).Format::truncate($rg->displayCaller(), max(10, $leftW - 9));
-            $detailRows[] = Ansi::style(Theme::MUTED, Theme::BG).'Pattern  '
-                .Ansi::style(RedisGroup::SEVERITY_LOOP === $rg->severity || RedisGroup::SEVERITY_FAIL === $rg->severity ? Theme::RED : Theme::TEXT, Theme::BG).Format::truncate($pattern, max(10, $leftW - 9));
-            $dtorNote = $p->redisGroupDtorSummary($rg);
-            if (null !== $dtorNote) {
-                $dtorW = max(10, $leftW - 9);
-                $dtorLines = Ansi::wrapText($dtorNote, $dtorW, $compactBottom ? 1 : 2);
-                foreach ($dtorLines as $idx => $dl) {
-                    $prefix = 0 === $idx ? 'Destruct ' : '         ';
-                    $detailRows[] = Ansi::style(Theme::MUTED, Theme::BG).$prefix
-                        .Ansi::style(Theme::AMBER, Theme::BG).Format::truncate($dl, $dtorW);
-                }
-            }
-
-            if (!$compactBottom && \count($detailRows) + 3 <= $bottomH) {
-                $detailRows[] = '';
-            }
-            $opBudget = max(1, $bottomH - \count($detailRows) - 1);
-            $detailRows[] = UiBox::sectionHeader('Operation', $leftW);
-            foreach (Ansi::wrapText($rg->summaryLabel(), $leftW, $opBudget) as $opLine) {
-                $detailRows[] = Ansi::style(Theme::AMBER, Theme::BG).$opLine;
-            }
-
-            $srcRows = array_merge(
-                [UiBox::sectionHeader('Source', $rightW, $locTag)],
-                self::renderSourceBlock(
-                    $rg->file,
-                    $rg->line,
-                    $rightW,
-                    max(1, $bottomH - 1),
-                    RedisGroup::SEVERITY_LOOP === $rg->severity || RedisGroup::SEVERITY_FAIL === $rg->severity ? Theme::HOT_LINE_BG : Theme::HOT_LINE_AMBER_BG,
-                ),
-            );
-        }
-
-        return array_merge($lines, UiBox::vsplit($detailRows, $leftW, $srcRows, $rightW, $bottomH));
-    }
-
-    /** @return list<string> */
-    private static function renderDiff(AppState $state, int $cols, int $height): array
-    {
-        $diff = $state->diff;
-        if (null === $diff) {
-            return [
-                Ansi::style(Theme::MUTED, Theme::BG).'Run `zendtop diff before.ztp after.ztp` to compare.',
-            ];
-        }
-
-        $b = $diff->before;
-        $a = $diff->after;
-        $speedup = $diff->wallSpeedup();
-        $faster = $a->wallNs < $b->wallNs;
-        $bN1 = $b->nPlusOneCount() + $b->httpNPlusOneCount() + $b->redisLoopCount();
-        $aN1 = $a->nPlusOneCount() + $a->httpNPlusOneCount() + $a->redisLoopCount();
-
-        $wallColor = $a->wallNs === $b->wallNs ? Theme::TEXT : ($faster ? Theme::GREEN : Theme::RED);
-        $speedStr = match (true) {
-            $a->wallNs === $b->wallNs => 'unchanged',
-            $b->wallNs <= 0 => 'new',
-            $a->wallNs <= 0 => '-100.0%',
-            default => sprintf('%.2fx %s (%s)', $faster ? $speedup : 1.0 / $speedup, $faster ? 'faster' : 'slower', Format::deltaPct($b->wallNs, $a->wallNs)),
-        };
-        $stripItems = [
-            Ansi::style(Theme::MUTED, Theme::BG).'wall '.Ansi::style($wallColor, Theme::BG, true).Format::ns($b->wallNs).' → '.Format::ns($a->wallNs).' '.$speedStr,
-            Ansi::style(Theme::MUTED, Theme::BG).'loops '.Ansi::style($aN1 <= $bN1 ? Theme::GREEN : Theme::RED, Theme::BG, true)."{$bN1} → {$aN1}",
-            Ansi::style(Theme::MUTED, Theme::BG).'sql '.Ansi::style($a->totalSql <= $b->totalSql ? Theme::GREEN : Theme::RED, Theme::BG, true).self::compactCount($b->totalSql).' → '.self::compactCount($a->totalSql),
-            Ansi::style(Theme::MUTED, Theme::BG).'peak '.Ansi::style($a->peakMemBytes <= $b->peakMemBytes ? Theme::GREEN : Theme::RED, Theme::BG).self::compactBytes($b->peakMemBytes).' → '.self::compactBytes($a->peakMemBytes),
-        ];
-
-        $sep = Ansi::style(Theme::BORDER, Theme::BG).' · ';
-        $strip = '';
-        $used = 0;
-        foreach ($stripItems as $idx => $item) {
-            $len = Ansi::visibleLen($item) + ($idx > 0 ? 3 : 0);
-            if ($used + $len > $cols) {
-                break;
-            }
-            $strip .= ($idx > 0 ? $sep : '').$item;
-            $used += $len;
-        }
-
-        $lines = [
-            Ansi::fitAnsi($strip, $cols, Theme::BG),
-            null === $diff->tracingNote
-                ? UiBox::rule($cols)
-                : Ansi::fitAnsi(Ansi::style(Theme::AMBER, Theme::BG).$diff->tracingNote, $cols, Theme::BG),
-        ];
-
-        // Compact comparison bars
-        $lines[] = UiBox::sectionHeader(
-            sprintf('Before vs After · %s → %s', $b->displayScript(), $a->displayScript()),
-            $cols,
-            null,
-            Theme::TEXT_BRIGHT,
-        );
-
-        $barW = min(34, max(10, intdiv($cols - 48, 2)));
-        $metrics = [
-            ['Wall Time', $b->wallNs, $a->wallNs, Format::ns($b->wallNs), Format::ns($a->wallNs)],
-            ['Peak Memory', $b->peakMemBytes, $a->peakMemBytes, Format::bytes($b->peakMemBytes), Format::bytes($a->peakMemBytes)],
-            ['Calls', $b->totalCalls, $a->totalCalls, Format::count($b->totalCalls), Format::count($a->totalCalls)],
-        ];
-        if ($b->totalSql > 0 || $a->totalSql > 0) {
-            $metrics[] = ['SQL Queries', $b->totalSql, $a->totalSql, Format::count($b->totalSql), Format::count($a->totalSql)];
-            $metrics[] = ['SQL Time', $b->totalSqlNs, $a->totalSqlNs, Format::ns($b->totalSqlNs), Format::ns($a->totalSqlNs)];
-        }
-        if ($b->gcRuns > 0 || $a->gcRuns > 0) {
-            $metrics[] = ['GC Runs', $b->gcRuns, $a->gcRuns, Format::count($b->gcRuns), Format::count($a->gcRuns)];
-            $metrics[] = ['GC Time', $b->gcNs, $a->gcNs, Format::ns($b->gcNs), Format::ns($a->gcNs)];
-        }
-        if ($b->totalHttp > 0 || $a->totalHttp > 0) {
-            $metrics[] = ['HTTP Calls', $b->totalHttp, $a->totalHttp, Format::count($b->totalHttp), Format::count($a->totalHttp)];
-            $metrics[] = ['HTTP Time', $b->httpWallNs(), $a->httpWallNs(), Format::ns($b->httpWallNs()), Format::ns($a->httpWallNs())];
-        }
-        if ($b->totalRedis > 0 || $a->totalRedis > 0) {
-            $metrics[] = ['Redis Calls', $b->totalRedis, $a->totalRedis, Format::count($b->totalRedis), Format::count($a->totalRedis)];
-            $metrics[] = ['Redis Time', $b->totalRedisNs, $a->totalRedisNs, Format::ns($b->totalRedisNs), Format::ns($a->totalRedisNs)];
-        }
-
-        foreach ($metrics as [$label, $bv, $av, $bStr, $aStr]) {
-            $maxV = max(1, $bv, $av);
-            $comparable = 'Calls' !== $label || null === $diff->tracingNote;
-            $color = $comparable ? ($av <= $bv ? Theme::GREEN : Theme::RED) : Theme::MUTED;
-            $delta = $comparable ? Format::deltaPct($bv, $av) : 'n/a';
-
-            $lines[] = Ansi::style(Theme::MUTED, Theme::BG).Ansi::pad($label, 13)
-                .Ansi::style(Theme::TEXT, Theme::BG).sprintf('%9s ', $bStr)
-                .Ansi::slimBar($bv / $maxV, $barW, Theme::SUBTLE, Theme::BG).'  '
-                .Ansi::style(Theme::TEXT_BRIGHT, Theme::BG).sprintf('%9s ', $aStr)
-                .Ansi::slimBar($av / $maxV, $barW, $color, Theme::BG).' '
-                .Ansi::style($color, Theme::BG, true).sprintf('%8s', $delta);
-        }
-
-        $lines[] = UiBox::rule($cols);
-
-        $query = strtolower($state->searchQuery);
-        $changes = $diff->workChanges;
-        if ('' !== $query) {
-            $changes = array_values(array_filter($changes, static fn (array $change): bool => str_contains(strtolower($change['label']), $query)));
-        }
-        $visible = min(3, \count($changes), max(0, $height - \count($lines) - 4));
-        for ($i = 0; $i < $visible; $i++) {
-            $change = $changes[$i];
-            $more = $i === $visible - 1 && \count($changes) > $visible ? '  +'.(\count($changes) - $visible).' more' : '';
-            $calls = Format::count($change['before']).' → '.Format::count($change['after']);
-            $labelW = min(36, $cols - 15 - Format::strLen($calls.$more));
-            $lines[] = Ansi::style(Theme::MUTED, Theme::BG).Ansi::pad(0 === $i ? 'Changed calls' : '', 15)
-                .Ansi::style(Theme::TEXT_BRIGHT, Theme::BG).Ansi::pad(Format::truncate($change['label'], $labelW - 1), $labelW)
-                .Ansi::style(Theme::BRAND, Theme::BG, true).$calls
-                .Ansi::style(Theme::MUTED, Theme::BG).$more;
-        }
-
-        // Function deltas table
-        $tableH = max(4, $height - \count($lines));
-        $listH = max(2, $tableH - 2);
-
-        $fns = $diff->functions;
-        if ('' !== $query) {
-            $fns = array_values(array_filter(
-                $fns,
-                static fn ($fn): bool => str_contains(strtolower($fn->name), $query),
-            ));
-        }
-
-        $count = \count($fns);
-        $state->diffCursor = $count > 0 ? max(0, min($state->diffCursor, $count - 1)) : 0;
-        $state->diffScroll = max(0, min($state->diffScroll, max(0, $count - $listH)));
-        if ($state->diffCursor < $state->diffScroll) {
-            $state->diffScroll = $state->diffCursor;
-        } elseif ($state->diffCursor >= $state->diffScroll + $listH) {
-            $state->diffScroll = $state->diffCursor - $listH + 1;
-        }
-
-        $lines[] = UiBox::sectionHeader(
-            'Function Deltas (by |Self Δ|)',
-            $cols,
-            sprintf('%d functions', $count),
-            Theme::TEXT_BRIGHT,
-        );
-
-        $compactDiff = $cols < 92;
-        $callsW = 13;
-        $befW = $compactDiff ? 8 : 10;
-        $aftW = $compactDiff ? 8 : 10;
-        $selfW = $compactDiff ? 9 : 11;
-        $allocW = $compactDiff ? 8 : 11;
-        $nameW = max(14, $cols - 2 - $callsW - $befW - $aftW - $selfW - $allocW - 5);
-
-        $lines[] = Ansi::style(Theme::SUBTLE, Theme::BG, true)
-            .'  '.Ansi::pad('Function', $nameW)
-            .' '.sprintf('%'.$callsW.'s', 'Calls')
-            .' '.sprintf('%'.$befW.'s', 'Before')
-            .' '.sprintf('%'.$aftW.'s', 'After')
-            .' '.Ansi::padLeft('Self Δ', $selfW)
-            .' '.Ansi::padLeft('Alloc Δ', $allocW);
-
-        for ($i = 0; $i < $listH; $i++) {
-            $idx = $state->diffScroll + $i;
-            if (!isset($fns[$idx])) {
-                $lines[] = '';
-                continue;
-            }
-            $fn = $fns[$idx];
-            $sel = ($idx === $state->diffCursor);
-            $rowBg = $sel ? Theme::SELECT_BG : Theme::BG;
-            $gutter = $sel ? Ansi::style(Theme::BRAND, $rowBg, true).'▌' : Ansi::bgRgb($rowBg).' ';
-
-            $dNs = $fn->selfDeltaNs();
-            $dAlloc = $fn->allocDelta();
-            $deltaColor = $dNs < -5_000 ? Theme::GREEN : ($dNs > 5_000 ? Theme::RED : ($sel ? Theme::TEXT : Theme::MUTED));
-            $allocColor = $dAlloc < -1024 ? Theme::GREEN : ($dAlloc > 1024 ? Theme::RED : ($sel ? Theme::TEXT : Theme::MUTED));
-            $callsStr = self::compactCount($fn->beforeCalls).'→'.self::compactCount($fn->afterCalls);
-            $allocStr = $compactDiff
-                ? self::compactSignedBytes($dAlloc)
-                : Format::signedBytes($dAlloc);
-
-            $lines[] = $gutter.' '
-                .Ansi::style($sel ? Theme::TEXT_BRIGHT : Theme::TEXT, $rowBg, $sel).Ansi::pad(Format::shortName($fn->name, $nameW), $nameW)
-                .' '.Ansi::style($sel ? Theme::TEXT : Theme::SUBTLE, $rowBg).Ansi::padLeft($callsStr, $callsW)
-                .' '.Ansi::style($sel ? Theme::TEXT : Theme::MUTED, $rowBg).sprintf('%'.$befW.'s', Format::ns($fn->beforeSelfNs))
-                .' '.Ansi::style($sel ? Theme::TEXT_BRIGHT : Theme::TEXT, $rowBg).sprintf('%'.$aftW.'s', Format::ns($fn->afterSelfNs))
-                .' '.Ansi::style($deltaColor, $rowBg, $sel || abs($dNs) >= 500_000).sprintf('%'.$selfW.'s', ($dNs > 0 ? '+' : '').Format::ns($dNs))
-                .' '.Ansi::style($allocColor, $rowBg).sprintf('%'.$allocW.'s', $allocStr);
-        }
-
-        return $lines;
-    }
-
-    private static function renderFooter(AppState $state, int $cols): string
+    protected static function renderFooter(AppState $state, int $cols): string
     {
         $bg = Theme::BAR_BG;
 
@@ -1562,7 +991,7 @@ final class DashboardRenderer
      * @param list<array{0: string, 1: string}> $pairs
      * @return list<string>
      */
-    private static function renderMetricGrid(array $pairs, int $width, bool $compactRows = false): array
+    public static function renderMetricGrid(array $pairs, int $width, bool $compactRows = false): array
     {
         $rows = [];
         if ($width < 46) {
@@ -1633,7 +1062,7 @@ final class DashboardRenderer
      * @param array{0: int, 1: int, 2: int} $highlightBg
      * @return list<string>
      */
-    private static function renderSourceBlock(string $file, int $line, int $width, int $maxRows, array $highlightBg): array
+    public static function renderSourceBlock(string $file, int $line, int $width, int $maxRows, array $highlightBg): array
     {
         $maxRows = max(1, $maxRows);
         $before = $maxRows <= 1 ? 0 : max(1, intdiv($maxRows - 1, 2));
@@ -1664,7 +1093,7 @@ final class DashboardRenderer
         return $rows;
     }
 
-    private static function renderScaleRuler(int $width): string
+    protected static function renderScaleRuler(int $width): string
     {
         $marks = [0 => '0%', 25 => '25%', 50 => '50%', 75 => '75%', 100 => '100%'];
         $buf = array_fill(0, max(10, $width), '─');
@@ -1681,7 +1110,7 @@ final class DashboardRenderer
         return Ansi::style(Theme::SUBTLE, Theme::BG).implode('', $buf);
     }
 
-    private static function renderFlameLegend(bool $isMem, int $width): string
+    protected static function renderFlameLegend(bool $isMem, int $width): string
     {
         $items = $isMem
             ? [
@@ -1710,7 +1139,7 @@ final class DashboardRenderer
     }
 
     /** @return array{0: int, 1: int, 2: int} */
-    private static function diagColor(string $kind): array
+    protected static function diagColor(string $kind): array
     {
         return match ($kind) {
             Diagnostic::KIND_N_PLUS_ONE, Diagnostic::KIND_SQL_DUP, Diagnostic::KIND_TX_HTTP => Theme::RED,
@@ -1722,7 +1151,7 @@ final class DashboardRenderer
         };
     }
 
-    private static function funcSortMetric(FunctionStat $f, string $sortBy): int
+    protected static function funcSortMetric(FunctionStat $f, string $sortBy): int
     {
         return match ($sortBy) {
             'incl_ns' => $f->inclNs,
@@ -1734,7 +1163,7 @@ final class DashboardRenderer
         };
     }
 
-    private static function tableSymbol(string $name, int $max): string
+    protected static function tableSymbol(string $name, int $max): string
     {
         $clean = Format::cleanFuncName($name);
         if (str_contains($clean, '\\') && !str_contains($clean, '://') && !str_contains($clean, ' ')) {
@@ -1756,7 +1185,7 @@ final class DashboardRenderer
         return Format::shortName($clean, $max);
     }
 
-    private static function compactCount(int $n): string
+    public static function compactCount(int $n): string
     {
         if ($n >= 999_950_000) {
             return sprintf('%.1fB', $n / 1_000_000_000);
@@ -1771,12 +1200,12 @@ final class DashboardRenderer
         return (string) $n;
     }
 
-    private static function loopLabel(Profile $p, int $count): string
+    public static function loopLabel(Profile $p, int $count): string
     {
         return $count.' '.(($p->totalHttp > 0 || $p->totalRedis > 0) ? (1 === $count ? 'loop' : 'loops') : 'N+1');
     }
 
-    private static function compactBytes(int $b): string
+    public static function compactBytes(int $b): string
     {
         $abs = abs($b);
         $sign = $b < 0 ? '-' : '';
@@ -1793,7 +1222,7 @@ final class DashboardRenderer
         return $sign.$abs.'B';
     }
 
-    private static function compactSignedBytes(int $b): string
+    public static function compactSignedBytes(int $b): string
     {
         if (0 === $b) {
             return '0B';

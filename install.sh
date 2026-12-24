@@ -44,10 +44,12 @@ fi
 tar -xzf "${TMP_DIR}/zendtop.tar.gz" -C "${TMP_DIR}"
 SRC_DIR="$(find "${TMP_DIR}" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
 
-rm -rf "${INSTALL_DIR}/bin" "${INSTALL_DIR}/src" "${INSTALL_DIR}/ext" "${INSTALL_DIR}/scripts" "${INSTALL_DIR}/examples"
+rm -rf "${INSTALL_DIR}/bin" "${INSTALL_DIR}/src" "${INSTALL_DIR}/ext" "${INSTALL_DIR}/scripts" "${INSTALL_DIR}/examples" "${INSTALL_DIR}/skills" "${INSTALL_DIR}/llms.txt"
 mkdir -p "${INSTALL_DIR}/scripts"
 cp -R "${SRC_DIR}/bin" "${SRC_DIR}/src" "${SRC_DIR}/ext" "${INSTALL_DIR}/"
 cp "${SRC_DIR}/scripts/build-ext.sh" "${INSTALL_DIR}/scripts/build-ext.sh"
+[ -d "${SRC_DIR}/skills" ] && cp -R "${SRC_DIR}/skills" "${INSTALL_DIR}/"
+[ -f "${SRC_DIR}/llms.txt" ] && cp "${SRC_DIR}/llms.txt" "${INSTALL_DIR}/llms.txt"
 chmod +x "${INSTALL_DIR}/bin/zendtop" "${INSTALL_DIR}/scripts/build-ext.sh"
 
 ln -sf "${INSTALL_DIR}/bin/zendtop" "${BIN_DIR}/zendtop"
