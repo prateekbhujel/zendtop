@@ -501,11 +501,14 @@ final class HtmlFlamegraphExporter
     border-top:1px solid var(--border); border-bottom:1px solid var(--border);
   }
   .nav-pill {
-    background:transparent; color:var(--fg); border:0; border-radius:0;
-    padding:10px 0; font:600 13px/1.3 var(--font-sans);
+    background:transparent; color:var(--muted); border:0; border-radius:0;
+    padding:10px 2px; font:600 13px/1.3 var(--font-sans);
   }
   .nav-pill .nav-count { color:var(--muted); font:11px var(--font-mono); margin-left:5px; }
-  .nav-pill:hover, .nav-pill:focus-visible { color:var(--copper); box-shadow:inset 0 -2px var(--copper); }
+  .nav-pill:hover, .nav-pill:focus-visible { color:var(--fg-bright); }
+  .nav-pill.is-active { color:var(--copper); box-shadow:inset 0 -2px var(--copper); }
+  .nav-pill.is-active .nav-count { color:var(--copper); }
+  .zt-tab-panel > .section-title:first-child { margin-top:4px; }
   .toolbar {
     display:flex; flex-wrap:wrap; gap:8px; align-items:center;
     padding:12px 14px; background:var(--panel); border:1px solid var(--border);
@@ -790,7 +793,8 @@ window.ZendTopReport = (function () {
       + kpiHtml
       + `<div class="anatomy zt-anatomy"></div>`
       + navHtml
-      + `<div class="zt-diff-wrap"></div>`
+      + `<div class="zt-tab-panel zt-diff-wrap" data-tab="diff" role="tabpanel" hidden></div>`
+      + `<div class="zt-tab-panel zt-flame-panel" data-tab="flame" role="tabpanel" hidden>`
       + `<div class="findings-bar zt-findings" aria-label="Top findings"></div>`
       + `<div class="toolbar">`
       + `<span class="btn-seg">`
@@ -811,17 +815,55 @@ window.ZendTopReport = (function () {
       + `<div class="crumbs zt-crumbs" aria-label="Call path"></div>`
       + `<div class="zt-chart"></div>`
       + `<div class="zt-details" aria-live="polite">Select a frame to zoom in.</div>`
-      + `<div class="zt-io-wrap"></div>`
-      + `<div class="zt-classes-wrap"></div>`
-      + `<div class="zt-waterfall-wrap"></div>`;
+      + `</div>`
+      + `<div class="zt-tab-panel zt-io-wrap" data-tab="io" role="tabpanel" hidden></div>`
+      + `<div class="zt-tab-panel zt-classes-wrap" data-tab="classes" role="tabpanel" hidden></div>`
+      + `<div class="zt-tab-panel zt-waterfall-wrap" data-tab="waterfall" role="tabpanel" hidden></div>`;
 
-    container.querySelectorAll('.nav-pill').forEach(pill => {
-      pill.addEventListener('click', () => {
-        const target = container.querySelector(pill.dataset.target);
-        if (!target) return;
-        target.tabIndex = -1;
-        target.focus({ preventScroll: true });
-        target.scrollIntoView({ block: 'start' });
+    const tabButtons = Array.from(container.querySelectorAll('.nav-pill'));
+    const tabPanels = Array.from(container.querySelectorAll('.zt-tab-panel'));
+    let activeTab = data.diff ? 'diff' : 'flame';
+    let lastWidth = 0;
+
+    function setActiveTab(tabId, focusTab = false) {
+      if (!tabButtons.some(b => b.dataset.tab === tabId)) {
+        tabId = tabButtons[0] ? tabButtons[0].dataset.tab : 'flame';
+      }
+      activeTab = tabId;
+      tabButtons.forEach(btn => {
+        const isAct = btn.dataset.tab === tabId;
+        btn.classList.toggle('is-active', isAct);
+        btn.setAttribute('aria-selected', isAct ? 'true' : 'false');
+        btn.tabIndex = isAct ? 0 : -1;
+        if (isAct && focusTab) btn.focus({ preventScroll: true });
+      });
+      tabPanels.forEach(panel => {
+        panel.hidden = panel.dataset.tab !== tabId;
+      });
+      if (tabId === 'flame') {
+        lastWidth = chartEl.clientWidth;
+        renderChart();
+      }
+    }
+
+    tabButtons.forEach((pill, idx) => {
+      pill.addEventListener('click', () => setActiveTab(pill.dataset.tab, false));
+      pill.addEventListener('keydown', e => {
+        if (e.key === 'ArrowRight') {
+          e.preventDefault();
+          const next = tabButtons[(idx + 1) % tabButtons.length];
+          if (next) setActiveTab(next.dataset.tab, true);
+        } else if (e.key === 'ArrowLeft') {
+          e.preventDefault();
+          const prev = tabButtons[(idx - 1 + tabButtons.length) % tabButtons.length];
+          if (prev) setActiveTab(prev.dataset.tab, true);
+        } else if (e.key === 'Home') {
+          e.preventDefault();
+          setActiveTab(tabButtons[0].dataset.tab, true);
+        } else if (e.key === 'End') {
+          e.preventDefault();
+          setActiveTab(tabButtons[tabButtons.length - 1].dataset.tab, true);
+        }
       });
     });
 
@@ -857,6 +899,9 @@ window.ZendTopReport = (function () {
     }
 
     function jumpToCaller(nodeId, loc, caller, contextLabel, focusChart = true) {
+      if (activeTab !== 'flame') {
+        setActiveTab('flame', false);
+      }
       if (nodeId !== null && nodeId !== undefined && byId.has(nodeId)) {
         const path = buildPathToNode(nodeId);
         zoomStack = path;
@@ -1034,6 +1079,7 @@ window.ZendTopReport = (function () {
     }
 
     function renderChart(focusNodeId = null) {
+      if (activeTab !== 'flame') return;
       const focused = chartEl.contains(document.activeElement) ? document.activeElement.dataset.nodeId : undefined;
       renderCrumbs();
       btnTime.setAttribute('aria-pressed', mode === 'time');
@@ -1529,9 +1575,8 @@ window.ZendTopReport = (function () {
       });
     }
 
-    let lastWidth = chartEl.clientWidth;
     const onResize = () => {
-      if (chartEl.clientWidth === lastWidth) return;
+      if (activeTab !== 'flame' || chartEl.clientWidth === lastWidth) return;
       lastWidth = chartEl.clientWidth;
       renderChart();
     };
@@ -1540,10 +1585,10 @@ window.ZendTopReport = (function () {
     renderDiff();
     renderAnatomy();
     renderFindings();
-    renderChart();
     renderIoTables();
     renderClasses();
     renderWaterfall();
+    setActiveTab(activeTab, false);
 
     return {
       rerender: () => renderChart(),
@@ -1584,14 +1629,14 @@ window.ZendTopReport = (function () {
 
   function buildSectionNav(data) {
     const pills = [];
-    if (data.diff) pills.push({ target: '.zt-diff-wrap', label: 'Comparison' });
-    pills.push({ target: '.toolbar', label: 'Flamegraph' });
+    if (data.diff) pills.push({ tab: 'diff', label: 'Comparison' });
+    pills.push({ tab: 'flame', label: 'Flamegraph' });
     const ioCount = (data.sql || []).length + (data.http || []).length + (data.redis || []).length;
-    if (ioCount > 0) pills.push({ target: '.zt-io-wrap', label: 'I/O', count: ioCount });
-    if ((data.classes || []).length > 0) pills.push({ target: '.zt-classes-wrap', label: 'Classes', count: data.classes.length });
-    if ((data.timeline || []).length > 0) pills.push({ target: '.zt-waterfall-wrap', label: 'Waterfall', count: data.meta.timelineTotal });
-    return `<nav class="section-nav" aria-label="Jump to section">`
-      + pills.map(p => `<button type="button" class="nav-pill" data-target="${p.target}">${esc(p.label)}${p.count ? `<span class="nav-count">${p.count}</span>` : ''}</button>`).join('')
+    if (ioCount > 0) pills.push({ tab: 'io', label: 'I/O', count: ioCount });
+    if ((data.classes || []).length > 0) pills.push({ tab: 'classes', label: 'Classes', count: data.classes.length });
+    if ((data.timeline || []).length > 0) pills.push({ tab: 'waterfall', label: 'Waterfall', count: data.meta.timelineTotal });
+    return `<nav class="section-nav" role="tablist" aria-label="Report sections">`
+      + pills.map((p, i) => `<button type="button" role="tab" class="nav-pill" data-tab="${p.tab}" aria-selected="${i === 0 ? 'true' : 'false'}" tabindex="${i === 0 ? '0' : '-1'}">${esc(p.label)}${p.count ? `<span class="nav-count">${p.count}</span>` : ''}</button>`).join('')
       + `</nav>`;
   }
 
