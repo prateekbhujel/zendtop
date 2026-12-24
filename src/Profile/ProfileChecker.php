@@ -44,15 +44,17 @@ final class ProfileChecker
             if (null === $profile) {
                 continue;
             }
-            if ($profile->wallNs <= 0 && $profile->peakMemBytes <= 0 && !$profile->nodes && !$profile->sqlEvents && !$profile->httpEvents) {
+            if ($profile->wallNs <= 0 && $profile->peakMemBytes <= 0 && !$profile->nodes && !$profile->sqlEvents && !$profile->httpEvents && !$profile->redisEvents) {
                 throw new \RuntimeException(sprintf('Empty %s profile "%s".', $side, $profile->sourcePath));
             }
-            if ($profile->sqlDropped || $profile->httpDropped || $profile->nodesDropped) {
+            if ($profile->sqlDropped || $profile->httpDropped || $profile->redisDropped || $profile->nodesDropped) {
+                $redisPart = $profile->redisDropped ? sprintf(', %d Redis', $profile->redisDropped) : '';
                 $notes[] = sprintf(
-                    'Partial capture on %s profile: dropped %d SQL, %d HTTP, and %d call nodes.',
+                    'Partial capture on %s profile: dropped %d SQL, %d HTTP%s, and %d call nodes.',
                     $side,
                     $profile->sqlDropped,
                     $profile->httpDropped,
+                    $redisPart,
                     $profile->nodesDropped,
                 );
             }

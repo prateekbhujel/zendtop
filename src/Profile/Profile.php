@@ -16,6 +16,9 @@ final class Profile
     /** @var list<HttpGroup>|null */
     private ?array $httpGroups = null;
 
+    /** @var list<RedisGroup>|null */
+    private ?array $redisGroups = null;
+
     private ?int $httpWallNs = null;
 
     /** @var list<HttpChain>|null */
@@ -27,6 +30,9 @@ final class Profile
     /** @var array<string, string>|null */
     private ?array $sqlGroupDtorNotes = null;
 
+    /** @var array<string, string>|null */
+    private ?array $redisGroupDtorNotes = null;
+
     /**
      * @param array<int, FunctionStat> $funcs
      * @param array<int, CallNode>     $nodes
@@ -35,6 +41,7 @@ final class Profile
      * @param list<string>             $extraInternals
      * @param list<HttpEvent>          $httpEvents
      * @param array<int, WorkerDtorCall> $workerDtorCalls
+     * @param list<RedisEvent>         $redisEvents
      */
     public function __construct(
         public readonly string $sourcePath,
@@ -87,6 +94,11 @@ final class Profile
         public readonly int $workerDtorSkipped = 0,
         public readonly bool $workerDtorPartial = false,
         public readonly array $workerDtorCalls = [],
+        public readonly int $totalRedis = 0,
+        public readonly int $totalRedisNs = 0,
+        public readonly int $redisDropped = 0,
+        public readonly array $redisEvents = [],
+        public readonly bool $redisTracked = false,
     ) {}
 
     public function hasCompleteWorkerDtors(): bool
@@ -95,7 +107,8 @@ final class Profile
             && !$this->workerDtorPartial
             && 1 === $this->processes
             && 0 === $this->nodesDropped
-            && 0 === $this->sqlDropped;
+            && 0 === $this->sqlDropped
+            && 0 === $this->redisDropped;
     }
 
     public function crossCaptureDtorSqlCount(): int
@@ -130,19 +143,26 @@ final class Profile
         return $this->sqlGroupDtorNotes[$key] ?? null;
     }
 
+    public function redisGroupDtorSummary(RedisGroup $group): ?string
+    {
+        if (!$this->hasCompleteWorkerDtors() || [] === $this->workerDtorCalls) {
+            return null;
+        }
+        if (null === $this->redisGroupDtorNotes) {
+            $this->redisGroupDtorNotes = $this->buildRedisGroupDtorNotes();
+        }
+        $key = $group->mode."\0".$group->cmd."\0".$group->ops."\0".($group->discarded ? '1' : '0')."\0".($group->failed ? '1' : '0')."\0".$group->caller."\0".$group->file."\0".$group->line;
+
+        return $this->redisGroupDtorNotes[$key] ?? null;
+    }
+
     /** @return array<string, string> */
-    private function buildSqlGroupDtorNotes(): array
+    private function buildRedisGroupDtorNotes(): array
     {
         /** @var array<string, array{total: int, inDtor: int, funcs: array<string, true>, origins: array<string, int>}> $buckets */
         $buckets = [];
-        /** @var array<string, string> $normCache */
-        $normCache = [];
-
-        foreach ($this->sqlEvents as $ev) {
-            $nk = $ev->driver."\0".$ev->sql;
-            $norm = $normCache[$nk] ??= QueryNormalizer::normalize($ev->sql, $ev->driver);
-            $key = $ev->driver."\0".($ev->async ? '1' : '0')."\0".$norm."\0".$ev->caller."\0".$ev->file."\0".$ev->line;
-
+        foreach ($this->redisEvents as $ev) {
+            $key = $ev->mode."\0".$ev->cmd."\0".$ev->ops."\0".($ev->discarded ? '1' : '0')."\0".($ev->failed ? '1' : '0')."\0".$ev->caller."\0".$ev->file."\0".$ev->line;
             if (!isset($buckets[$key])) {
                 $buckets[$key] = ['total' => 0, 'inDtor' => 0, 'funcs' => [], 'origins' => []];
             }
@@ -163,6 +183,15 @@ final class Profile
             $buckets[$key]['origins'][$originKey] = ($buckets[$key]['origins'][$originKey] ?? 0) + 1;
         }
 
+        return $this->formatDtorBucketNotes($buckets);
+    }
+
+    /**
+     * @param array<string, array{total: int, inDtor: int, funcs: array<string, true>, origins: array<string, int>}> $buckets
+     * @return array<string, string>
+     */
+    private function formatDtorBucketNotes(array $buckets): array
+    {
         $notes = [];
         foreach ($buckets as $key => $b) {
             if (0 === $b['inDtor']) {
@@ -212,6 +241,42 @@ final class Profile
         return $notes;
     }
 
+    /** @return array<string, string> */
+    private function buildSqlGroupDtorNotes(): array
+    {
+        /** @var array<string, array{total: int, inDtor: int, funcs: array<string, true>, origins: array<string, int>}> $buckets */
+        $buckets = [];
+        /** @var array<string, string> $normCache */
+        $normCache = [];
+
+        foreach ($this->sqlEvents as $ev) {
+            $nk = $ev->driver."\0".$ev->sql;
+            $norm = $normCache[$nk] ??= QueryNormalizer::normalize($ev->sql, $ev->driver);
+            $key = $ev->driver."\0".($ev->async ? '1' : '0')."\0".$norm."\0".$ev->caller."\0".$ev->file."\0".$ev->line;
+
+            if (!isset($buckets[$key])) {
+                $buckets[$key] = ['total' => 0, 'inDtor' => 0, 'funcs' => [], 'origins' => []];
+            }
+            $buckets[$key]['total']++;
+            if ($ev->dtorCall <= 0) {
+                continue;
+            }
+            $call = $this->workerDtorCalls[$ev->dtorCall] ?? null;
+            if (null === $call) {
+                continue;
+            }
+            $buckets[$key]['inDtor']++;
+            $fn = isset($this->nodes[$call->nodeId])
+                ? Format::cleanFuncName($this->nodes[$call->nodeId]->func->name)
+                : '__destruct';
+            $buckets[$key]['funcs'][$fn] = true;
+            $originKey = null === $call->firstCtorCapture ? 'none' : (string) $call->firstCtorCapture;
+            $buckets[$key]['origins'][$originKey] = ($buckets[$key]['origins'][$originKey] ?? 0) + 1;
+        }
+
+        return $this->formatDtorBucketNotes($buckets);
+    }
+
     public function totalMetric(string $mode): int
     {
         $sum = 0;
@@ -241,6 +306,27 @@ final class Profile
             $this->httpEvents,
             static fn (HttpEvent $ev): bool => $ev->inPdoTx,
         ));
+    }
+
+    public function transactionDriverLabel(): string
+    {
+        $drivers = [];
+        foreach ($this->transactionHttpEvents() as $ev) {
+            $d = '' !== $ev->txDriver ? $ev->txDriver : 'pdo';
+            $drivers[$d] = true;
+        }
+        if (1 === \count($drivers)) {
+            $only = (string) array_key_first($drivers);
+
+            return match ($only) {
+                'pdo' => 'PDO',
+                'mysqli' => 'mysqli',
+                'pgsql' => 'pgsql',
+                default => 'DB',
+            };
+        }
+
+        return [] === $drivers ? 'PDO' : 'DB';
     }
 
     public function transactionHttpWallNs(): int
@@ -293,6 +379,14 @@ final class Profile
     }
 
     /**
+     * @return list<RedisGroup>
+     */
+    public function redisGroups(): array
+    {
+        return $this->redisGroups ??= RedisGroup::analyze($this->redisEvents);
+    }
+
+    /**
      * @return list<HttpChain>
      */
     public function httpChains(): array
@@ -321,6 +415,18 @@ final class Profile
         $n = 0;
         foreach ($this->httpGroups() as $g) {
             if (HttpGroup::SEVERITY_N_PLUS_ONE === $g->severity) {
+                $n++;
+            }
+        }
+
+        return $n;
+    }
+
+    public function redisLoopCount(): int
+    {
+        $n = 0;
+        foreach ($this->redisGroups() as $g) {
+            if (RedisGroup::SEVERITY_LOOP === $g->severity) {
                 $n++;
             }
         }
@@ -465,11 +571,12 @@ final class Profile
             }
         }
 
-        // 2. Outgoing HTTP calls inside an open PDO transaction
+        // 2. Outgoing HTTP calls inside an open DB transaction
         $txHttp = $this->transactionHttpEvents();
         if ([] !== $txHttp) {
             $txCount = \count($txHttp);
             $txWallNs = $this->transactionHttpWallNs();
+            $txDrvLabel = $this->transactionDriverLabel();
             $hottestTx = $txHttp[0];
             foreach ($txHttp as $ev) {
                 if ($ev->ns > $hottestTx->ns) {
@@ -488,10 +595,10 @@ final class Profile
             $out[] = new Diagnostic(
                 kind: Diagnostic::KIND_TX_HTTP,
                 badge: 'TX',
-                title: sprintf('%d HTTP %s in PDO transaction', $txCount, 1 === $txCount ? 'call' : 'calls'),
+                title: sprintf('%d HTTP %s in %s transaction', $txCount, 1 === $txCount ? 'call' : 'calls', $txDrvLabel),
                 impact: Format::ns($txWallNs),
-                summary: sprintf('%s of external HTTP work while a PDO transaction was open', Format::ns($txWallNs)),
-                advice: sprintf('%s ran %d HTTP %s (%s) inside an open PDO transaction. Move external I/O outside if it does not require the transaction.', $txCaller, $txCount, 1 === $txCount ? 'call' : 'calls', Format::ns($txWallNs)),
+                summary: sprintf('%s of external HTTP work while a %s transaction was open', Format::ns($txWallNs), $txDrvLabel),
+                advice: sprintf('%s ran %d HTTP %s (%s) inside an open %s transaction. Move external I/O outside if it does not require the transaction.', $txCaller, $txCount, 1 === $txCount ? 'call' : 'calls', Format::ns($txWallNs), $txDrvLabel),
                 file: $hottestTx->file,
                 line: $hottestTx->line,
                 metrics: [
@@ -592,6 +699,47 @@ final class Profile
                 funcId: $node?->funcId,
                 httpGroupIndex: $groupIdx,
                 endpoints: $chain->endpoints,
+            );
+            break;
+        }
+
+        // 3c. Redis direct loops, failed/discarded batches, or slow Redis calls
+        foreach ($this->redisGroups() as $idx => $rg) {
+            if (RedisGroup::SEVERITY_OK === $rg->severity) {
+                continue;
+            }
+            $coveredCallers[$rg->caller] = true;
+            $node = $this->resolveEventNode($rg->nodeId, $rg->caller);
+            $isLoop = RedisGroup::SEVERITY_LOOP === $rg->severity;
+            $isFail = RedisGroup::SEVERITY_FAIL === $rg->severity;
+            $out[] = new Diagnostic(
+                kind: Diagnostic::KIND_REDIS,
+                badge: 'RDS',
+                title: $rg->summaryLabel(),
+                impact: sprintf('%dx · %s', $rg->count, Format::ns($rg->totalNs)),
+                summary: match (true) {
+                    $isLoop => sprintf('%dx direct Redis %s (%s of %s)', $rg->count, $rg->cmd, Format::pct($rg->totalNs, $duration), $timeLabel),
+                    $rg->discarded => sprintf('Discarded Redis %s (%d queued %s)', strtoupper($rg->mode), $rg->totalCmds, 1 === $rg->totalCmds ? 'cmd' : 'cmds'),
+                    $isFail => sprintf('Failed Redis %s (%s)', $rg->cmd, Format::ns($rg->totalNs)),
+                    default => sprintf('Slow Redis %s max %s', $rg->cmd, Format::ns($rg->maxNs)),
+                },
+                advice: match (true) {
+                    $isLoop => sprintf('%s called direct Redis %s %dx (%s client time). Consider batching with MGET/MSET or pipeline().', $rg->displayCaller(), $rg->cmd, $rg->count, Format::ns($rg->totalNs)),
+                    $rg->discarded => sprintf('%s queued %d commands and discarded the %s batch.', $rg->displayCaller(), $rg->totalCmds, $rg->mode),
+                    $isFail => sprintf('%s failed Redis %s at %s.', $rg->displayCaller(), $rg->cmd, $rg->tableLocation()),
+                    default => sprintf('Slowest Redis %s took %s at %s.', $rg->cmd, Format::ns($rg->maxNs), $rg->tableLocation()),
+                },
+                file: $rg->file,
+                line: $rg->line,
+                metrics: [
+                    'Calls' => Format::count($rg->count).'x',
+                    'Commands' => Format::count($rg->totalCmds),
+                    'Keys' => Format::count($rg->totalKeys),
+                    'Client time' => Format::ns($rg->totalNs).' ('.Format::pct($rg->totalNs, $duration).')',
+                ],
+                callPath: $this->callPathForNode($node),
+                funcId: $node?->funcId,
+                redisGroupIndex: $idx,
             );
             break;
         }
@@ -736,8 +884,10 @@ final class Profile
             if (str_starts_with($f->name, 'PDO')
                 || str_starts_with($f->name, 'mysqli')
                 || str_starts_with($f->name, 'SQLite3')
-                || str_starts_with($f->name, 'pg_query')
+                || str_starts_with($f->name, 'pg_')
                 || str_starts_with($f->name, 'curl_')
+                || str_starts_with($f->name, 'Redis::')
+                || str_starts_with($f->name, 'RedisCluster::')
                 || ($hasSessionDiag && 'session_start' === $f->name)
                 || isset($coveredCallers[$f->name])
             ) {

@@ -18,6 +18,7 @@ final readonly class HttpEvent
         public int $nodeId = -1,
         public bool $inPdoTx = false,
         public int $dtorCall = 0,
+        public string $txDriver = '',
     ) {}
 
     /** @param list<self> $events */

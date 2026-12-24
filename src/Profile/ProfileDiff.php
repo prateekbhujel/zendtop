@@ -29,8 +29,10 @@ final readonly class ProfileDiff
     private static function workChanges(Profile $before, Profile $after): array
     {
         foreach ([$before, $after] as $profile) {
-            if ($profile->sqlDropped || $profile->httpDropped || $profile->nodesDropped
-                || $profile->totalSql !== \count($profile->sqlEvents) || $profile->totalHttp !== \count($profile->httpEvents)) {
+            if ($profile->sqlDropped || $profile->httpDropped || $profile->redisDropped || $profile->nodesDropped
+                || $profile->totalSql !== \count($profile->sqlEvents)
+                || $profile->totalHttp !== \count($profile->httpEvents)
+                || $profile->totalRedis !== \count($profile->redisEvents)) {
                 return [];
             }
         }
@@ -70,7 +72,25 @@ final readonly class ProfileDiff
             $b = \count($before->transactionHttpEvents());
             $a = \count($after->transactionHttpEvents());
             if ($a !== $b) {
-                array_unshift($changes, ['label' => 'HTTP in PDO transaction', 'before' => $b, 'after' => $a]);
+                $txDrv = self::txLabelForDiff($before, $after);
+                array_unshift($changes, ['label' => "HTTP in {$txDrv} transaction", 'before' => $b, 'after' => $a]);
+            }
+        }
+
+        if ($before->redisTracked && $after->redisTracked) {
+            $rb = self::redisSummary($before);
+            $ra = self::redisSummary($after);
+            foreach ([
+                'directCmds' => 'Redis direct commands',
+                'pipelineBatches' => 'Redis pipeline batches',
+                'pipelineCmds' => 'Redis pipelined commands',
+                'multiBatches' => 'Redis MULTI/EXEC batches',
+                'multiKeyOps' => 'Redis multi-key ops',
+                'failedBatches' => 'Redis failed/discarded batches',
+            ] as $key => $label) {
+                if ($rb[$key] !== $ra[$key]) {
+                    $changes[] = ['label' => $label, 'before' => $rb[$key], 'after' => $ra[$key]];
+                }
             }
         }
 
@@ -83,6 +103,63 @@ final readonly class ProfileDiff
         }
 
         return $changes;
+    }
+
+    private static function txLabelForDiff(Profile $before, Profile $after): string
+    {
+        $drivers = [];
+        foreach ([$before, $after] as $p) {
+            foreach ($p->transactionHttpEvents() as $ev) {
+                $d = '' !== $ev->txDriver ? $ev->txDriver : 'pdo';
+                $drivers[$d] = true;
+            }
+        }
+        if (1 === \count($drivers)) {
+            return match ((string) array_key_first($drivers)) {
+                'pdo' => 'PDO',
+                'mysqli' => 'mysqli',
+                'pgsql' => 'pgsql',
+                default => 'DB',
+            };
+        }
+
+        return [] === $drivers ? 'PDO' : 'DB';
+    }
+
+    /** @return array{directCmds: int, pipelineBatches: int, pipelineCmds: int, multiBatches: int, multiKeyOps: int, failedBatches: int} */
+    private static function redisSummary(Profile $profile): array
+    {
+        $out = [
+            'directCmds' => 0,
+            'pipelineBatches' => 0,
+            'pipelineCmds' => 0,
+            'multiBatches' => 0,
+            'multiKeyOps' => 0,
+            'failedBatches' => 0,
+        ];
+        foreach ($profile->redisEvents as $ev) {
+            if ('pipeline' === $ev->mode) {
+                if ($ev->discarded || $ev->failed) {
+                    $out['failedBatches']++;
+                } else {
+                    $out['pipelineBatches']++;
+                    $out['pipelineCmds'] += $ev->cmds;
+                }
+            } elseif ('multi' === $ev->mode) {
+                if ($ev->discarded || $ev->failed) {
+                    $out['failedBatches']++;
+                } else {
+                    $out['multiBatches']++;
+                }
+            } else {
+                $out['directCmds'] += $ev->cmds;
+                if ($ev->keys > 1) {
+                    $out['multiKeyOps']++;
+                }
+            }
+        }
+
+        return $out;
     }
 
     /** @return array<string, array<string, int>> Observed calls by verb, table and driver, irrespective of values or batch size. */
