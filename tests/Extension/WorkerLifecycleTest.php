@@ -4,9 +4,14 @@ declare(strict_types=1);
 
 namespace ZendTop\Tests\Extension;
 
+use ZendTop\Export\HtmlFlamegraphExporter;
+use ZendTop\Export\MarkdownDiffExporter;
+use ZendTop\Profile\ProfileDiff;
 use ZendTop\Profile\ProfileLoader;
 use ZendTop\Tests\TestCase;
 use ZendTop\Tui\Ansi;
+use ZendTop\Tui\AppState;
+use ZendTop\Tui\DashboardRenderer;
 use ZendTop\Tui\WatchApp;
 use ZendTop\Tui\WatchEntry;
 
@@ -446,5 +451,480 @@ PHP);
         } finally {
             self::terminateProcess($srv);
         }
+    }
+
+    public function testWorkerDestructorAttributionTracksCrossCaptureLifetimeAndEdgeCases(): void
+    {
+        if (!\extension_loaded('pdo_sqlite')) {
+            $this->markTestSkipped('Requires pdo_sqlite');
+        }
+
+        $dir = $this->tmpDir().'/dtor-lifetime';
+        mkdir($dir, 0700, true);
+        $script = $dir.'/lifetime.php';
+        file_put_contents($script, <<<'PHP'
+<?php
+declare(strict_types=1);
+
+function check(bool $ok, string $why): void {
+    if (!$ok) throw new RuntimeException($why);
+}
+function startJob(string $dir): void {
+    check(zendtop_start('same-label', $dir.'/one.ztp'), 'start');
+}
+function stopJob(string $dir): array {
+    $path = zendtop_stop();
+    check((bool) $path, 'stop');
+    $data = json_decode((string) file_get_contents($path), true, 512, JSON_THROW_ON_ERROR);
+    return $data['meta']['worker_dtors'] + ['sql' => $data['sql'], 'nodes_dropped' => $data['meta']['nodes_dropped'] ?? 0];
+}
+function origins(array $wd): array {
+    return array_column($wd['calls'], 'first_ctor');
+}
+function events(array $wd): array {
+    return array_map(static fn (array $row): ?int => $row['dtor_call'] ?? null, $wd['sql']);
+}
+
+class BaseNoDtor {
+    public function __construct() {}
+}
+class SubWithDtor extends BaseNoDtor {
+    public function __destruct() {}
+}
+class ParentDtor {
+    public function __construct() {}
+    public function __destruct() {}
+}
+class ChildReviveAfterParent extends ParentDtor {
+    public function __destruct() {
+        parent::__destruct();
+        global $holdParent;
+        $holdParent = $this;
+    }
+}
+class SameJobRevive {
+    public function __construct() {}
+    public function __destruct() {
+        global $holdSame;
+        $holdSame = $this;
+    }
+}
+class SameJobCycle {
+    public ?self $c = null;
+    public function __construct() {}
+    public function __destruct() {}
+}
+class Marker {
+    public ?self $cycle = null;
+    public function __construct(public string $mode = '') {}
+    public function __destruct() {
+        global $db, $revived, $inner;
+        switch ($this->mode ?? '') {
+            case 'revive':
+                $revived = $this;
+                break;
+            case 'fiber':
+                $db->exec('SELECT 1');
+                Fiber::suspend();
+                $db->exec('SELECT 3');
+                break;
+            case 'outer':
+                $db->exec('SELECT 1');
+                $inner = null;
+                $db->exec('SELECT 3');
+                break;
+            case 'inner':
+                $db->exec('SELECT 2');
+                break;
+        }
+    }
+}
+class FailedStart extends Marker {
+    public function __construct() { throw new LogicException(); }
+}
+class StoppedEarly extends Marker {
+    public function __destruct() { throw new LogicException(); }
+}
+
+$dir = $argv[1];
+$db = new PDO('sqlite::memory:');
+
+if (($argv[2] ?? '') === 'limited') {
+    startJob($dir);
+    $outer = new Marker('outer');
+    $inner = new Marker('inner');
+    unset($outer);
+    $wd = stopJob($dir);
+    check($wd['nodes_dropped'] > 0, 'force partial capture');
+    check($wd['partial'] && events($wd) === [null, null, null], 'partial capture must keep SQL and withhold dtor_call');
+    echo "LIMITED_OK";
+    exit;
+}
+
+// 1. Prewarmed idle object, clone, and constructor replay
+$old = new Marker();
+startJob($dir);
+$source = new Marker();
+$a = stopJob($dir);
+startJob($dir);
+$source->__construct();
+$clone = clone $source;
+unset($old, $clone, $source);
+$b = stopJob($dir);
+check(origins($b) === [null, null, $a['capture']] && $b['live'] === 0, 'idle/clone/constructor replay');
+
+// 2. newInstanceWithoutConstructor + manual __destruct() + later automatic __destruct()
+$ref = new ReflectionClass(Marker::class);
+$x = $ref->newInstanceWithoutConstructor();
+startJob($dir);
+$x->__construct();
+$x->__destruct();
+$weak = WeakReference::create($x);
+$b = stopJob($dir);
+check(origins($b) === [$b['capture']] && $weak->get() !== null, 'direct destructor call');
+startJob($dir);
+unset($x);
+$c = stopJob($dir);
+check(origins($c) === [$b['capture']] && !$weak->get(), 'automatic destructor');
+
+// 3. Cycle GC across captures
+gc_disable();
+startJob($dir);
+$cycle = new Marker();
+$cycle->cycle = $cycle;
+$weak = WeakReference::create($cycle);
+unset($cycle);
+$a = stopJob($dir);
+check($weak->get() !== null, 'cycle must stay alive');
+startJob($dir);
+gc_collect_cycles();
+$b = stopJob($dir);
+gc_enable();
+check(origins($b) === [$a['capture']] && !$weak->get() && !$b['live'], 'cross-capture cycle GC');
+
+// 4. Resurrection across captures + weakref release
+startJob($dir);
+$x = new Marker('revive');
+$weak = WeakReference::create($x);
+$a = stopJob($dir);
+startJob($dir);
+unset($x);
+$b = stopJob($dir);
+check(origins($b) === [$a['capture']] && $weak->get() !== null && $b['live'] === 1, 'resurrection');
+unset($revived);
+check(!$weak->get(), 'weak table must not extend revived object lifetime');
+
+// 5. Nested destructors
+startJob($dir);
+$outer = new Marker('outer');
+$a = stopJob($dir);
+startJob($dir);
+$inner = new Marker('inner');
+unset($outer);
+$b = stopJob($dir);
+check(origins($b) === [$a['capture'], $b['capture']] && events($b) === [1, 2, 1], 'nested destructors');
+
+// 6. Fiber interleaving inside destructor
+if (PHP_VERSION_ID >= 80400) {
+    startJob($dir);
+    $box = [new Marker('fiber')];
+    $a = stopJob($dir);
+    startJob($dir);
+    $fiber = new Fiber(static function () use (&$box) { unset($box[0]); });
+    $fiber->start();
+    $db->exec('SELECT 2');
+    $fiber->resume();
+    $b = stopJob($dir);
+    check(origins($b) === [$a['capture']] && events($b) === [1, null, 1], 'interleaved fiber SQL');
+} else {
+    startJob($dir);
+    $box = [new Marker('inner')];
+    $a = stopJob($dir);
+    startJob($dir);
+    $fiber = new Fiber(static function () use (&$box) { unset($box[0]); });
+    $fiber->start();
+    $db->exec('SELECT 3');
+    $b = stopJob($dir);
+    check(origins($b) === [$a['capture']] && events($b) === [1, null], 'fiber completion');
+}
+
+// 7. Handle reuse after idle release
+startJob($dir);
+$obj = new Marker();
+stopJob($dir);
+unset($obj);
+startJob($dir);
+$next = $ref->newInstanceWithoutConstructor();
+unset($next);
+$b = stopJob($dir);
+check(origins($b) === [null], 'stale handle identity across idle release');
+
+// 8. Discarded capture preserves survivor origin
+startJob($dir);
+$obj = new Marker();
+zendtop_discard();
+startJob($dir);
+unset($obj);
+$b = stopJob($dir);
+check(origins($b) === [$b['capture'] - 1], 'discarded capture');
+
+// 9. Throwing constructor and throwing destructor unwind cleanly
+startJob($dir);
+try { new FailedStart(); } catch (LogicException) {}
+$x = new StoppedEarly();
+try { unset($x); } catch (LogicException) {}
+$db->exec('SELECT 4');
+$wd = stopJob($dir);
+check(!$wd['live'] && events($wd) === [null] && origins($wd) === [$wd['capture']], 'exception unwinding');
+
+// 10. Inherited constructor on base without __destruct(), subclass with __destruct()
+startJob($dir);
+$sub = new SubWithDtor();
+$a = stopJob($dir);
+startJob($dir);
+unset($sub);
+$b = stopJob($dir);
+check(origins($b) === [$a['capture']], 'inherited ctor from BaseNoDtor');
+
+// 11. Same-job resurrection + unset + handle reuse
+$refRev = new ReflectionClass(SameJobRevive::class);
+startJob($dir);
+$sjr = new SameJobRevive();
+unset($sjr);
+unset($holdSame);
+$sjr2 = $refRev->newInstanceWithoutConstructor();
+unset($sjr2);
+$b = stopJob($dir);
+check(origins($b) === [$b['capture'], null], 'same-job resurrection + handle reuse');
+
+// 12. Same-job cycle GC + handle reuse
+$refCyc = new ReflectionClass(SameJobCycle::class);
+startJob($dir);
+$sjc = new SameJobCycle();
+$sjc->c = $sjc;
+unset($sjc);
+gc_collect_cycles();
+$sjc2 = $refCyc->newInstanceWithoutConstructor();
+unset($sjc2);
+$b = stopJob($dir);
+check(origins($b) === [$b['capture'], null] && $b['live'] === 0, 'same-job cycle GC + reuse');
+
+// 13. Child::__destruct() -> parent::__destruct() -> resurrection -> handle reuse
+$refPar = new ReflectionClass(ChildReviveAfterParent::class);
+startJob($dir);
+$cp = new ChildReviveAfterParent();
+unset($cp);
+unset($holdParent);
+$cp2 = $refPar->newInstanceWithoutConstructor();
+unset($cp2);
+$b = stopJob($dir);
+check(origins($b) === [$b['capture'], $b['capture'], null, null], 'child->parent->revive');
+
+// 14. Hard bounds: 512 live objects & 128 destructor calls mark partial
+startJob($dir);
+$items = [];
+for ($i = 0; $i < 513; ++$i) $items[] = new Marker();
+$a = stopJob($dir);
+check($a['partial'] && $a['live'] === 512 && $a['skipped'] === 1, 'live bound');
+startJob($dir);
+unset($items[512]);
+$items = [];
+$b = stopJob($dir);
+check($b['partial'] && $b['live'] === 0 && count($b['calls']) === 128 && $b['skipped'] === 385 && origins($b)[0] === null, 'call bound');
+
+// 15. 200 captures x 20 short-lived objects + 1 survivor
+startJob($dir);
+$survivor = new Marker();
+$origin = stopJob($dir)['capture'];
+for ($i = 0; $i < 200; ++$i) {
+    startJob($dir);
+    for ($n = 0; $n < 20; ++$n) {
+        $tmp = new Marker();
+        unset($tmp);
+    }
+    $wd = stopJob($dir);
+    check($wd['live'] === 1 && origins($wd) === array_fill(0, 20, $wd['capture']), 'churn '.$i);
+}
+startJob($dir);
+unset($survivor);
+$wd = stopJob($dir);
+check($wd['live'] === 0 && origins($wd) === [$origin], 'survivor');
+echo "ALL_OK";
+PHP);
+
+        foreach ([0, 1] as $opcache) {
+            [$rc, $out, $err] = self::runShell([
+                PHP_BINARY,
+                '-d', 'opcache.enable_cli='.$opcache,
+                '-d', 'extension="'.self::extPath().'"',
+                '-d', 'zendtop.worker=1',
+                $script, $dir,
+            ]);
+            $this->assertSame(0, $rc, "OPcache={$opcache} failed: {$err}\n{$out}");
+            $this->assertSame('ALL_OK', trim($out));
+
+            [$rcLim, $outLim, $errLim] = self::runShell([
+                PHP_BINARY,
+                '-d', 'opcache.enable_cli='.$opcache,
+                '-d', 'extension="'.self::extPath().'"',
+                '-d', 'zendtop.worker=1',
+                '-d', 'zendtop.max_nodes=3',
+                $script, $dir, 'limited',
+            ]);
+            $this->assertSame(0, $rcLim, "limited OPcache={$opcache} failed: {$errLim}\n{$outLim}");
+            $this->assertSame('LIMITED_OK', trim($outLim));
+        }
+    }
+
+    public function testWorkerDestructorSqlAttributionSurfacesInTuiDiffHtmlAndStripsOnMerge(): void
+    {
+        if (!\extension_loaded('pdo_sqlite')) {
+            $this->markTestSkipped('Requires pdo_sqlite');
+        }
+
+        $dir = $this->tmpDir().'/dtor-ui';
+        mkdir($dir, 0700, true);
+        $script = $dir.'/mixed_batches.php';
+        file_put_contents($script, <<<'PHP'
+<?php
+declare(strict_types=1);
+
+final class DeferredBuffer {
+    /** @var list<string> */
+    private array $items = [];
+    public function __construct(private PDO $db) {}
+    public function queue(string $val): void { $this->items[] = $val; }
+    public function __destruct() {
+        $stmt = $this->db->prepare('INSERT INTO buf_items (v) VALUES (?)');
+        foreach ($this->items as $val) {
+            $stmt->execute([$val]);
+        }
+    }
+}
+
+function dropSlot(array &$slots, int $idx): void {
+    unset($slots[$idx]);
+}
+
+$dir = $argv[1];
+$db = new PDO('sqlite::memory:');
+$db->exec('CREATE TABLE buf_items (v TEXT)');
+$slots = [];
+
+zendtop_start('job-1', $dir.'/job1.ztp');
+$b1 = new DeferredBuffer($db);
+for ($i = 0; $i < 7; $i++) $b1->queue('a'.$i);
+$slots[] = $b1;
+unset($b1);
+zendtop_stop();
+
+zendtop_start('job-2', $dir.'/job2.ztp');
+$b2 = new DeferredBuffer($db);
+for ($i = 0; $i < 3; $i++) $b2->queue('b'.$i);
+$slots[] = $b2;
+unset($b2);
+foreach ([0, 1] as $idx) {
+    dropSlot($slots, $idx);
+}
+zendtop_stop();
+PHP);
+
+        [$rc, , $err] = self::runShell([
+            PHP_BINARY, '-d', 'extension="'.self::extPath().'"', '-d', 'zendtop.worker=1', $script, $dir,
+        ]);
+        $this->assertSame(0, $rc, $err);
+
+        $p1 = ProfileLoader::loadFile($dir.'/job1.ztp');
+        $p2 = ProfileLoader::loadFile($dir.'/job2.ztp');
+
+        $this->assertSame(1, $p1->workerCapture);
+        $this->assertSame(1, $p1->workerDtorLive);
+        $this->assertFalse($p1->workerDtorPartial);
+        $this->assertSame(0, $p1->crossCaptureDtorSqlCount());
+
+        $this->assertSame(2, $p2->workerCapture);
+        $this->assertSame(0, $p2->workerDtorLive);
+        $this->assertFalse($p2->workerDtorPartial);
+        $this->assertCount(2, $p2->workerDtorCalls);
+        // Both destructors share the exact same call-tree node (via dropSlot) yet separate 7 from capture #1 and 3 from capture #2
+        $this->assertSame($p2->workerDtorCalls[1]->nodeId, $p2->workerDtorCalls[2]->nodeId);
+        $this->assertSame(1, $p2->workerDtorCalls[1]->firstCtorCapture);
+        $this->assertSame(2, $p2->workerDtorCalls[2]->firstCtorCapture);
+        $this->assertSame(7, $p2->crossCaptureDtorSqlCount());
+
+        $groups = $p2->sqlGroups();
+        $this->assertCount(1, $groups);
+        $note = $p2->sqlGroupDtorSummary($groups[0]);
+        $this->assertSame('10 during DeferredBuffer::__destruct() · 7 from capture #1, 3 from this capture', $note);
+
+        // TUI SQL Details panel renders the wrapped lifecycle note cleanly without clipping the capture origins
+        $state = new AppState($p2, null, 'test', AppState::TAB_SQL);
+        $tui = Ansi::strip(DashboardRenderer::renderFrame($state, 120, 30));
+        $this->assertStringContainsString('Destruct', $tui);
+        $this->assertStringContainsString('DeferredBuffer::__destruct()', $tui);
+        $this->assertStringContainsString('capture #1', $tui);
+        $this->assertStringContainsString('this capture', $tui);
+
+        // ProfileDiff + MarkdownDiffExporter surface prior-capture destructor SQL change
+        $diff = ProfileDiff::compare($p1, $p2);
+        $md = MarkdownDiffExporter::export($diff);
+        $this->assertStringContainsString('SQL during __destruct (prior capture ctor)', $md);
+        $this->assertStringContainsString('0 -> 7', $md);
+
+        // HTML exporter embeds the note and uses defined CSS variables
+        $html = HtmlFlamegraphExporter::export($p2, $diff);
+        $this->assertStringContainsString('7 from capture #1, 3 from this capture', $html);
+        $this->assertStringNotContainsString('var(--amber)', $html);
+
+        // Multi-process merge must strip per-process dtor_call and withhold worker_dtors
+        $mergedPath = $dir.'/merged.ztp';
+        $this->assertSame(2, ProfileLoader::mergeFilesToFile([$dir.'/job1.ztp', $dir.'/job2.ztp'], $mergedPath));
+        $merged = ProfileLoader::loadFile($mergedPath);
+        $this->assertSame(0, $merged->workerCapture);
+        $this->assertSame([], $merged->workerDtorCalls);
+        $this->assertFalse($merged->hasCompleteWorkerDtors());
+        foreach ($merged->sqlEvents as $ev) {
+            $this->assertSame(0, $ev->dtorCall);
+        }
+        $this->assertNull($merged->sqlGroupDtorSummary($merged->sqlGroups()[0]));
+
+        // Destroying tracked objects after hitting max_nodes must never dereference freed pointers at stop()
+        $maxNodesScript = $dir.'/max_nodes_dtor.php';
+        file_put_contents($maxNodesScript, <<<'PHP'
+<?php
+final class Ephemeral {
+    public function __construct(public string $pad) {}
+    public function __destruct() {}
+}
+function fillNodes(int $n): void {
+    if ($n > 0) fillNodes($n - 1);
+}
+$dir = $argv[1];
+zendtop_start('cap-1', $dir.'/mn1.ztp');
+$objs = [];
+for ($i = 0; $i < 8; $i++) {
+    $objs[] = new Ephemeral(str_repeat('x', 256));
+}
+fillNodes(10);
+$objs = [];
+$noise = array_fill(0, 200, str_repeat('y', 256));
+unset($noise);
+zendtop_stop();
+
+zendtop_start('cap-2', $dir.'/mn2.ztp');
+$fresh = new Ephemeral('ok');
+unset($fresh);
+zendtop_stop();
+PHP);
+        [$rcMn, , $errMn] = self::runShell([
+            PHP_BINARY, '-d', 'extension="'.self::extPath().'"', '-d', 'zendtop.worker=1', '-d', 'zendtop.max_nodes=4',
+            $maxNodesScript, $dir,
+        ]);
+        $this->assertSame(0, $rcMn, $errMn);
+        $mn1 = ProfileLoader::loadFile($dir.'/mn1.ztp');
+        $this->assertTrue($mn1->workerDtorPartial);
+        $this->assertSame(0, $mn1->workerDtorLive);
+        $mn2 = ProfileLoader::loadFile($dir.'/mn2.ztp');
+        $this->assertSame(0, $mn2->workerDtorLive);
     }
 }

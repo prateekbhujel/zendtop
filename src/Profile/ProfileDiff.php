@@ -74,6 +74,14 @@ final readonly class ProfileDiff
             }
         }
 
+        if ($before->hasCompleteWorkerDtors() && $after->hasCompleteWorkerDtors()) {
+            $b = $before->crossCaptureDtorSqlCount();
+            $a = $after->crossCaptureDtorSqlCount();
+            if ($a !== $b) {
+                $changes[] = ['label' => 'SQL during __destruct (prior capture ctor)', 'before' => $b, 'after' => $a];
+            }
+        }
+
         return $changes;
     }
 

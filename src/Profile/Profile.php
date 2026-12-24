@@ -24,6 +24,9 @@ final class Profile
     /** @var list<Diagnostic>|null */
     private ?array $diagnostics = null;
 
+    /** @var array<string, string>|null */
+    private ?array $sqlGroupDtorNotes = null;
+
     /**
      * @param array<int, FunctionStat> $funcs
      * @param array<int, CallNode>     $nodes
@@ -31,6 +34,7 @@ final class Profile
      * @param list<SqlEvent>           $sqlEvents
      * @param list<string>             $extraInternals
      * @param list<HttpEvent>          $httpEvents
+     * @param array<int, WorkerDtorCall> $workerDtorCalls
      */
     public function __construct(
         public readonly string $sourcePath,
@@ -78,7 +82,135 @@ final class Profile
         public readonly string $peakMemMode = 'exact',
         public readonly bool $sqlRedacted = false,
         public readonly bool $pdoTransactions = false,
+        public readonly int $workerCapture = 0,
+        public readonly int $workerDtorLive = 0,
+        public readonly int $workerDtorSkipped = 0,
+        public readonly bool $workerDtorPartial = false,
+        public readonly array $workerDtorCalls = [],
     ) {}
+
+    public function hasCompleteWorkerDtors(): bool
+    {
+        return $this->workerCapture > 0
+            && !$this->workerDtorPartial
+            && 1 === $this->processes
+            && 0 === $this->nodesDropped
+            && 0 === $this->sqlDropped;
+    }
+
+    public function crossCaptureDtorSqlCount(): int
+    {
+        if (!$this->hasCompleteWorkerDtors() || [] === $this->workerDtorCalls) {
+            return 0;
+        }
+        $count = 0;
+        foreach ($this->sqlEvents as $ev) {
+            if ($ev->dtorCall <= 0) {
+                continue;
+            }
+            $call = $this->workerDtorCalls[$ev->dtorCall] ?? null;
+            if (null !== $call && null !== $call->firstCtorCapture && $call->firstCtorCapture < $this->workerCapture) {
+                $count++;
+            }
+        }
+
+        return $count;
+    }
+
+    public function sqlGroupDtorSummary(SqlGroup $group): ?string
+    {
+        if (!$this->hasCompleteWorkerDtors() || [] === $this->workerDtorCalls) {
+            return null;
+        }
+        if (null === $this->sqlGroupDtorNotes) {
+            $this->sqlGroupDtorNotes = $this->buildSqlGroupDtorNotes();
+        }
+        $key = $group->driver."\0".($group->async ? '1' : '0')."\0".$group->normalizedSql."\0".$group->caller."\0".$group->file."\0".$group->line;
+
+        return $this->sqlGroupDtorNotes[$key] ?? null;
+    }
+
+    /** @return array<string, string> */
+    private function buildSqlGroupDtorNotes(): array
+    {
+        /** @var array<string, array{total: int, inDtor: int, funcs: array<string, true>, origins: array<string, int>}> $buckets */
+        $buckets = [];
+        /** @var array<string, string> $normCache */
+        $normCache = [];
+
+        foreach ($this->sqlEvents as $ev) {
+            $nk = $ev->driver."\0".$ev->sql;
+            $norm = $normCache[$nk] ??= QueryNormalizer::normalize($ev->sql, $ev->driver);
+            $key = $ev->driver."\0".($ev->async ? '1' : '0')."\0".$norm."\0".$ev->caller."\0".$ev->file."\0".$ev->line;
+
+            if (!isset($buckets[$key])) {
+                $buckets[$key] = ['total' => 0, 'inDtor' => 0, 'funcs' => [], 'origins' => []];
+            }
+            $buckets[$key]['total']++;
+            if ($ev->dtorCall <= 0) {
+                continue;
+            }
+            $call = $this->workerDtorCalls[$ev->dtorCall] ?? null;
+            if (null === $call) {
+                continue;
+            }
+            $buckets[$key]['inDtor']++;
+            $fn = isset($this->nodes[$call->nodeId])
+                ? Format::cleanFuncName($this->nodes[$call->nodeId]->func->name)
+                : '__destruct';
+            $buckets[$key]['funcs'][$fn] = true;
+            $originKey = null === $call->firstCtorCapture ? 'none' : (string) $call->firstCtorCapture;
+            $buckets[$key]['origins'][$originKey] = ($buckets[$key]['origins'][$originKey] ?? 0) + 1;
+        }
+
+        $notes = [];
+        foreach ($buckets as $key => $b) {
+            if (0 === $b['inDtor']) {
+                continue;
+            }
+            $dtorName = 1 === \count($b['funcs']) ? array_key_first($b['funcs']).'()' : '__destruct()';
+            $countPrefix = $b['inDtor'] === $b['total']
+                ? Format::count($b['inDtor'])
+                : Format::count($b['inDtor']).' of '.Format::count($b['total']);
+
+            if (1 === \count($b['origins'])) {
+                $originKey = (string) array_key_first($b['origins']);
+                if ('none' === $originKey) {
+                    $originText = 'constructor not observed in an active capture';
+                } elseif ((int) $originKey === $this->workerCapture) {
+                    $originText = 'constructor observed in this capture';
+                } else {
+                    $originText = 'constructor observed in capture #'.$originKey;
+                }
+            } else {
+                uksort($b['origins'], static function (string $x, string $y): int {
+                    if ('none' === $x) {
+                        return 1;
+                    }
+                    if ('none' === $y) {
+                        return -1;
+                    }
+
+                    return (int) $x <=> (int) $y;
+                });
+                $parts = [];
+                foreach ($b['origins'] as $originKey => $n) {
+                    if ('none' === $originKey) {
+                        $parts[] = Format::count($n).' unobserved';
+                    } elseif ((int) $originKey === $this->workerCapture) {
+                        $parts[] = Format::count($n).' from this capture';
+                    } else {
+                        $parts[] = Format::count($n).' from capture #'.$originKey;
+                    }
+                }
+                $originText = implode(', ', $parts);
+            }
+
+            $notes[$key] = "{$countPrefix} during {$dtorName} · {$originText}";
+        }
+
+        return $notes;
+    }
 
     public function totalMetric(string $mode): int
     {

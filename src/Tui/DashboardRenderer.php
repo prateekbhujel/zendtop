@@ -1086,6 +1086,16 @@ final class DashboardRenderer
                 .Ansi::style(Theme::TEAL, Theme::BG, true).Format::truncate($g->displayCaller(), max(10, $leftW - 9));
             $detailRows[] = Ansi::style(Theme::MUTED, Theme::BG).'Pattern  '
                 .Ansi::style(SqlGroup::SEVERITY_N_PLUS_ONE === $g->severity ? Theme::RED : Theme::TEXT, Theme::BG).Format::truncate($pattern, max(10, $leftW - 9));
+            $dtorNote = $p->sqlGroupDtorSummary($g);
+            if (null !== $dtorNote) {
+                $dtorW = max(10, $leftW - 9);
+                $dtorLines = Ansi::wrapText($dtorNote, $dtorW, $compactBottom ? 1 : 2);
+                foreach ($dtorLines as $idx => $dl) {
+                    $prefix = 0 === $idx ? 'Destruct ' : '         ';
+                    $detailRows[] = Ansi::style(Theme::MUTED, Theme::BG).$prefix
+                        .Ansi::style(Theme::AMBER, Theme::BG).Format::truncate($dl, $dtorW);
+                }
+            }
 
             if (!$compactBottom && \count($detailRows) + 3 <= $bottomH) {
                 $detailRows[] = '';

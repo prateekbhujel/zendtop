@@ -1488,6 +1488,10 @@ TEXT);
                     Format::truncate($g->tableLocation(), 28),
                     Format::truncate($sqlLabel, 72),
                 ));
+                $dtorNote = $p->sqlGroupDtorSummary($g);
+                if (null !== $dtorNote) {
+                    fwrite(\STDOUT, "          └─ {$dtorNote}\n");
+                }
             }
         }
 
