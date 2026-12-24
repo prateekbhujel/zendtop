@@ -291,9 +291,29 @@ function loadDashboard(int \$port): void {
 loadDashboard({$port});
 PHP);
 
-            [$code, $summary] = self::runShell([
+            [$code] = self::runShell([
                 PHP_BINARY, self::binPath(), 'run', '--summary', '-o', $out, '--', PHP_BINARY, $client,
             ]);
+            $this->assertSame(0, $code);
+
+            // Verify the real capture before removing scheduler gaps for the UI checks.
+            $data = json_decode((string) file_get_contents($out), true, 512, \JSON_THROW_ON_ERROR);
+            $this->assertCount(3, $data['http']);
+            $end = $offset = 0;
+            foreach (['users', 'orders', 'inventory'] as $i => $resource) {
+                $event = $data['http'][$i];
+                $this->assertSame("http://127.0.0.1:{$port}/v1/{$resource}", $event['url']);
+                $this->assertTrue($event['start_ns'] >= $end);
+                $this->assertGreaterThan(0, $event['ns']);
+                $end = $event['start_ns'] + $event['ns'];
+                $data['http'][$i]['start_ns'] = $offset;
+                $offset += $event['ns'];
+            }
+
+            // A busy runner can pause between curl_exec calls longer than the 10 ms chain limit.
+            $out = $this->tmpDir().'/seq_adjacent.ztp';
+            file_put_contents($out, json_encode($data, \JSON_THROW_ON_ERROR));
+            [$code, $summary] = self::runShell([PHP_BINARY, self::binPath(), 'view', '--summary', $out]);
             $this->assertSame(0, $code);
             $this->assertStringContainsString('[SEQ ]', $summary);
             $this->assertStringContainsString('longest ', $summary);

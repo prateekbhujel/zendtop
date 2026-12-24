@@ -379,7 +379,7 @@ final class Application
             }
 
             if ($summaryOnly || !stream_isatty(\STDOUT) || !stream_isatty(\STDIN)) {
-                $this->printSummary($profile);
+                $this->printSummary($profile, $tempFile ? null : $outPath);
             } else {
                 $app = new App($this->createDriver());
                 $app->run($profile, null, $initialTab);
@@ -776,7 +776,7 @@ final class Application
 
         $profile = ProfileLoader::loadFile($path);
         if ($summaryOnly || !stream_isatty(\STDOUT) || !stream_isatty(\STDIN)) {
-            $this->printSummary($profile);
+            $this->printSummary($profile, $path);
 
             return 0;
         }
@@ -1400,10 +1400,10 @@ TEXT);
         return 0;
     }
 
-    public function printSummary(Profile $p): void
+    public function printSummary(Profile $p, ?string $savedPath = null): void
     {
         fwrite(\STDOUT, sprintf(
-            "\nzendtop summary - %s (PHP %s)\n",
+            "zendtop summary - %s (PHP %s)\n",
             $p->displayScript(),
             $p->phpVersion,
         ));
@@ -1415,7 +1415,9 @@ TEXT);
         }
         $parts[] = 'Peak RAM: '.Format::bytes($p->peakMemBytes).('sampled' === $p->peakMemMode ? ' (sampled)' : '');
         $parts[] = 'Calls: '.Format::count($p->totalCalls);
-        $parts[] = sprintf('SQL: %d (%s)', $p->totalSql, Format::ns($p->totalSqlNs));
+        if ($p->totalSql > 0) {
+            $parts[] = sprintf('SQL: %d (%s)', $p->totalSql, Format::ns($p->totalSqlNs));
+        }
         if ($p->nPlusOneCount() > 0) {
             $parts[] = 'N+1: '.$p->nPlusOneCount();
         }
@@ -1444,13 +1446,13 @@ TEXT);
         if ($p->processes > 1) {
             $parts[] = 'Procs: '.$p->processes;
         }
-        fwrite(\STDOUT, '   '.implode(' | ', $parts)."\n");
+        fwrite(\STDOUT, '  '.implode(' | ', $parts)."\n");
         if ($p->sqlDropped || $p->httpDropped || $p->redisDropped || $p->nodesDropped) {
             $suffix = $p->nodesDropped ? " and {$p->nodesDropped} call nodes" : '';
             if ($p->redisDropped > 0) {
-                fwrite(\STDOUT, "   Partial capture. Dropped {$p->sqlDropped} SQL, {$p->httpDropped} HTTP, and {$p->redisDropped} Redis events{$suffix}.\n");
+                fwrite(\STDOUT, "  Partial capture. Dropped {$p->sqlDropped} SQL, {$p->httpDropped} HTTP, and {$p->redisDropped} Redis events{$suffix}.\n");
             } else {
-                fwrite(\STDOUT, "   Partial capture. Dropped {$p->sqlDropped} SQL and {$p->httpDropped} HTTP events{$suffix}.\n");
+                fwrite(\STDOUT, "  Partial capture. Dropped {$p->sqlDropped} SQL and {$p->httpDropped} HTTP events{$suffix}.\n");
             }
         }
 
@@ -1459,115 +1461,110 @@ TEXT);
             'custom' => 'default + '.implode(', ', $p->extraInternals).' (untracked roll into caller)',
             default => 'default (untracked roll into caller self time)',
         };
-        fwrite(\STDOUT, "   Internals: {$internalsNote}\n\n");
+        fwrite(\STDOUT, "  Internals: {$internalsNote}\n");
 
-        fwrite(\STDOUT, "Functions by self time\n");
-        foreach (\array_slice($p->sortedFuncs('self_ns'), 0, 10) as $f) {
+        $shownSql = 0;
+        foreach ($p->sqlGroups() as $g) {
+            $dtorNote = $p->sqlGroupDtorSummary($g);
+            if (SqlGroup::SEVERITY_OK === $g->severity && null === $dtorNote) {
+                continue;
+            }
+            if ($shownSql >= 5) {
+                break;
+            }
+            $shownSql++;
+            $tag = match ($g->severity) {
+                SqlGroup::SEVERITY_N_PLUS_ONE => $g->identicalRaw ? '[DUP!]' : '[N+1 ]',
+                SqlGroup::SEVERITY_SLOW => '[SLOW]',
+                SqlGroup::SEVERITY_DUP => '[DUP ]',
+                default => '[SQL ]',
+            };
+            $sqlLabel = ($g->async ? 'async ' : '').$g->normalizedSql;
+            if ('' !== $g->driver) {
+                $sqlLabel = '['.$g->driver.'] '.$sqlLabel;
+            }
             fwrite(\STDOUT, sprintf(
-                "  %-36s %8s self (%5s)  %8s incl  %7s calls  %9s mem\n",
-                Format::shortName($f->name, 36),
-                Format::ns($f->selfNs),
-                Format::pct($f->selfNs, $p->totalMetric('time')),
-                Format::ns($f->inclNs),
-                Format::count($f->calls),
-                Format::bytes($f->inclAlloc),
+                "  %s %4dx %8s  %-24s  %s\n",
+                $tag,
+                $g->count,
+                Format::ns($g->totalNs),
+                Format::truncate($g->tableLocation(), 24),
+                Format::truncate($sqlLabel, 72),
+            ));
+            if (null !== $dtorNote) {
+                fwrite(\STDOUT, "         └─ {$dtorNote}\n");
+            }
+        }
+
+        $shownHttp = 0;
+        foreach ($p->httpGroups() as $hg) {
+            if (HttpGroup::SEVERITY_OK === $hg->severity) {
+                continue;
+            }
+            if ($shownHttp >= 3) {
+                break;
+            }
+            $shownHttp++;
+            $tag = HttpGroup::SEVERITY_N_PLUS_ONE === $hg->severity ? '[LOOP]' : '[SLOW]';
+            fwrite(\STDOUT, sprintf(
+                "  %s %4dx %8s  %-24s  %s\n",
+                $tag,
+                $hg->count,
+                Format::ns($hg->wallNs()),
+                Format::truncate($hg->tableLocation(), 24),
+                Format::truncate($hg->normalizedUrl, 72),
+            ));
+        }
+        foreach (\array_slice($p->httpChains(), 0, 2) as $chain) {
+            if ($chain->saveableNs() < 2_000_000) {
+                continue;
+            }
+            fwrite(\STDOUT, sprintf(
+                "  [SEQ ] %4dx %8s  %-24s  longest %s\n",
+                $chain->count,
+                Format::ns($chain->totalNs),
+                Format::truncate($chain->tableLocation(), 24),
+                Format::ns($chain->longestNs),
             ));
         }
 
-        $sqlGroups = $p->sqlGroups();
-        if ([] !== $sqlGroups) {
-            fwrite(\STDOUT, "\nSQL:\n");
-            foreach (\array_slice($sqlGroups, 0, 8) as $g) {
-                $tag = match ($g->severity) {
-                    SqlGroup::SEVERITY_N_PLUS_ONE => $g->identicalRaw ? '[DUP!]' : '[N+1 ]',
-                    SqlGroup::SEVERITY_SLOW => '[SLOW]',
-                    SqlGroup::SEVERITY_DUP => '[DUP ]',
-                    default => '[ OK ]',
-                };
-                $sqlLabel = ($g->async ? 'async ' : '').$g->normalizedSql;
-                if ('' !== $g->driver) {
-                    $sqlLabel = '['.$g->driver.'] '.$sqlLabel;
-                }
-                fwrite(\STDOUT, sprintf(
-                    "  %s %4dx %8s  %-28s  %s\n",
-                    $tag,
-                    $g->count,
-                    Format::ns($g->totalNs),
-                    Format::truncate($g->tableLocation(), 28),
-                    Format::truncate($sqlLabel, 72),
-                ));
-                $dtorNote = $p->sqlGroupDtorSummary($g);
-                if (null !== $dtorNote) {
-                    fwrite(\STDOUT, "          └─ {$dtorNote}\n");
-                }
+        $shownRedis = 0;
+        foreach ($p->redisGroups() as $rg) {
+            $dtorNote = $p->redisGroupDtorSummary($rg);
+            if (RedisGroup::SEVERITY_OK === $rg->severity && 'direct' === $rg->mode && null === $dtorNote) {
+                continue;
+            }
+            if ($shownRedis >= 4) {
+                break;
+            }
+            $shownRedis++;
+            $tag = match (true) {
+                RedisGroup::SEVERITY_LOOP === $rg->severity => '[LOOP]',
+                RedisGroup::SEVERITY_FAIL === $rg->severity => '[FAIL]',
+                RedisGroup::SEVERITY_SLOW === $rg->severity => '[SLOW]',
+                'pipeline' === $rg->mode => '[PIPE]',
+                'multi' === $rg->mode => '[MLTI]',
+                default => '[RDS ]',
+            };
+            fwrite(\STDOUT, sprintf(
+                "  %s %4dx %8s  %-24s  %s\n",
+                $tag,
+                $rg->count,
+                Format::ns($rg->totalNs),
+                Format::truncate($rg->tableLocation(), 24),
+                Format::truncate($rg->summaryLabel(), 72),
+            ));
+            if (null !== $dtorNote) {
+                fwrite(\STDOUT, "         └─ {$dtorNote}\n");
             }
         }
 
-        $httpGroups = $p->httpGroups();
-        if ([] !== $httpGroups) {
-            fwrite(\STDOUT, "\nHTTP:\n");
-            foreach (\array_slice($httpGroups, 0, 6) as $hg) {
-                $tag = match ($hg->severity) {
-                    HttpGroup::SEVERITY_N_PLUS_ONE => '[LOOP]',
-                    HttpGroup::SEVERITY_SLOW => '[SLOW]',
-                    default => '[ OK ]',
-                };
-                fwrite(\STDOUT, sprintf(
-                    "  %s %4dx %8s  %-24s  %s\n",
-                    $tag,
-                    $hg->count,
-                    Format::ns($hg->wallNs()),
-                    Format::truncate($hg->tableLocation(), 24),
-                    Format::truncate($hg->normalizedUrl, 72),
-                ));
-            }
-            foreach (\array_slice($p->httpChains(), 0, 2) as $chain) {
-                $saveable = $chain->saveableNs();
-                if ($saveable < 2_000_000) {
-                    continue;
-                }
-                fwrite(\STDOUT, sprintf(
-                    "  [SEQ ] %4dx %8s  %-24s  longest %s\n",
-                    $chain->count,
-                    Format::ns($chain->totalNs),
-                    Format::truncate($chain->tableLocation(), 24),
-                    Format::ns($chain->longestNs),
-                ));
-            }
-        }
-
-        $redisGroups = $p->redisGroups();
-        if ([] !== $redisGroups) {
-            fwrite(\STDOUT, "\nRedis:\n");
-            foreach (\array_slice($redisGroups, 0, 8) as $rg) {
-                $tag = match (true) {
-                    RedisGroup::SEVERITY_LOOP === $rg->severity => '[LOOP]',
-                    RedisGroup::SEVERITY_FAIL === $rg->severity => '[FAIL]',
-                    RedisGroup::SEVERITY_SLOW === $rg->severity => '[SLOW]',
-                    'pipeline' === $rg->mode => '[PIPE]',
-                    'multi' === $rg->mode => '[MLTI]',
-                    default => '[ OK ]',
-                };
-                fwrite(\STDOUT, sprintf(
-                    "  %s %4dx %8s  %-24s  %s\n",
-                    $tag,
-                    $rg->count,
-                    Format::ns($rg->totalNs),
-                    Format::truncate($rg->tableLocation(), 24),
-                    Format::truncate($rg->summaryLabel(), 72),
-                ));
-                $dtorNote = $p->redisGroupDtorSummary($rg);
-                if (null !== $dtorNote) {
-                    fwrite(\STDOUT, "          └─ {$dtorNote}\n");
-                }
-            }
-        }
         foreach ($p->diagnostics() as $diag) {
             if (Diagnostic::KIND_TX_HTTP === $diag->kind) {
                 fwrite(\STDOUT, sprintf(
-                    "\nTransaction:\n  [TX  ] %8s  %-28s  %s\n",
+                    "  [TX  ] %8s  %-24s  %s\n",
                     $diag->impact,
-                    Format::truncate($diag->shortLocation(), 28),
+                    Format::truncate($diag->shortLocation(), 24),
                     $diag->summary,
                 ));
                 break;
@@ -1576,15 +1573,62 @@ TEXT);
         foreach ($p->diagnostics() as $diag) {
             if (Diagnostic::KIND_SESSION === $diag->kind) {
                 fwrite(\STDOUT, sprintf(
-                    "\nSession:\n  [SESS] %8s  %-28s  %s\n",
+                    "  [SESS] %8s  %-24s  %s\n",
                     $p->sessionMaxNs > 0 ? 'max '.Format::ns($p->sessionMaxNs) : 'total '.Format::ns($p->sessionNs),
-                    Format::truncate($diag->shortLocation(), 28),
+                    Format::truncate($diag->shortLocation(), 24),
                     $diag->advice,
                 ));
                 break;
             }
         }
-        fwrite(\STDOUT, "\n");
+
+        $sortedFuncs = $p->sortedFuncs('self_ns');
+        $hotFuncs = [];
+        foreach ($sortedFuncs as $f) {
+            if ($f->selfNs <= 0) {
+                continue;
+            }
+            if ('{compile}' === $f->name || '{gc}' === $f->name
+                || str_starts_with($f->name, 'PDO')
+                || str_starts_with($f->name, 'mysqli')
+                || str_starts_with($f->name, 'SQLite3')
+                || str_starts_with($f->name, 'pg_')
+                || str_starts_with($f->name, 'curl_')
+                || str_starts_with($f->name, 'Redis::')
+                || str_starts_with($f->name, 'RedisCluster::')
+            ) {
+                continue;
+            }
+            $hotFuncs[] = $f;
+            if (\count($hotFuncs) >= 3) {
+                break;
+            }
+        }
+        if ([] === $hotFuncs) {
+            foreach (\array_slice($sortedFuncs, 0, 3) as $f) {
+                if ($f->selfNs > 0) {
+                    $hotFuncs[] = $f;
+                }
+            }
+        }
+        $totalTime = $p->totalMetric('time');
+        foreach ($hotFuncs as $f) {
+            $loc = '' !== $f->file ? basename($f->file).($f->line > 0 ? ':'.$f->line : '') : '-';
+            fwrite(\STDOUT, sprintf(
+                "  [HOT ] %5s %8s  %-24s  %s (%sx, %s incl, %s)\n",
+                Format::pct($f->selfNs, $totalTime),
+                Format::ns($f->selfNs),
+                Format::truncate($loc, 24),
+                Format::shortName($f->name, 40),
+                Format::count($f->calls),
+                Format::ns($f->inclNs),
+                Format::bytes($f->inclAlloc),
+            ));
+        }
+
+        if (null !== $savedPath && '' !== $savedPath) {
+            fwrite(\STDOUT, "  Profile: {$savedPath}\n");
+        }
     }
 
     private function createDriver(): TerminalDriver
@@ -1651,15 +1695,29 @@ TEXT);
             return true;
         }
         if ('run' === $cmd) {
-            if (\in_array('--summary', $args, true) && self::runArgsHaveCommand($args)) {
+            $hasSummary = false;
+            foreach ($args as $a) {
+                if ('--' === $a) {
+                    break;
+                }
+                if ('-h' === $a || '--help' === $a) {
+                    return false;
+                }
+                if ('--summary' === $a) {
+                    $hasSummary = true;
+                }
+            }
+            if ($hasSummary && self::runArgsHaveCommand($args)) {
                 return false;
             }
 
             return true;
         }
         if (\in_array($cmd, ['serve', 'watch', 'view', 'diff'], true)) {
-            if (\in_array('--summary', $args, true) || \in_array('--markdown', $args, true) || \in_array('--md', $args, true)) {
-                return false;
+            foreach ($args as $a) {
+                if (\in_array($a, ['-h', '--help', '--summary', '--markdown', '--md'], true)) {
+                    return false;
+                }
             }
 
             return true;

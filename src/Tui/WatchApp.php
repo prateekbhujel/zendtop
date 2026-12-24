@@ -429,7 +429,7 @@ final class WatchApp
             if ($p->peakMemBytes > $maxMem) {
                 $maxMem = $p->peakMemBytes;
             }
-            if ($p->nPlusOneCount + $p->httpLoops > 0) {
+            if ($p->nPlusOneCount + $p->httpLoops + $p->redisLoops > 0) {
                 $withLoops++;
             }
         }
@@ -566,9 +566,9 @@ final class WatchApp
                     $endpoint = '#'.$seq.' '.$endpoint;
                 }
 
-                $loops = $p->nPlusOneCount + $p->httpLoops;
+                $loops = $p->nPlusOneCount + $p->httpLoops + $p->redisLoops;
                 if ($loops > 0) {
-                    $issueCell = Ansi::style(Theme::RED, $rowBg, true).Ansi::pad(sprintf($p->httpLoops > 0 ? 'Loop(%d)' : 'N+1(%d)', $loops), $issW);
+                    $issueCell = Ansi::style(Theme::RED, $rowBg, true).Ansi::pad(sprintf(($p->httpLoops > 0 || $p->redisLoops > 0) ? 'Loop(%d)' : 'N+1(%d)', $loops), $issW);
                 } elseif ($p->txHttpCount > 0) {
                     $issueCell = Ansi::style(Theme::RED, $rowBg, true).Ansi::pad('TX('.$p->txHttpCount.')', $issW);
                 } elseif ($p->hasSessionFinding) {
@@ -577,6 +577,8 @@ final class WatchApp
                     $issueCell = Ansi::style(Theme::PURPLE, $rowBg, true).Ansi::pad('GC', $issW);
                 } elseif ($p->totalHttp > 0) {
                     $issueCell = Ansi::style(Theme::HTTP, $rowBg).Ansi::pad('HTTP('.$p->totalHttp.')', $issW);
+                } elseif ($p->totalRedis > 0) {
+                    $issueCell = Ansi::style(Theme::AMBER, $rowBg).Ansi::pad('RDS('.$p->totalRedis.')', $issW);
                 } else {
                     $issueCell = Ansi::style(Theme::GREEN, $rowBg).Ansi::pad('OK', $issW);
                 }
@@ -614,6 +616,9 @@ final class WatchApp
             ];
             if ($selProfile->totalHttp > 0) {
                 $extras[] = 'http '.$selProfile->totalHttp;
+            }
+            if ($selProfile->totalRedis > 0) {
+                $extras[] = sprintf('redis %d (%s)', $selProfile->totalRedis, Format::ns($selProfile->totalRedisNs));
             }
             if ($selProfile->sessionNs >= 10_000_000) {
                 $extras[] = 'sess '.Format::ns($selProfile->sessionNs);

@@ -676,4 +676,44 @@ final class TuiTest extends TestCase
         $watch->handleKey('a');
         $this->assertNull($watch->appFilter);
     }
+
+    public function testWatchAppSurfacesRedisLoopsAndBatchCountsWithin80x22(): void
+    {
+        $dir = $this->tmpDir().'/watch-redis';
+        mkdir($dir, 0700, true);
+
+        $loopEvents = [];
+        for ($i = 0; $i < 6; $i++) {
+            $loopEvents[] = ['cmd' => 'GET', 'mode' => 'direct', 'cmds' => 1, 'keys' => 1, 'ns' => 300_000, 'alloc' => 0, 'caller' => 'Catalog::load', 'file' => '/app/Catalog.php', 'line' => 22];
+        }
+        file_put_contents($dir.'/1000-01.ztp', json_encode([
+            'version' => 1,
+            'meta' => ['script' => 'loop.php', 'wall_ns' => 5_000_000, 'peak_mem_bytes' => 1_000_000, 'total_redis' => 6, 'total_redis_ns' => 1_800_000],
+            'redis' => $loopEvents,
+        ], \JSON_THROW_ON_ERROR));
+
+        file_put_contents($dir.'/1000-02.ztp', json_encode([
+            'version' => 1,
+            'meta' => ['script' => 'pipe.php', 'wall_ns' => 3_000_000, 'peak_mem_bytes' => 1_000_000, 'total_redis' => 1, 'total_redis_ns' => 400_000],
+            'redis' => [
+                ['cmd' => 'PIPELINE', 'ops' => 'GET', 'mode' => 'pipeline', 'cmds' => 6, 'keys' => 6, 'ns' => 400_000, 'alloc' => 0, 'caller' => 'Catalog::load', 'file' => '/app/Catalog.php', 'line' => 22],
+            ],
+        ], \JSON_THROW_ON_ERROR));
+
+        $watch = new WatchApp(self::dummyDriver(), $dir, 'watch', $dir, '');
+        $this->assertSame(2, $watch->pollDirectory());
+
+        $plain = Ansi::strip($watch->renderFrame(120, 26));
+        $this->assertStringContainsString('1 with loops', $plain);
+        $this->assertStringContainsString('Loop(1)', $plain);
+        $this->assertStringContainsString('RDS(1)', $plain);
+        $this->assertStringContainsString('redis 1 (400.0us)', $plain);
+
+        $f80 = $watch->renderFrame(80, 22);
+        preg_match_all('/\e\[(\d+);1H(.*?)\e\[K/s', $f80, $rowsMatch, \PREG_SET_ORDER);
+        $this->assertSame(22, \count($rowsMatch));
+        foreach ($rowsMatch as $rm) {
+            $this->assertLessThan(81, Ansi::visibleLen($rm[2]), "WatchApp Redis row {$rm[1]} exceeded 80 cols");
+        }
+    }
 }

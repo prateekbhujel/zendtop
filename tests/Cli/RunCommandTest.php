@@ -338,4 +338,44 @@ PHP;
         $this->assertStringNotContainsString('Warning:', $err2);
         $this->assertStringContainsString('missing required id, parent, or func', $err2);
     }
+
+    public function testCompactSummaryKeepsSignalTinyAndIncludesSavedProfilePath(): void
+    {
+        $saved = $this->tmpDir().'/slow_saved.ztp';
+        [$rc, $out, $err] = self::runShell([
+            PHP_BINARY, self::binPath(), 'run', '--summary', '-o', $saved, '--',
+            PHP_BINARY, self::rootDir().'/examples/demo_slow.php',
+        ]);
+        $this->assertSame(0, $rc, $err);
+
+        $lines = array_values(array_filter(
+            preg_split('/\r?\n/', trim($out)) ?: [],
+            static fn (string $l): bool => '' !== trim($l),
+        ));
+        $this->assertLessThan(13, \count($lines), "Summary should stay compact:\n{$out}");
+        $this->assertStringContainsString('zendtop summary - demo_slow.php', $out);
+        $this->assertStringContainsString('Wall:', $out);
+        $this->assertStringContainsString('Peak RAM:', $out);
+        $this->assertStringContainsString('[N+1 ]', $out);
+        $this->assertStringContainsString('demo_slow.php:65', $out);
+        $this->assertStringContainsString('[HOT ]', $out);
+        $this->assertStringContainsString("Profile: {$saved}", $out);
+        $this->assertStringNotContainsString('[ OK ]', $out);
+
+        // Without -o (temporary file deleted), never print a stale temp Profile: path; non-TTY auto-prints same compact summary
+        [$rcPiped, $outPiped, $errPiped] = self::runShell([
+            PHP_BINARY, self::binPath(), 'run', '--',
+            PHP_BINARY, self::rootDir().'/examples/demo_slow.php',
+        ]);
+        $this->assertSame(0, $rcPiped, $errPiped);
+        $this->assertStringContainsString('[N+1 ]', $outPiped);
+        $this->assertStringNotContainsString('Profile:', $outPiped);
+
+        // Non-zero child exit code is still preserved in non-interactive compact summary mode
+        $failScript = $this->tmpDir().'/fail_exit.php';
+        file_put_contents($failScript, '<?php usleep(1000); exit(7);');
+        [$rcFail, $outFail] = self::runShell([PHP_BINARY, self::binPath(), 'run', '--', PHP_BINARY, $failScript]);
+        $this->assertSame(7, $rcFail);
+        $this->assertStringContainsString('zendtop summary - fail_exit.php', $outFail);
+    }
 }
