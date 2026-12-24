@@ -1588,14 +1588,16 @@ TEXT);
             if ($f->selfNs <= 0) {
                 continue;
             }
-            if ('{compile}' === $f->name || '{gc}' === $f->name
-                || str_starts_with($f->name, 'PDO')
-                || str_starts_with($f->name, 'mysqli')
-                || str_starts_with($f->name, 'SQLite3')
-                || str_starts_with($f->name, 'pg_')
-                || str_starts_with($f->name, 'curl_')
-                || str_starts_with($f->name, 'Redis::')
-                || str_starts_with($f->name, 'RedisCluster::')
+            if ($f->isEngineSynthetic()
+                || ($f->internal && (
+                    str_starts_with($f->name, 'PDO')
+                    || str_starts_with($f->name, 'mysqli')
+                    || str_starts_with($f->name, 'SQLite3')
+                    || str_starts_with($f->name, 'pg_')
+                    || str_starts_with($f->name, 'curl_')
+                    || str_starts_with($f->name, 'Redis::')
+                    || str_starts_with($f->name, 'RedisCluster::')
+                ))
             ) {
                 continue;
             }
@@ -1613,12 +1615,11 @@ TEXT);
         }
         $totalTime = $p->totalMetric('time');
         foreach ($hotFuncs as $f) {
-            $loc = '' !== $f->file ? basename($f->file).($f->line > 0 ? ':'.$f->line : '') : '-';
             fwrite(\STDOUT, sprintf(
                 "  [HOT ] %5s %8s  %-24s  %s (%sx, %s incl, %s)\n",
                 Format::pct($f->selfNs, $totalTime),
                 Format::ns($f->selfNs),
-                Format::truncate($loc, 24),
+                Format::truncate($f->shortLocation(), 24),
                 Format::shortName($f->name, 40),
                 Format::count($f->calls),
                 Format::ns($f->inclNs),

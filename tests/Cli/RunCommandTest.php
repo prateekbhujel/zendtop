@@ -377,5 +377,24 @@ PHP;
         [$rcFail, $outFail] = self::runShell([PHP_BINARY, self::binPath(), 'run', '--', PHP_BINARY, $failScript]);
         $this->assertSame(7, $rcFail);
         $this->assertStringContainsString('zendtop summary - fail_exit.php', $outFail);
+
+        // Userland classes prefixed like PDO* stay visible in [HOT ], while internal PDOStatement::execute is filtered
+        $synthetic = $this->tmpDir().'/userland_pdo.ztp';
+        file_put_contents($synthetic, json_encode([
+            'version' => 1,
+            'meta' => ['php_version' => '8.4.0', 'sapi' => 'cli', 'script' => 'app.php', 'wall_ns' => 10_000_000, 'peak_mem_bytes' => 1_000_000, 'total_calls' => 2],
+            'funcs' => [
+                ['id' => 0, 'name' => 'PDOStatement::execute', 'file' => '', 'line' => 0, 'internal' => true, 'calls' => 5, 'self_ns' => 6_000_000, 'incl_ns' => 6_000_000, 'self_alloc' => 0, 'incl_alloc' => 0],
+                ['id' => 1, 'name' => 'PDOHelper::load', 'file' => '/app/PDOHelper.php', 'line' => 19, 'internal' => false, 'calls' => 1, 'self_ns' => 4_000_000, 'incl_ns' => 10_000_000, 'self_alloc' => 1024, 'incl_alloc' => 1024],
+            ],
+            'nodes' => [],
+            'sql' => [],
+            'http' => [],
+        ], \JSON_THROW_ON_ERROR));
+        [$rcSyn, $outSyn, $errSyn] = self::runShell([PHP_BINARY, self::binPath(), 'view', '--summary', $synthetic]);
+        $this->assertSame(0, $rcSyn, $errSyn);
+        $this->assertStringContainsString('PDOHelper::load', $outSyn);
+        $this->assertStringContainsString('PDOHelper.php:19', $outSyn);
+        $this->assertStringNotContainsString('PDOStatement::execute', $outSyn);
     }
 }
