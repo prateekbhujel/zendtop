@@ -626,21 +626,60 @@ final class Application
         }
     }
 
+    /**
+     * Resolves CLI watch targets: explicit `name=dir` pairs, configured app names from zendtop.json,
+     * plain directories, or configured `apps` when no arguments are passed.
+     *
+     * @param list<string> $args
+     * @return array<int|string, string>
+     */
+    public static function parseWatchArgs(array $args, ?string $cwd = null): array
+    {
+        $configuredApps = ConfigLoader::loadAppsFromCwd($cwd);
+        $raw = array_values(array_filter($args, static fn (string $a): bool => '' !== $a && !str_starts_with($a, '-')));
+        if ([] === $raw) {
+            if ([] !== $configuredApps) {
+                return $configuredApps;
+            }
+
+            return [sys_get_temp_dir().\DIRECTORY_SEPARATOR.'zendtop-watch'];
+        }
+
+        /** @var array<int|string, string> $targets */
+        $targets = [];
+        foreach ($raw as $item) {
+            if (1 === preg_match('/^([A-Za-z0-9_.-]+)=(.+)$/', $item, $m)) {
+                $targets[$m[1]] = $m[2];
+            } elseif (isset($configuredApps[$item]) && !is_dir($item)) {
+                $targets[$item] = $configuredApps[$item];
+            } else {
+                $targets[] = $item;
+            }
+        }
+
+        return $targets;
+    }
+
     /** @param list<string> $args */
     private function cmdWatch(array $args): int
     {
         foreach ($args as $a) {
             if ('-h' === $a || '--help' === $a) {
-                fwrite(\STDOUT, "Usage: zendtop watch [dir...]\n");
+                fwrite(\STDOUT, "Usage: zendtop watch [dir|app|name=dir ...]\n");
+                fwrite(\STDOUT, "When no arguments are given, loads \"apps\" from zendtop.json if present.\n");
 
                 return 0;
             }
         }
-        $dirs = array_values(array_filter($args, static fn (string $a): bool => '' !== $a && !str_starts_with($a, '-')));
-        if ([] === $dirs) {
-            $dirs = [sys_get_temp_dir().'/zendtop-watch'];
+
+        try {
+            $targets = self::parseWatchArgs($args);
+        } catch (\RuntimeException $e) {
+            fwrite(\STDERR, 'Error: '.$e->getMessage()."\n");
+
+            return 2;
         }
-        foreach ($dirs as $dir) {
+        foreach ($targets as $dir) {
             if (!is_dir($dir) && !@mkdir($dir, 0750, true) && !is_dir($dir)) {
                 fwrite(\STDERR, "Unable to create watch directory: {$dir}\n");
 
@@ -648,23 +687,52 @@ final class Application
             }
         }
 
-        $targetLabel = 1 === \count($dirs) ? $dirs[0] : \count($dirs).' dirs';
+        $named = [];
+        $displayParts = [];
+        foreach ($targets as $key => $dir) {
+            if (\is_string($key)) {
+                $named[] = $key;
+                $displayParts[] = "{$key} ({$dir})";
+            } else {
+                $displayParts[] = $dir;
+            }
+        }
+
+        if (\count($named) === \count($targets) && [] !== $named) {
+            $targetLabel = implode(', ', $named);
+        } elseif (1 === \count($targets)) {
+            $targetLabel = (string) reset($targets);
+        } else {
+            $targetLabel = \count($targets).' dirs';
+        }
+
         if (!stream_isatty(\STDOUT) || !stream_isatty(\STDIN)) {
-            fwrite(\STDOUT, 'Watching '.implode(', ', $dirs)." (interactive TTY required for TUI).\n");
+            fwrite(\STDOUT, 'Watching '.implode(', ', $displayParts)." (interactive TTY required for TUI).\n");
 
             return 0;
         }
 
-        $firstDir = $dirs[0];
-        $hint = 'Watching '.implode(', ', $dirs)."\n\n"
+        $iniLines = [];
+        $shown = 0;
+        foreach ($targets as $key => $dir) {
+            if ($shown >= 4) {
+                break;
+            }
+            $appTag = \is_string($key) ? "  zendtop.app={$key}" : '';
+            $iniLines[] = "  zendtop.output_dir={$dir}{$appTag}";
+            $shown++;
+        }
+        if (\count($targets) > 4) {
+            $iniLines[] = '  ... (+'.(\count($targets) - 4).' more)';
+        }
+        $hint = 'Watching '.implode(', ', $displayParts)."\n\n"
             ."In php.ini:\n"
-            ."  zendtop.output_dir={$firstDir}\n"
-            ."  zendtop.trigger=<secret>   (required on prod)\n"
-            ."  zendtop.app=my-app         (optional, for multi-app)\n\n"
+            .implode("\n", $iniLines)."\n"
+            ."  zendtop.trigger=<secret>   (required on prod)\n\n"
             ."Trigger one request:\n"
-            ."  curl -H \"X-ZendTop: <secret>\" https://your-app.com/slow-page";
+            .'  curl -H "X-ZendTop: <secret>" https://your-app.com/slow-page';
 
-        $watch = new WatchApp($this->createDriver(), $dirs, 'watch', $targetLabel, $hint);
+        $watch = new WatchApp($this->createDriver(), $targets, 'watch', $targetLabel, $hint);
         $watch->run();
 
         return 0;
@@ -1590,6 +1658,15 @@ TEXT);
     {
         $cwd = getcwd() ?: '.';
         $docrootHint = is_dir($cwd.'/public') ? 'public/' : basename($cwd);
+        $configuredApps = [];
+        try {
+            $configuredApps = ConfigLoader::loadAppsFromCwd($cwd);
+        } catch (\RuntimeException) {
+            $configuredApps = [];
+        }
+        $watchDetail = [] !== $configuredApps
+            ? 'Watch configured apps: '.implode(', ', array_keys($configuredApps))
+            : 'Stream live profiles from PHP-FPM, workers, or multiple apps';
         $menu = new ChoiceMenu(
             'v'.self::VERSION,
             'What do you want to do?',
@@ -1598,7 +1675,7 @@ TEXT);
                 new ChoiceOption('B', 'Profile a PHP script', 'Pick a .php file or run any PHP command', 'run'),
                 new ChoiceOption('C', 'Compare two profiles', 'See what got faster, slower, or disappeared', 'diff'),
                 new ChoiceOption('D', 'Check a profile', 'Catch SQL N+1, HTTP loops, or CI budget regressions', 'check'),
-                new ChoiceOption('E', 'Watch a profile folder', 'Stream live profiles from PHP-FPM or workers', 'watch'),
+                new ChoiceOption('E', 'Watch profile folders', $watchDetail, 'watch'),
                 new ChoiceOption('H', 'Show all commands', 'Print the full CLI reference', 'help'),
             ],
             '↑/↓ move · Enter select · Esc cancel',
@@ -1655,12 +1732,68 @@ TEXT);
     private function cmdInteractiveWatch(): int
     {
         $defaultDir = sys_get_temp_dir().\DIRECTORY_SEPARATOR.'zendtop-watch';
+        try {
+            $configuredApps = ConfigLoader::loadAppsFromCwd();
+        } catch (\RuntimeException $e) {
+            fwrite(\STDERR, 'Warning: '.$e->getMessage()."\n");
+            $configuredApps = [];
+        }
+
+        if ([] !== $configuredApps) {
+            $appNames = array_keys($configuredApps);
+            $menu = new ChoiceMenu(
+                'Watch profiles',
+                'Choose which projects to watch',
+                [
+                    new ChoiceOption('A', 'Watch all configured apps', implode(', ', $appNames).' (from zendtop.json)', 'all_apps'),
+                    new ChoiceOption('B', 'Pick specific apps', 'Toggle apps from zendtop.json with checkboxes', 'pick_apps'),
+                    new ChoiceOption('C', 'Watch multiple custom projects', 'Enter name=dir pairs and optionally save to zendtop.json', 'multi'),
+                    new ChoiceOption('D', 'Default watch folder', $defaultDir, 'default'),
+                ],
+            );
+            $choice = $menu->pick($this->createDriver());
+            if (null === $choice) {
+                return 0;
+            }
+            if ('all_apps' === $choice->value) {
+                return $this->cmdWatch([]);
+            }
+            if ('pick_apps' === $choice->value) {
+                $letters = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H'];
+                $opts = [];
+                $defaults = [];
+                foreach ($appNames as $idx => $name) {
+                    $opts[] = new ChoiceOption($letters[$idx] ?? (string) ($idx + 1), $name, $configuredApps[$name], $name);
+                    $defaults[] = $idx;
+                }
+                $picker = new ChoiceMenu(
+                    'Configured apps',
+                    'Select apps to watch together',
+                    $opts,
+                    'Space toggle · ↑/↓ move · Enter watch · Esc cancel',
+                );
+                $picked = $picker->pickMany($this->createDriver(), $defaults);
+                if (null === $picked || [] === $picked) {
+                    return 0;
+                }
+                $args = array_map(static fn (ChoiceOption $o): string => (string) $o->value, $picked);
+
+                return $this->cmdWatch($args);
+            }
+            if ('multi' === $choice->value) {
+                return $this->promptInteractiveMultiProjectWatch();
+            }
+
+            return $this->cmdWatch([$defaultDir]);
+        }
+
         $menu = new ChoiceMenu(
             'Watch profiles',
-            'Choose directory to watch',
+            'Choose directory or projects to watch',
             [
                 new ChoiceOption('A', 'Default watch folder', $defaultDir, 'default'),
-                new ChoiceOption('B', 'Custom directory', 'Enter a PHP-FPM or worker output_dir path', 'custom'),
+                new ChoiceOption('B', 'Single custom directory', 'Enter one PHP-FPM or worker output_dir path', 'custom'),
+                new ChoiceOption('C', 'Multiple projects / apps', 'Enter name=dir pairs (saved to zendtop.json for zero-flag watch)', 'multi'),
             ],
         );
         $choice = $menu->pick($this->createDriver());
@@ -1670,6 +1803,9 @@ TEXT);
         if ('default' === $choice->value) {
             return $this->cmdWatch([]);
         }
+        if ('multi' === $choice->value) {
+            return $this->promptInteractiveMultiProjectWatch();
+        }
 
         $dir = ChoiceMenu::text($this->createDriver(), 'Profile directory path', $defaultDir, $defaultDir);
         if (null === $dir || '' === $dir) {
@@ -1677,6 +1813,72 @@ TEXT);
         }
 
         return $this->cmdWatch([$dir]);
+    }
+
+    private function promptInteractiveMultiProjectWatch(): int
+    {
+        $raw = ChoiceMenu::text(
+            $this->createDriver(),
+            'Apps to watch (name=path, separated by spaces)',
+            'api=tmp/api billing=tmp/billing',
+            '',
+        );
+        if (null === $raw || '' === trim($raw)) {
+            return 0;
+        }
+        $normalized = '';
+        $inQuote = null;
+        for ($i = 0, $n = \strlen($raw); $i < $n; $i++) {
+            $ch = $raw[$i];
+            if (null !== $inQuote) {
+                if ($ch === $inQuote) {
+                    $inQuote = null;
+                }
+                $normalized .= $ch;
+            } elseif ('"' === $ch || "'" === $ch) {
+                $inQuote = $ch;
+                $normalized .= $ch;
+            } elseif (',' === $ch) {
+                $normalized .= ' ';
+            } else {
+                $normalized .= $ch;
+            }
+        }
+        $tokens = self::splitCommandLine($normalized);
+        if ([] === $tokens) {
+            return 0;
+        }
+
+        $namedApps = [];
+        foreach ($tokens as $tok) {
+            if (1 === preg_match('/^([A-Za-z0-9_.-]+)=(.+)$/', $tok, $m)) {
+                $namedApps[$m[1]] = $m[2];
+            }
+        }
+        if ([] !== $namedApps) {
+            $saveMenu = new ChoiceMenu(
+                'Save apps',
+                'Save these apps to zendtop.json for zero-flag `zendtop watch`?',
+                [
+                    new ChoiceOption('A', 'Save to zendtop.json and watch', implode(', ', array_keys($namedApps)), 'save'),
+                    new ChoiceOption('B', 'Watch once without saving', 'Do not modify zendtop.json', 'once'),
+                ],
+            );
+            $saveChoice = $saveMenu->pick($this->createDriver());
+            if (null === $saveChoice) {
+                return 0;
+            }
+            if ('save' === $saveChoice->value) {
+                try {
+                    ConfigLoader::writeApps(ConfigLoader::FILENAME, $namedApps);
+                    fwrite(\STDOUT, "  Saved apps to zendtop.json\n");
+                } catch (\RuntimeException $e) {
+                    fwrite(\STDERR, 'Warning: could not save zendtop.json: '.$e->getMessage()."\n");
+                }
+            }
+        }
+
+        return $this->cmdWatch($tokens);
     }
 
     /** @return list<string>|null */

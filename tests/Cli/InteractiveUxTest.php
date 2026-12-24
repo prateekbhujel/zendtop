@@ -483,5 +483,98 @@ PY;
         $customMeta = json_decode((string) file_get_contents($customOut), true, 512, \JSON_THROW_ON_ERROR)['meta'] ?? [];
         $this->assertSame('custom', $customMeta['internals_mode'] ?? null);
         $this->assertSame(['str_*'], $customMeta['extra_internals'] ?? null);
+
+        // 6. Interactive home menu surfaces configured multi-project apps and lets user open watch chooser
+        $mpDir = $this->tmpDir().'/pty-apps';
+        mkdir($mpDir, 0700, true);
+        ConfigLoader::writeApps($mpDir.'/zendtop.json', [
+            'api' => 'profiles/api',
+            'billing' => 'profiles/billing',
+        ]);
+        [$rcMp, $outMp] = self::runShell([
+            'python3', '-c', $py,
+            json_encode([
+                ['Watch configured apps: api, billing', 'e'],
+                ['Watch all configured apps', "\x1b"],
+            ]),
+            $mpDir,
+            PHP_BINARY, self::binPath(),
+        ]);
+        $this->assertSame(0, $rcMp, Ansi::strip($outMp));
+        $plainMp = Ansi::strip($outMp);
+        $this->assertStringContainsString('Watch configured apps: api, billing', $plainMp);
+        $this->assertStringContainsString('Pick specific apps', $plainMp);
+    }
+
+    public function testMultiProjectAppsConfigWatchResolutionAndRoundTrip(): void
+    {
+        $dir = $this->tmpDir().'/multi-proj';
+        mkdir($dir, 0700, true);
+        $cfg = $dir.'/zendtop.json';
+
+        $this->assertSame([], ConfigLoader::loadAppsFromCwd($dir));
+
+        // Write check rules first, then write apps: both sections must survive round-trips.
+        ConfigLoader::writeStarter($cfg, ['no_n1' => true, 'max_sql' => 25], ['no_new_n1' => true]);
+        ConfigLoader::writeApps($cfg, [
+            'api' => 'profiles/api',
+            'billing' => 'profiles/billing',
+        ]);
+
+        // Re-running writeStarter must NOT clobber apps!
+        ConfigLoader::writeStarter($cfg, ['no_n1' => false], []);
+        $apps = ConfigLoader::loadAppsFromCwd($dir);
+        $this->assertSame([
+            'api' => $dir.\DIRECTORY_SEPARATOR.'profiles/api',
+            'billing' => $dir.\DIRECTORY_SEPARATOR.'profiles/billing',
+        ], $apps);
+        $this->assertSame(25, ConfigLoader::loadRulesFromCwd(false, $dir)['max_sql'] ?? null);
+
+        // parseWatchArgs: zero args loads configured apps
+        $this->assertSame($apps, Application::parseWatchArgs([], $dir));
+
+        // parseWatchArgs: single configured app name resolves to that app
+        $this->assertSame(['api' => $apps['api']], Application::parseWatchArgs(['api'], $dir));
+
+        // parseWatchArgs: explicit name=dir pairs + Windows absolute drive paths never misparsed as name=dir
+        $parsed = Application::parseWatchArgs(['svc-a=/tmp/a', 'C:\\profiles\\win-app'], $dir);
+        $this->assertSame(['svc-a' => '/tmp/a', 0 => 'C:\\profiles\\win-app'], $parsed);
+
+        // Non-TTY `zendtop watch` with zero args auto-loads configured apps and creates missing dirs
+        $cwd = getcwd();
+        try {
+            chdir($dir);
+            [$rc, $out] = self::runShell([PHP_BINARY, self::binPath(), 'watch']);
+            $this->assertSame(0, $rc, $out);
+            $this->assertStringContainsString('Watching api (', $out);
+            $this->assertStringContainsString('billing (', $out);
+            $this->assertTrue(is_dir($dir.'/profiles/api'));
+            $this->assertTrue(is_dir($dir.'/profiles/billing'));
+        } finally {
+            chdir($cwd);
+        }
+
+        // Validation rejects invalid apps sections (list, empty app name, empty path, unknown section)
+        foreach (['{"apps":["a"]}', '{"apps":{"":"dir"}}', '{"apps":{"api":""}}', '{"weird":{}}'] as $bad) {
+            file_put_contents($cfg, $bad);
+            try {
+                ConfigLoader::loadAppsFromCwd($dir);
+                $this->fail("Invalid config should have thrown: {$bad}");
+            } catch (\RuntimeException) {
+                $this->assertTrue(true);
+            }
+        }
+
+        // Invalid zendtop.json in cwd returns exit 2 cleanly on `zendtop watch`
+        file_put_contents($cfg, '{"apps":{"\u001b[31m":"dir"}}');
+        $cwd = getcwd();
+        try {
+            chdir($dir);
+            [$rcBad, $outBad] = self::runShell([PHP_BINARY, self::binPath(), 'watch']);
+            $this->assertSame(2, $rcBad, $outBad);
+            $this->assertStringNotContainsString("\x1b[31m", $outBad);
+        } finally {
+            chdir($cwd);
+        }
     }
 }

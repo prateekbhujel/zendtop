@@ -20,7 +20,7 @@ final class WatchApp
     /** @var list<WatchEntry> Newest request first */
     public array $profiles = [];
 
-    /** @var list<string> */
+    /** @var list<array{dir: string, app: string}> */
     private readonly array $watchDirs;
 
     /** @var array<string, int> Monotonic sequence numbers by profile path. */
@@ -36,7 +36,7 @@ final class WatchApp
 
     private readonly string $targetLabel;
 
-    /** @param string|list<string> $watchDir */
+    /** @param string|array<int|string, string> $watchDir */
     public function __construct(
         private readonly TerminalDriver $driver,
         string|array $watchDir,
@@ -44,7 +44,18 @@ final class WatchApp
         string $targetLabel,
         private readonly string $emptyHint,
     ) {
-        $this->watchDirs = \is_array($watchDir) ? array_values($watchDir) : [$watchDir];
+        if (\is_string($watchDir)) {
+            $this->watchDirs = [['dir' => $watchDir, 'app' => '']];
+        } else {
+            $dirs = [];
+            foreach ($watchDir as $key => $dir) {
+                $dirs[] = [
+                    'dir' => $dir,
+                    'app' => \is_string($key) ? Format::sanitizeText($key) : '',
+                ];
+            }
+            $this->watchDirs = $dirs;
+        }
         $this->targetLabel = Format::sanitizeText($targetLabel);
     }
 
@@ -133,15 +144,20 @@ final class WatchApp
      */
     public function pollDirectory(): int
     {
-        $files = [];
-        foreach ($this->watchDirs as $dir) {
+        /** @var array<string, string> $fileApps */
+        $fileApps = [];
+        foreach ($this->watchDirs as $target) {
+            $dir = $target['dir'];
             if (!is_dir($dir)) {
                 continue;
             }
             foreach (glob(rtrim($dir, '/\\').'/*.ztp') ?: [] as $f) {
-                $files[] = $f;
+                if (!isset($fileApps[$f])) {
+                    $fileApps[$f] = $target['app'];
+                }
             }
         }
+        $files = array_keys($fileApps);
         usort($files, static fn (string $a, string $b): int => (basename($a) <=> basename($b)) ?: ($a <=> $b));
 
         if ([] !== $this->seenFiles) {
@@ -174,7 +190,7 @@ final class WatchApp
             $this->seenFiles[$file] = true;
             try {
                 $profile = ProfileLoader::loadFile($file);
-                $entry = WatchEntry::fromProfile($profile);
+                $entry = WatchEntry::fromProfile($profile, $fileApps[$file] ?? '');
                 unset($profile);
 
                 array_unshift($this->profiles, $entry);
@@ -312,6 +328,11 @@ final class WatchApp
     private function distinctApps(): array
     {
         $seen = [];
+        foreach ($this->watchDirs as $target) {
+            if ('' !== $target['app']) {
+                $seen[$target['app']] = true;
+            }
+        }
         foreach ($this->profiles as $p) {
             if ('' !== $p->app) {
                 $seen[$p->app] = true;
@@ -427,7 +448,20 @@ final class WatchApp
         if (null !== $this->appFilter) {
             $statItems[] = Ansi::style(Theme::TEAL, Theme::BG, true).'app '.$this->appFilter;
         } elseif (\count($apps) > 1) {
-            $statItems[] = Ansi::style(Theme::MUTED, Theme::BG).\count($apps).' apps';
+            $counts = array_fill_keys($apps, 0);
+            foreach ($this->profiles as $p) {
+                if ('' !== $p->app && isset($counts[$p->app])) {
+                    $counts[$p->app]++;
+                }
+            }
+            $parts = [];
+            foreach ($counts as $name => $n) {
+                $parts[] = "{$name}:{$n}";
+            }
+            $breakdown = implode(' ', $parts);
+            $statItems[] = \strlen($breakdown) <= 28
+                ? Ansi::style(Theme::TEAL, Theme::BG).$breakdown
+                : Ansi::style(Theme::MUTED, Theme::BG).\count($apps).' apps';
         }
         $sep = Ansi::style(Theme::BORDER, Theme::BG).' · ';
         $strip = '';

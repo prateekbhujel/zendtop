@@ -604,4 +604,76 @@ final class TuiTest extends TestCase
         $this->assertNull($watch->baselineProfile);
         $this->assertNull($watch->resolveBaselineProfile());
     }
+
+    public function testWatchAppMultiProjectFallbackAppNamesBreakdownAndCrossAppDiff(): void
+    {
+        $dirApi = $this->tmpDir().'/mp-api';
+        $dirBill = $this->tmpDir().'/mp-billing';
+        $dirWorker = $this->tmpDir().'/mp-worker';
+        mkdir($dirApi, 0700, true);
+        mkdir($dirBill, 0700, true);
+        mkdir($dirWorker, 0700, true);
+
+        // No meta.app -> must derive 'api' from configured directory mapping
+        file_put_contents($dirApi.'/1000-01.ztp', json_encode([
+            'version' => 1,
+            'meta' => ['script' => 'orders.php', 'http_method' => 'GET', 'http_uri' => '/orders', 'http_status' => 200, 'wall_ns' => 12_000_000, 'peak_mem_bytes' => 2_000_000, 'total_sql' => 4],
+        ], \JSON_THROW_ON_ERROR));
+
+        // Explicit meta.app takes priority over directory mapping
+        file_put_contents($dirBill.'/1000-02.ztp', json_encode([
+            'version' => 1,
+            'meta' => ['app' => 'billing-v2', 'script' => 'charge.php', 'http_method' => 'POST', 'http_uri' => '/charge', 'http_status' => 200, 'wall_ns' => 25_000_000, 'peak_mem_bytes' => 3_000_000, 'total_sql' => 8],
+        ], \JSON_THROW_ON_ERROR));
+
+        $watch = new WatchApp(
+            self::dummyDriver(),
+            ['api' => $dirApi, 'billing' => $dirBill, 'worker' => $dirWorker],
+            'watch',
+            'api, billing, worker',
+            'hint',
+        );
+        $this->assertSame(2, $watch->pollDirectory());
+
+        // Newest-first: billing-v2 (index 0), api (index 1)
+        $this->assertSame('billing-v2', $watch->profiles[0]->app);
+        $this->assertSame('api', $watch->profiles[1]->app);
+
+        // Strict 80x22 fit with multi-app header and App column
+        $f80 = $watch->renderFrame(80, 22);
+        preg_match_all('/\e\[(\d+);1H(.*?)\e\[K/s', $f80, $rowsMatch, \PREG_SET_ORDER);
+        $this->assertSame(22, \count($rowsMatch));
+        foreach ($rowsMatch as $rm) {
+            $this->assertLessThan(81, Ansi::visibleLen($rm[2]), "WatchApp row {$rm[1]} exceeded 80 cols");
+        }
+
+        // Wide frame shows per-app counts or app summary cleanly
+        $wide = Ansi::strip($watch->renderFrame(132, 30));
+        $this->assertStringContainsString('api, billing, worker', $wide);
+        $this->assertStringContainsString('billing-v2', $wide);
+
+        // Pin baseline on api, cycle filter to billing-v2, and diff across apps
+        $watch->handleKey('down');
+        $this->assertSame('api', $watch->profiles[$watch->cursor]->app);
+        $this->assertSame('stay', $watch->handleKey('b'));
+
+        // Cycle 'a': api -> billing -> billing-v2
+        $watch->handleKey('a');
+        $this->assertSame('api', $watch->appFilter);
+        $watch->handleKey('a');
+        $this->assertSame('billing', $watch->appFilter);
+        $watch->handleKey('a');
+        $this->assertSame('billing-v2', $watch->appFilter);
+
+        $this->assertSame('diff', $watch->handleKey('d'));
+        $base = $watch->resolveBaselineProfile();
+        $this->assertNotNull($base);
+        $this->assertSame('/orders', $base->httpUri);
+
+        // Cycle through worker and back to all
+        $watch->handleKey('a');
+        $this->assertSame('worker', $watch->appFilter);
+        $watch->handleKey('a');
+        $this->assertNull($watch->appFilter);
+    }
 }

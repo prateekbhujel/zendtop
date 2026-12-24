@@ -41,13 +41,14 @@ final readonly class WatchEntry
         public int $txHttpCount = 0,
     ) {}
 
-    public static function fromProfile(Profile $p): self
+    public static function fromProfile(Profile $p, string $fallbackApp = ''): self
     {
         $diags = $p->diagnostics();
         $top = $diags[0] ?? null;
         $topFinding = null !== $top
             ? "{$top->badge} {$top->title} ({$top->impact}) · {$top->shortLocation()}"
             : null;
+        $app = '' !== $p->app ? $p->app : Format::sanitizeText($fallbackApp);
 
         return new self(
             sourcePath: $p->sourcePath,
@@ -68,7 +69,7 @@ final readonly class WatchEntry
             compileCount: $p->compileCount,
             totalHttp: $p->totalHttp,
             httpLoops: $p->httpNPlusOneCount(),
-            app: $p->app,
+            app: $app,
             nodesDropped: $p->nodesDropped,
             sessionNs: $p->sessionNs,
             hasSessionFinding: \in_array(Diagnostic::KIND_SESSION, array_column($diags, 'kind'), true),
