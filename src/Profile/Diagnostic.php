@@ -16,6 +16,7 @@ final readonly class Diagnostic
     public const KIND_SESSION = 'session';
     public const KIND_GC = 'gc';
     public const KIND_COMPILE = 'compile';
+    public const KIND_RETENTION = 'retention';
     public const KIND_MEMORY = 'memory';
     public const KIND_CPU = 'cpu';
 

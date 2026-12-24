@@ -236,6 +236,50 @@ final class ProfileLoader
             }
         }
 
+        $workerStartMem = null;
+        $workerEndMem = null;
+        $workerRetained = null;
+        $workerGcRootsDelta = null;
+        $workerLiveObjectsDelta = null;
+        $workerObjectsTruncated = false;
+        $workerGrownClasses = [];
+        if (\is_array($meta['worker_memory'] ?? null)) {
+            $wm = $meta['worker_memory'];
+            if (isset($wm['start_bytes']) && \is_int($wm['start_bytes'])) {
+                $workerStartMem = max(0, $wm['start_bytes']);
+            }
+            if (isset($wm['end_bytes']) && \is_int($wm['end_bytes'])) {
+                $workerEndMem = max(0, $wm['end_bytes']);
+            }
+            if (isset($wm['retained_bytes']) && \is_int($wm['retained_bytes'])) {
+                $workerRetained = $wm['retained_bytes'];
+            }
+            if (isset($wm['gc_roots_delta']) && \is_int($wm['gc_roots_delta'])) {
+                $workerGcRootsDelta = $wm['gc_roots_delta'];
+            }
+            if (isset($wm['live_objects_delta']) && \is_int($wm['live_objects_delta'])) {
+                $workerLiveObjectsDelta = $wm['live_objects_delta'];
+            }
+            $workerObjectsTruncated = (bool) ($wm['objects_truncated'] ?? false);
+            if (\is_array($wm['grown_classes'] ?? null)) {
+                foreach (\array_slice($wm['grown_classes'], 0, 16) as $gc) {
+                    if (!\is_array($gc) || !\is_string($gc['class'] ?? null)) {
+                        continue;
+                    }
+                    $delta = (int) ($gc['delta'] ?? 0);
+                    $live = (int) ($gc['live'] ?? 0);
+                    if ($delta <= 0) {
+                        continue;
+                    }
+                    $workerGrownClasses[] = [
+                        'class' => Format::cleanFuncName(Format::sanitizeText($gc['class'])),
+                        'delta' => $delta,
+                        'live' => max(0, $live),
+                    ];
+                }
+            }
+        }
+
         $extraInternals = [];
         if (\is_array($meta['extra_internals'] ?? null)) {
             foreach ($meta['extra_internals'] as $pat) {
@@ -302,6 +346,13 @@ final class ProfileLoader
             redisDropped: (int) ($meta['redis_dropped'] ?? 0),
             redisEvents: $redisEvents,
             redisTracked: $redisTracked,
+            workerStartMemBytes: $workerStartMem,
+            workerEndMemBytes: $workerEndMem,
+            workerRetainedBytes: $workerRetained,
+            workerGcRootsDelta: $workerGcRootsDelta,
+            workerLiveObjectsDelta: $workerLiveObjectsDelta,
+            workerObjectsTruncated: $workerObjectsTruncated,
+            workerGrownClasses: $workerGrownClasses,
         );
     }
 

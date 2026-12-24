@@ -251,6 +251,43 @@ final class HtmlFlamegraphExporter
 
         $txHttpEvents = $profile->transactionHttpEvents();
 
+        $diagnostics = [];
+        foreach ($profile->diagnostics(false) as $d) {
+            $nodeId = null;
+            if (null !== $d->funcId) {
+                $hottest = $profile->hottestNodeForFunc($d->funcId, \ZendTop\Profile\Diagnostic::KIND_MEMORY === $d->kind ? 'memory' : 'time');
+                if (null !== $hottest) {
+                    $nodeId = $hottest->id;
+                }
+            }
+            $diagnostics[] = [
+                'kind' => $d->kind,
+                'badge' => $d->badge,
+                'title' => Format::cleanFuncName($d->title),
+                'impact' => $d->impact,
+                'summary' => $d->summary,
+                'advice' => $d->advice,
+                'loc' => self::location($d->file, $d->line, ''),
+                'metrics' => $d->metrics,
+                'callPath' => $d->callPath,
+                'sql' => $d->sqlQuery,
+                'nodeId' => $nodeId,
+            ];
+        }
+
+        $workerMemory = null;
+        if (null !== $profile->workerRetainedBytes) {
+            $workerMemory = [
+                'startBytes' => $profile->workerStartMemBytes ?? 0,
+                'endBytes' => $profile->workerEndMemBytes ?? 0,
+                'retainedBytes' => $profile->workerRetainedBytes,
+                'gcRootsDelta' => $profile->workerGcRootsDelta ?? 0,
+                'liveObjectsDelta' => $profile->workerLiveObjectsDelta ?? 0,
+                'truncated' => $profile->workerObjectsTruncated,
+                'grownClasses' => $profile->workerGrownClasses,
+            ];
+        }
+
         return [
             'meta' => [
                 'script' => $profile->reportScript(),
@@ -287,9 +324,11 @@ final class HtmlFlamegraphExporter
                 'dropped' => $profile->sqlDropped + $profile->httpDropped + $profile->redisDropped + $profile->nodesDropped,
                 'nodesDropped' => $profile->nodesDropped,
                 'timelineTotal' => \count($events),
+                'workerMemory' => $workerMemory,
             ],
             'nodes' => $nodes,
             'classes' => self::buildClasses($profile),
+            'diagnostics' => $diagnostics,
             'sql' => $sqlGroups,
             'http' => $httpGroups,
             'redis' => $redisGroups,
@@ -666,6 +705,23 @@ final class HtmlFlamegraphExporter
     background:var(--panel); border:1px solid var(--border); border-radius:var(--radius-sm);
     padding:7px 11px; font-size:12px; display:flex; justify-content:space-between; gap:10px; align-items:center;
   }
+  .diag-list { display:flex; flex-direction:column; gap:10px; }
+  .diag-card {
+    background:var(--panel); border:1px solid var(--border); border-radius:var(--radius);
+    padding:12px 14px; display:flex; flex-direction:column; gap:7px;
+  }
+  .diag-head { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:6px 12px; }
+  .diag-left { display:flex; flex-wrap:wrap; align-items:center; gap:8px; min-width:0; }
+  .diag-title { color:var(--fg-bright); font:600 13px/1.3 var(--font-mono); overflow-wrap:anywhere; }
+  .diag-impact { color:var(--copper); font:600 12px/1.2 var(--font-mono); white-space:nowrap; }
+  .diag-advice { color:var(--fg); font-size:13px; line-height:1.45; }
+  .diag-meta { display:flex; flex-wrap:wrap; gap:6px 14px; font:11px/1.4 var(--font-mono); color:var(--muted); }
+  .diag-meta b { color:var(--fg-bright); font-weight:600; }
+  .diag-sql {
+    background:var(--bg); border:1px solid var(--border); border-radius:var(--radius-sm);
+    padding:7px 10px; font:12px/1.4 var(--font-mono); color:var(--fg); overflow-wrap:anywhere;
+  }
+  .diag-foot { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px; font:11px/1.3 var(--font-mono); color:var(--muted); }
   @media (max-width:760px) {
     .kpi-grid { grid-template-columns:repeat(2, minmax(0, 1fr)); gap:12px 0; padding:12px 0; }
     .kpi-card { padding:0 12px; gap:2px; }
@@ -816,6 +872,7 @@ window.ZendTopReport = (function () {
       + `<div class="zt-chart"></div>`
       + `<div class="zt-details" aria-live="polite">Select a frame to zoom in.</div>`
       + `</div>`
+      + `<div class="zt-tab-panel zt-diag-wrap" data-tab="findings" role="tabpanel" hidden></div>`
       + `<div class="zt-tab-panel zt-io-wrap" data-tab="io" role="tabpanel" hidden></div>`
       + `<div class="zt-tab-panel zt-classes-wrap" data-tab="classes" role="tabpanel" hidden></div>`
       + `<div class="zt-tab-panel zt-waterfall-wrap" data-tab="waterfall" role="tabpanel" hidden></div>`;
@@ -873,6 +930,7 @@ window.ZendTopReport = (function () {
     const crumbsEl = container.querySelector('.zt-crumbs');
     const chartEl = container.querySelector('.zt-chart');
     const detailsEl = container.querySelector('.zt-details');
+    const diagEl = container.querySelector('.zt-diag-wrap');
     const ioEl = container.querySelector('.zt-io-wrap');
     const classesEl = container.querySelector('.zt-classes-wrap');
     const wfEl = container.querySelector('.zt-waterfall-wrap');
@@ -1335,6 +1393,45 @@ window.ZendTopReport = (function () {
         + extra;
     }
 
+    function renderDiagnosticsTab() {
+      const diags = data.diagnostics || [];
+      if (!diags.length) {
+        diagEl.innerHTML = '';
+        return;
+      }
+      const badgeCls = k => (k === 'n+1' || k === 'tx_http' || k === 'retention') ? 'flag-n1'
+        : (k === 'sql_dup' || k === 'gc') ? 'flag-dup'
+        : (k === 'http' || k === 'http_seq') ? 'flag-http'
+        : (k === 'sql_slow' || k === 'redis' || k === 'session' || k === 'compile') ? 'flag-slow'
+        : 'flag-ok';
+      const cards = diags.map((d, idx) => {
+        const metricsHtml = Object.entries(d.metrics || {})
+          .map(([k, v]) => `<span>${esc(k)}: <b>${esc(v)}</b></span>`)
+          .join('');
+        const sqlHtml = d.sql ? `<div class="diag-sql">${esc(d.sql)}</div>` : '';
+        const pathHtml = (d.callPath && d.callPath.length)
+          ? `<span>${d.callPath.slice(-4).map(esc).join(' &rsaquo; ')}</span>`
+          : (d.loc ? `<span>${esc(d.loc)}</span>` : '<span></span>');
+        const jumpHtml = d.nodeId !== null && d.nodeId !== undefined
+          ? `<button type="button" class="diag-jump-btn" data-di="${idx}">Show in flamegraph</button>`
+          : '';
+        return `<article class="diag-card">`
+          + `<div class="diag-head"><div class="diag-left"><span class="flag ${badgeCls(d.kind)}">${esc(d.badge)}</span><span class="diag-title">${esc(d.title)}</span></div><span class="diag-impact">${esc(d.impact)}</span></div>`
+          + `<div class="diag-advice">${esc(d.advice)}</div>`
+          + `<div class="diag-meta">${metricsHtml}</div>`
+          + sqlHtml
+          + `<div class="diag-foot">${pathHtml}${jumpHtml}</div>`
+          + `</article>`;
+      }).join('');
+      diagEl.innerHTML = `<div class="section-title"><span>Findings (${diags.length})</span><span class="sec-meta">Measured runtime evidence</span></div><div class="diag-list">${cards}</div>`;
+      diagEl.querySelectorAll('.diag-jump-btn').forEach(btn => {
+        btn.addEventListener('click', () => {
+          const d = diags[Number(btn.dataset.di)];
+          if (d) jumpToCaller(d.nodeId, d.loc || d.title, d.title, `${d.badge} ${d.impact}`, true);
+        });
+      });
+    }
+
     function renderIoTables() {
       let html = '';
       const sql = data.sql || [];
@@ -1585,6 +1682,7 @@ window.ZendTopReport = (function () {
     renderDiff();
     renderAnatomy();
     renderFindings();
+    renderDiagnosticsTab();
     renderIoTables();
     renderClasses();
     renderWaterfall();
@@ -1631,6 +1729,7 @@ window.ZendTopReport = (function () {
     const pills = [];
     if (data.diff) pills.push({ tab: 'diff', label: 'Comparison' });
     pills.push({ tab: 'flame', label: 'Flamegraph' });
+    if ((data.diagnostics || []).length > 0) pills.push({ tab: 'findings', label: 'Findings', count: data.diagnostics.length });
     const ioCount = (data.sql || []).length + (data.http || []).length + (data.redis || []).length;
     if (ioCount > 0) pills.push({ tab: 'io', label: 'I/O', count: ioCount });
     if ((data.classes || []).length > 0) pills.push({ tab: 'classes', label: 'Classes', count: data.classes.length });

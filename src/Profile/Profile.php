@@ -42,6 +42,7 @@ final class Profile
      * @param list<HttpEvent>          $httpEvents
      * @param array<int, WorkerDtorCall> $workerDtorCalls
      * @param list<RedisEvent>         $redisEvents
+     * @param list<array{class: string, delta: int, live: int}> $workerGrownClasses
      */
     public function __construct(
         public readonly string $sourcePath,
@@ -99,12 +100,78 @@ final class Profile
         public readonly int $redisDropped = 0,
         public readonly array $redisEvents = [],
         public readonly bool $redisTracked = false,
+        public readonly ?int $workerStartMemBytes = null,
+        public readonly ?int $workerEndMemBytes = null,
+        public readonly ?int $workerRetainedBytes = null,
+        public readonly ?int $workerGcRootsDelta = null,
+        public readonly ?int $workerLiveObjectsDelta = null,
+        public readonly bool $workerObjectsTruncated = false,
+        public readonly array $workerGrownClasses = [],
     ) {}
 
     public function hasSessionFinding(): bool
     {
         return $this->sessionCalls > 0 && $this->sessionNs >= 10_000_000
             && ($this->sessionNs >= 50_000_000 || $this->sessionNs / max(1, $this->durationNs()) >= 0.05);
+    }
+
+    /**
+     * Walks up the verified call tree to find the nearest enclosing caller invoked fewer times than the loop.
+     */
+    private function loopParentForNode(?CallNode $node, int $repeatCount): ?CallNode
+    {
+        if (null === $node || $repeatCount < 2) {
+            return null;
+        }
+        $seen = [$node->id => true];
+        $cur = $node->parentId >= 0 ? ($this->nodes[$node->parentId] ?? null) : null;
+        while (null !== $cur && !isset($seen[$cur->id])) {
+            $seen[$cur->id] = true;
+            if (!$cur->func->internal && !$cur->func->isEngineSynthetic() && !str_starts_with($cur->func->name, '{main') && $cur->calls < $repeatCount) {
+                return $cur;
+            }
+            $cur = $cur->parentId >= 0 ? ($this->nodes[$cur->parentId] ?? null) : null;
+        }
+
+        return null;
+    }
+
+    /**
+     * Checks whether any non-read SQL statement executed between the first and last occurrence
+     * of an identical raw SQL group. Returns null when captures are incomplete or merged.
+     */
+    private function sqlGroupHasInterveningWrite(SqlGroup $g): ?bool
+    {
+        if (1 !== $this->processes || $this->sqlDropped > 0 || !$g->identicalRaw || $g->count < 2) {
+            return null;
+        }
+        $first = null;
+        $last = null;
+        foreach ($this->sqlEvents as $idx => $ev) {
+            if ($ev->driver === $g->driver
+                && $ev->async === $g->async
+                && $ev->caller === $g->caller
+                && $ev->file === $g->file
+                && $ev->line === $g->line
+                && QueryNormalizer::normalize($ev->sql, $ev->driver) === $g->normalizedSql
+            ) {
+                if (null === $first) {
+                    $first = $idx;
+                }
+                $last = $idx;
+            }
+        }
+        if (null === $first || null === $last || $last <= $first) {
+            return null;
+        }
+        for ($i = $first + 1; $i < $last; $i++) {
+            $sql = ltrim($this->sqlEvents[$i]->sql);
+            if (!preg_match('/^(?:SELECT|WITH|SHOW|EXPLAIN|DESCRIBE|DESC|PRAGMA)\b/i', $sql)) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     public function hasCompleteWorkerDtors(): bool
@@ -509,9 +576,9 @@ final class Profile
     /**
      * @return list<Diagnostic>
      */
-    public function diagnostics(): array
+    public function diagnostics(bool $resolveTemplates = true): array
     {
-        if (null !== $this->diagnostics) {
+        if ($resolveTemplates && null !== $this->diagnostics) {
             return $this->diagnostics;
         }
 
@@ -529,8 +596,63 @@ final class Profile
             $isN1 = SqlGroup::SEVERITY_N_PLUS_ONE === $g->severity;
             $isPrepared = QueryNormalizer::hasPlaceholders($g->sampleSql);
             $coveredCallers[$g->caller] = true;
-            $displayCaller = $g->displayCaller();
+            $displayCaller = $resolveTemplates ? $g->displayCaller() : Format::cleanFuncName($g->caller);
+            $locStr = $resolveTemplates
+                ? $g->tableLocation()
+                : ('' !== $g->file ? basename(str_replace('\\', '/', $g->file)).($g->line > 0 ? ':'.$g->line : '') : $displayCaller);
+            $fileStr = $resolveTemplates ? $g->sourceFile() : $g->file;
+            $lineNum = $resolveTemplates ? $g->sourceLine() : $g->line;
             $node = $this->resolveEventNode($g->nodeId, $g->caller);
+            $loopParent = $isN1 && !$g->identicalRaw ? $this->loopParentForNode($node, $g->count) : null;
+            $interveningWrite = $isN1 && $g->identicalRaw ? $this->sqlGroupHasInterveningWrite($g) : null;
+
+            $patternLabel = match (true) {
+                $g->identicalRaw && false === $interveningWrite => 'identical SQL (0 writes in between)',
+                $g->identicalRaw && true === $interveningWrite => 'identical SQL (writes occurred in between)',
+                $g->identicalRaw => 'identical SQL',
+                $isPrepared => 'prepared (values not inspected)',
+                $g->count > 1 => 'varying SQL',
+                default => 'single query',
+            };
+
+            if ($isN1 && $g->identicalRaw && false === $interveningWrite) {
+                $advice = sprintf(
+                    'Identical query ran %dx at %s with zero writes in between. Caching the result in request memory avoids %d redundant queries.',
+                    $g->count,
+                    $locStr,
+                    $g->count - 1,
+                );
+            } elseif ($isN1 && $g->identicalRaw) {
+                $advice = sprintf('Same query %dx at %s.', $g->count, $locStr);
+            } elseif ($isN1 && null !== $loopParent) {
+                $parentName = Format::cleanFuncName($loopParent->func->name);
+                $advice = sprintf(
+                    '%s (%dx) called %s %dx at %s (%s total, %s avg). If rows can be loaded upfront, batch IDs with IN (...) or eager-load before the loop.',
+                    $parentName,
+                    $loopParent->calls,
+                    $displayCaller,
+                    $g->count,
+                    $locStr,
+                    Format::ns($g->totalNs),
+                    Format::ns($g->avgNs()),
+                );
+            } elseif ($isN1) {
+                $advice = $isPrepared
+                    ? sprintf('Prepared query ran %dx from %s (%s total, %s avg; bound values not inspected).', $g->count, $displayCaller, Format::ns($g->totalNs), Format::ns($g->avgNs()))
+                    : sprintf('Executed %dx from %s (%s total, %s avg).', $g->count, $displayCaller, Format::ns($g->totalNs), Format::ns($g->avgNs()));
+            } else {
+                $advice = sprintf('Max %s at %s (%s total).', Format::ns($g->maxNs), $locStr, Format::ns($g->totalNs));
+            }
+
+            $metrics = [
+                $g->async ? 'Sends' : 'Executions' => Format::count($g->count).'x',
+                $g->async ? 'Total send' : 'Total SQL' => Format::ns($g->totalNs).' ('.Format::pct($g->totalNs, $duration).')',
+                'Avg / Max' => Format::ns($g->avgNs()).' / '.Format::ns($g->maxNs),
+                'Pattern' => $patternLabel,
+            ];
+            if (null !== $loopParent) {
+                $metrics['Loop caller'] = Format::cleanFuncName($loopParent->func->name).' ('.$loopParent->calls.'x)';
+            }
 
             $out[] = new Diagnostic(
                 kind: $isN1 ? ($g->identicalRaw ? Diagnostic::KIND_SQL_DUP : Diagnostic::KIND_N_PLUS_ONE) : Diagnostic::KIND_SQL_SLOW,
@@ -546,26 +668,10 @@ final class Profile
                         $timeLabel,
                     )
                     : sprintf('Slow SQL max %s', Format::ns($g->maxNs)),
-                advice: $isN1
-                    ? ($g->identicalRaw
-                        ? sprintf('Same query %dx at %s.', $g->count, $g->tableLocation())
-                        : ($isPrepared
-                            ? sprintf('Prepared query ran %dx from %s (%s total, %s avg; bound values not inspected).', $g->count, $displayCaller, Format::ns($g->totalNs), Format::ns($g->avgNs()))
-                            : sprintf('Executed %dx from %s (%s total, %s avg).', $g->count, $displayCaller, Format::ns($g->totalNs), Format::ns($g->avgNs()))))
-                    : sprintf('Max %s at %s (%s total).', Format::ns($g->maxNs), $g->tableLocation(), Format::ns($g->totalNs)),
-                file: $g->sourceFile(),
-                line: $g->sourceLine(),
-                metrics: [
-                    $g->async ? 'Sends' : 'Executions' => Format::count($g->count).'x',
-                    $g->async ? 'Total send' : 'Total SQL' => Format::ns($g->totalNs).' ('.Format::pct($g->totalNs, $duration).')',
-                    'Avg / Max' => Format::ns($g->avgNs()).' / '.Format::ns($g->maxNs),
-                    'Pattern' => match (true) {
-                        $g->identicalRaw => 'identical SQL',
-                        $isPrepared => 'prepared (values not inspected)',
-                        $g->count > 1 => 'varying SQL',
-                        default => 'single query',
-                    },
-                ],
+                advice: $advice,
+                file: $fileStr,
+                line: $lineNum,
+                metrics: $metrics,
                 callPath: $this->callPathForNode($node),
                 sqlQuery: $g->normalizedSql,
                 sqlGroupIndex: $idx,
@@ -630,11 +736,12 @@ final class Profile
             $isLoop = HttpGroup::SEVERITY_N_PLUS_ONE === $hg->severity;
             $parallel = $hg->overlapNs > 0 || $hg->totalNs > $duration;
             $elapsed = Format::ns($hg->wallNs());
+            $httpCaller = $resolveTemplates ? $hg->displayCaller() : Format::cleanFuncName($hg->caller);
             $metrics = [
                 'Requests' => Format::count($hg->count).'x',
                 'Total HTTP' => $elapsed.' ('.($parallel ? 'parallel' : Format::pct($hg->wallNs(), $duration)).')',
                 'Avg / Max' => Format::ns($hg->avgNs()).' / '.Format::ns($hg->maxNs),
-                'Caller' => $hg->displayCaller(),
+                'Caller' => $httpCaller,
             ];
             if ($isLoop && $hg->totalNs > $hg->maxNs) {
                 foreach ($this->httpChains() as $chain) {
@@ -655,7 +762,7 @@ final class Profile
                         ? sprintf('%d HTTP calls (%s cumulative)', $hg->count, Format::ns($hg->totalNs))
                         : sprintf('%d HTTP calls (%s of %s)', $hg->count, Format::pct($hg->totalNs, $duration), $timeLabel))
                     : sprintf('Slow HTTP %s', Format::ns($hg->maxNs)),
-                advice: sprintf('%dx %s from %s (%s elapsed, %s avg).', $hg->count, $hg->normalizedUrl, $hg->displayCaller(), $elapsed, Format::ns($hg->avgNs())),
+                advice: sprintf('%dx %s from %s (%s elapsed, %s avg).', $hg->count, $hg->normalizedUrl, $httpCaller, $elapsed, Format::ns($hg->avgNs())),
                 file: $hg->file,
                 line: $hg->line,
                 metrics: $metrics,
@@ -718,6 +825,10 @@ final class Profile
             $node = $this->resolveEventNode($rg->nodeId, $rg->caller);
             $isLoop = RedisGroup::SEVERITY_LOOP === $rg->severity;
             $isFail = RedisGroup::SEVERITY_FAIL === $rg->severity;
+            $redisCaller = $resolveTemplates ? $rg->displayCaller() : Format::cleanFuncName($rg->caller);
+            $redisLoc = $resolveTemplates
+                ? $rg->tableLocation()
+                : ('' !== $rg->file ? basename(str_replace('\\', '/', $rg->file)).($rg->line > 0 ? ':'.$rg->line : '') : $redisCaller);
             $out[] = new Diagnostic(
                 kind: Diagnostic::KIND_REDIS,
                 badge: 'RDS',
@@ -730,10 +841,10 @@ final class Profile
                     default => sprintf('Slow Redis %s max %s', $rg->cmd, Format::ns($rg->maxNs)),
                 },
                 advice: match (true) {
-                    $isLoop => sprintf('%s called direct Redis %s %dx (%s client time). Consider batching with MGET/MSET or pipeline().', $rg->displayCaller(), $rg->cmd, $rg->count, Format::ns($rg->totalNs)),
-                    $rg->discarded => sprintf('%s queued %d commands and discarded the %s batch.', $rg->displayCaller(), $rg->totalCmds, $rg->mode),
-                    $isFail => sprintf('%s failed Redis %s at %s.', $rg->displayCaller(), $rg->cmd, $rg->tableLocation()),
-                    default => sprintf('Slowest Redis %s took %s at %s.', $rg->cmd, Format::ns($rg->maxNs), $rg->tableLocation()),
+                    $isLoop => sprintf('%s called direct Redis %s %dx (%s client time). Consider batching with MGET/MSET or pipeline().', $redisCaller, $rg->cmd, $rg->count, Format::ns($rg->totalNs)),
+                    $rg->discarded => sprintf('%s queued %d commands and discarded the %s batch.', $redisCaller, $rg->totalCmds, $rg->mode),
+                    $isFail => sprintf('%s failed Redis %s at %s.', $redisCaller, $rg->cmd, $redisLoc),
+                    default => sprintf('Slowest Redis %s took %s at %s.', $rg->cmd, Format::ns($rg->maxNs), $redisLoc),
                 },
                 file: $rg->file,
                 line: $rg->line,
@@ -831,7 +942,59 @@ final class Profile
             );
         }
 
-        // 5. Top userland memory allocator (prefers retained net memory when >= 512 KB)
+        // 4b. Worker cross-job heap and live object retention (measured outside functions at job start/end)
+        if (1 === $this->processes
+            && null !== $this->workerRetainedBytes
+            && ($this->workerRetainedBytes >= 65_536 || ($this->workerLiveObjectsDelta ?? 0) >= 10)
+        ) {
+            $retStr = Format::signedBytes($this->workerRetainedBytes);
+            $objDelta = $this->workerLiveObjectsDelta ?? 0;
+            $topClasses = [];
+            foreach (\array_slice($this->workerGrownClasses, 0, 3) as $gc) {
+                $topClasses[] = sprintf('%s +%d (%d live)', $gc['class'], $gc['delta'], $gc['live']);
+            }
+            $truncNote = $this->workerObjectsTruncated ? ' (object scan truncated)' : '';
+            if ([] !== $topClasses) {
+                $retAdvice = sprintf(
+                    'Worker heap retained %s and %+d live objects across this job (%s)%s. Check static properties, registries, or listeners holding references across jobs.',
+                    $retStr,
+                    $objDelta,
+                    implode(', ', $topClasses),
+                    $truncNote,
+                );
+            } else {
+                $retAdvice = sprintf(
+                    'Worker heap retained %s across this job with no live object growth%s (likely strings or arrays retained in static properties or globals).',
+                    $retStr,
+                    $truncNote,
+                );
+            }
+            $retMetrics = [
+                'Start -> End' => Format::bytes($this->workerStartMemBytes ?? 0).' -> '.Format::bytes($this->workerEndMemBytes ?? 0),
+                'Retained' => $retStr,
+                'Live Objects' => sprintf('%+d', $objDelta),
+                'GC Roots' => sprintf('%+d', $this->workerGcRootsDelta ?? 0),
+            ];
+            if ([] !== $topClasses) {
+                $retMetrics['Grown Classes'] = implode(', ', $topClasses);
+            }
+            $out[] = new Diagnostic(
+                kind: Diagnostic::KIND_RETENTION,
+                badge: 'RET',
+                title: [] !== $this->workerGrownClasses ? $this->workerGrownClasses[0]['class'] : 'Worker heap retention',
+                impact: $retStr.($objDelta > 0 ? sprintf(' · +%d objs', $objDelta) : ''),
+                summary: [] !== $topClasses
+                    ? sprintf('%s retained, %s', $retStr, $topClasses[0])
+                    : sprintf('%s retained across job', $retStr),
+                advice: $retAdvice,
+                file: '',
+                line: 0,
+                metrics: $retMetrics,
+                callPath: [],
+            );
+        }
+
+        // 5. Top userland memory allocator (prefers high net memory during call when >= 512 KB)
         $memPick = null;
         foreach ($this->sortedFuncs('self_net') as $f) {
             if ($f->internal || str_starts_with($f->name, '{main')) {
@@ -864,7 +1027,7 @@ final class Profile
                     ? $netStr.' net'
                     : Format::bytes($memPick->selfAlloc).' alloc',
                 summary: sprintf('%s allocated, %s net', Format::bytes($memPick->selfAlloc), $netStr),
-                advice: sprintf('%s allocated %s self (%s net retained, %s incl).', Format::cleanFuncName($memPick->name), Format::bytes($memPick->selfAlloc), $netStr, Format::bytes($memPick->inclAlloc)),
+                advice: sprintf('%s allocated %s self (%s net during call, %s incl).', Format::cleanFuncName($memPick->name), Format::bytes($memPick->selfAlloc), $netStr, Format::bytes($memPick->inclAlloc)),
                 file: $memPick->file,
                 line: $memPick->line,
                 metrics: [
@@ -931,7 +1094,11 @@ final class Profile
             break;
         }
 
-        return $this->diagnostics = $out;
+        if ($resolveTemplates) {
+            $this->diagnostics = $out;
+        }
+
+        return $out;
     }
 
     public function displayScript(): string
