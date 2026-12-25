@@ -37,7 +37,7 @@ zendtop check main.ztp pr.ztp --no-new-n1 --max-sql-delta=0 --max-http-delta=0 -
 Available flags:
 
 - `--no-n1`: fail if the profile has any suspected SQL N+1 pattern (5+ parameterized or varying queries from one callsite within one process; bound values on prepared statements are not inspected)
-- `--no-full-scans`: (unreleased on `main`) fail if any captured SQL query plan shows an actionable full table scan or subquery scan (fails as `incomplete` if the profile has `SELECT` queries without plan data or ran with `--sample-only` / `--no-explain`)
+- `--no-full-scans`: fail if any captured SQL query plan shows an actionable full table scan or subquery scan (fails as `incomplete` if the profile has `SELECT` queries without plan data or ran with `--sample-only` / `--no-explain`)
 - `--no-http-loops`: fail if the profile has any repeated outgoing HTTP loop (3+ calls from one callsite within one process)
 - `--max-sql=N`, `--max-http=N`: hard query / HTTP call caps (fail as `incomplete` if call nodes were dropped)
 - `--max-mem=64M`, `--max-wall=200ms`: hard peak memory (`B`, `K`, `M`, `G`) or wall-time (`ns`, `us`, `ms`, `s`) caps
@@ -49,7 +49,7 @@ Passing two profile files requires at least one baseline flag, and you can combi
 
 ## Zero-flag config (`zendtop.json`)
 
-Run `zendtop check pr.ztp`, pick your checks and press F, then Enter to save them. Pass two profiles to save comparison rules. `"check"` and `"compare"` live in `zendtop.json` in the project root (unreleased on `main`: `"apps"` can also live in the same file for multi-project `zendtop watch`).
+Run `zendtop check pr.ztp`, pick your checks and press F, then Enter to save them. Pass two profiles to save comparison rules. `"check"`, `"compare"`, and `"apps"` (for multi-project `zendtop watch`) live in `zendtop.json` in the project root.
 
 ![Interactive zendtop check saving zendtop.json and inline launcher menu](../demo/screen-7-check.png)
 

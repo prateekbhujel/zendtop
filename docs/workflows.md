@@ -15,19 +15,19 @@ Try fetching all customers together. Check that the page still shows the right n
 | Finding | What to check |
 | --- | --- |
 | N+1 | Five or more queries with varying values or placeholders from one line in one process. Check the loop. Bound values are hidden. |
-| SUBQ / SCAN / SORT | Unreleased on `main`: automatic database `EXPLAIN` query plan analysis (SQLite, MySQL, PostgreSQL) catches correlated subqueries, subquery full scans, unindexed full table scans, temporary automatic indexes, and filesorts automatically on `run`, `serve`, and `scale` (pass `--no-explain` to opt out). Only read-only `SELECT`/`WITH` queries are explained, literals are scrubbed before writing, and open transactions or unbuffered cursors are deferred safely. |
+| SUBQ / SCAN / SORT | Automatic database `EXPLAIN` query plan analysis (SQLite, MySQL, PostgreSQL) catches correlated subqueries, subquery full scans, unindexed full table scans, temporary automatic indexes, and filesorts automatically on `run`, `serve`, and `scale` (pass `--no-explain` to opt out). Only read-only `SELECT`/`WITH` queries are explained, literals are scrubbed before writing, and open transactions or unbuffered cursors are deferred safely. |
 | DUP | Repeated SQL. Can the caller reuse one result? |
-| TX | An HTTP call started inside an open PDO transaction (unreleased on `main`: also `mysqli` and `ext-pgsql`). Can it wait until after commit? |
-| LOOP | Three or more calls to one HTTP endpoint (unreleased on `main`: or five or more direct Redis calls) from one line in a process. Numeric URL path IDs count together. |
-| RDS | Unreleased on `main`: direct Redis loops, failed or discarded `MULTI`/`PIPELINE` batches, or slow Redis calls. Keys and values are never recorded. |
+| TX | An HTTP call started inside an open PDO, `mysqli`, or `ext-pgsql` transaction. Can it wait until after commit? |
+| LOOP | Three or more calls to one HTTP endpoint, or five or more direct Redis calls, from one line in a process. Numeric URL path IDs count together. |
+| RDS | Direct Redis loops, failed or discarded `MULTI`/`PIPELINE` batches, or slow Redis calls. Keys and values are never recorded. |
 | SEQ | Back-to-back HTTP calls. Check for dependencies before parallelizing. |
 | SESS | The slowest `session_start()`. A shared session lock or slow storage can cause a delay. |
 
-zendtop groups SQL by database driver. It covers PDO (including first-class callables), mysqli, SQLite3 and PostgreSQL. The terminal can trace Blade and Twig queries back to the template. Browser reports use the captured filename. Timings for `pg_send_query`, `pg_send_query_params`, `pg_send_execute`, and (unreleased on `main`) `pg_send_prepare` cover dispatch only.
+zendtop groups SQL by database driver. It covers PDO (including first-class callables), mysqli, SQLite3 and PostgreSQL. The terminal can trace Blade and Twig queries back to the template. Browser reports use the captured filename. Timings for `pg_send_query`, `pg_send_query_params`, `pg_send_execute`, and `pg_send_prepare` cover dispatch only.
 
-For `curl_exec`, `curl_multi_*`, `file_get_contents`, and (unreleased on `main`) HTTP/HTTPS stream functions (`fopen`, `readfile`, `file`, `copy`, `get_headers`), the summary counts overlapping time once per process. Three parallel 100 ms calls can take about 100 ms together.
+For `curl_exec`, `curl_multi_*`, `file_get_contents`, and HTTP/HTTPS stream functions (`fopen`, `readfile`, `file`, `copy`, `get_headers`), the summary counts overlapping time once per process. Three parallel 100 ms calls can take about 100 ms together.
 
-Unreleased on `main`: for `phpredis` (`Redis` and `RedisCluster`), zendtop distinguishes direct commands, multi-key operations (`MGET`, `MSET`, `DEL`, `UNLINK`, `EXISTS`), `pipeline()`, `multi(Redis::PIPELINE)`, `multi()`/`exec()`, `discard()`, and failed batches without capturing keys, values, or credentials.
+For `phpredis` (`Redis` and `RedisCluster`), zendtop distinguishes direct commands, multi-key operations (`MGET`, `MSET`, `DEL`, `UNLINK`, `EXISTS`), `pipeline()`, `multi(Redis::PIPELINE)`, `multi()`/`exec()`, `discard()`, and failed batches without capturing keys, values, or credentials.
 
 ![Overview highlighting an HTTP call inside a PDO transaction with source line](../demo/screen-6-tx-overview.png)
 
@@ -103,10 +103,10 @@ zendtop html before.ztp -o before.html
 
 ### Compare live requests
 
-**Unreleased.** The live viewer and Classes view are available in this development checkout. From the repository root with PDO SQLite enabled, run the demo.
+From v0.4.0, you can inspect live requests in a local browser UI alongside the terminal viewer. From the repository root with PDO SQLite enabled, run the demo:
 
 ```sh
-php bin/zendtop serve --web examples/demo_web.php
+zendtop serve --web examples/demo_web.php
 ```
 
 1. Open the viewer address printed by zendtop, usually `http://127.0.0.1:8001`. **Open app** takes you to the other port.
@@ -141,7 +141,7 @@ Review URL paths, filenames, labels and SQL identifiers before sharing HTML. Kee
 | `/` | Filter by name |
 | `b` `d` `c` | Mark baseline, compare or clear the request list |
 | `a` | Cycle app filters in `watch` |
-| `w` | Open the local viewer in `serve` or `watch` (unreleased) |
+| `w` | Open the local browser viewer in `serve` or `watch` |
 | `e` | Export a timestamped HTML file, including the comparison if open |
 | `q` | Back or quit |
 

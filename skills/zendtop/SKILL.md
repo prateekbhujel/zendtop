@@ -30,14 +30,14 @@ On a fresh install, run `$ZT run --summary -- php -r "echo PHP_VERSION, PHP_EOL;
 | Situation | What to run |
 | :--- | :--- |
 | Slow PHP script, cron, Artisan command, Symfony Console, queue worker, or PHPUnit/Pest test | `$ZT run --summary -o /tmp/zt-before.ztp -- <php command>` |
-| Pinpoint hot source lines inside large functions or profile with minimal overhead (unreleased) | `$ZT run --lines --summary -- <php command>` or `$ZT run --sample-only --sample-ms=2 --summary -- <php command>` |
+| Pinpoint hot source lines inside large functions or profile with minimal overhead | `$ZT run --lines --summary -- <php command>` or `$ZT run --sample-only --sample-ms=2 --summary -- <php command>` |
 | Isolate specific internal PHP calls (for example `ob_start`/`ob_get_clean` or `preg_*`) | `$ZT run --summary --internals=ob_*,preg_match -- <php command>` |
 | Local HTTP route (agent non-interactive shell) | Start `php -S` with `ZENDTOP_OUT_DIR`, hit route with `curl`, inspect with `$ZT view --summary` (see Section 4) |
 | User wants to browse their own web app interactively | Tell the user to run `zendtop serve` (or `zendtop serve --web` for the optional loopback browser view) in their terminal |
 | Saved `.ztp` file from a server or teammate | `$ZT view --summary <file.ztp>` |
 | Verify a fix with exact numbers | Capture `/tmp/zt-after.ztp`, then run `$ZT diff --markdown /tmp/zt-before.ztp /tmp/zt-after.ztp` |
-| Classify empirical SQL/HTTP/Redis/call/RAM scaling across sizes (unreleased) | `$ZT scale 10=n10.ztp 50=n50.ztp 200=n200.ztp --json --no-quadratic` |
-| Prove or rule out long-lived worker memory leaks across GC runs (unreleased) | `$ZT leaks <worker-dir> --json --fail-on-leak` |
+| Classify empirical SQL/HTTP/Redis/call/RAM scaling across sizes | `$ZT scale 10=n10.ztp 50=n50.ztp 200=n200.ztp --json --no-quadratic` |
+| Prove or rule out long-lived worker memory leaks across GC runs | `$ZT leaks <worker-dir> --json --fail-on-leak` |
 | Gate CI builds on N+1s, full table scans, or SQL/HTTP/RAM budgets | `$ZT check [base.ztp] pr.ztp` (reads `zendtop.json`) or `--no-n1 --no-full-scans --max-sql=30 --max-mem=64M --markdown` |
 | Production VPS / PHP-FPM request | Configure `zendtop.output_dir` with `zendtop.trigger=<secret>` (or bounded `sample_rate`/`min_wall_ms`/`max_nodes`/`max_files`) and inspect via `$ZT view --summary` or `zendtop watch` (see Section 5) |
 
