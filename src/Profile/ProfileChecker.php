@@ -15,6 +15,7 @@ final class ProfileChecker
      * @param array{
      *     no_n1?: bool,
      *     no_http_loops?: bool,
+     *     no_full_scans?: bool,
      *     max_sql?: int,
      *     max_http?: int,
      *     max_mem_bytes?: int,
@@ -67,6 +68,7 @@ final class ProfileChecker
             if ($profile->sampleOnly && (
                 !empty($rules['no_n1']) || !empty($rules['no_new_n1'])
                 || !empty($rules['no_http_loops']) || !empty($rules['no_new_http_loops'])
+                || !empty($rules['no_full_scans'])
                 || isset($rules['max_sql']) || isset($rules['max_sql_delta'])
                 || isset($rules['max_http']) || isset($rules['max_http_delta'])
             )) {
@@ -117,6 +119,35 @@ final class ProfileChecker
         $missingIo = $target->nodesDropped > 0 || $target->sampleOnly;
         $targetSql = $target->totalSql + $target->sqlDropped;
         $targetHttp = $target->totalHttp + $target->httpDropped;
+
+        if (!empty($rules['no_full_scans'])) {
+            $scanGroups = [];
+            $hasExplainableSelect = false;
+            foreach ($target->sqlGroups() as $g) {
+                if (1 === preg_match('/^\s*(?:SELECT|WITH)\b/i', $g->normalizedSql)) {
+                    $hasExplainableSelect = true;
+                }
+                if ($g->hasActionablePlan() && null !== $g->plan && ($g->plan->hasFullScan() || $g->plan->hasSubqueryProblem())) {
+                    $scanGroups[] = $g;
+                }
+            }
+            $scanPartial = $missingIo || ($hasExplainableSelect && [] === $target->sqlPlans);
+            $checks[] = [
+                'name' => 'SQL full scans',
+                'passed' => !$scanPartial && [] === $scanGroups,
+                'actual' => $scanPartial ? 'incomplete' : (0 === \count($scanGroups) ? '0' : (string) \count($scanGroups)),
+                'limit' => '0',
+            ];
+            foreach (\array_slice($scanGroups, 0, 5) as $g) {
+                $offenders[] = sprintf(
+                    '[%s] %s at %s: %s',
+                    $g->plan?->primaryBadge() ?? 'SCAN',
+                    $g->plan?->headline() ?? 'full table scan',
+                    $g->tableLocation(),
+                    Format::truncate($g->normalizedSql, 80),
+                );
+            }
+        }
 
         if (isset($rules['max_sql'])) {
             $ok = $targetSql <= $rules['max_sql'];

@@ -39,6 +39,9 @@ class SummaryPrinter
         if ($p->nPlusOneCount() > 0) {
             $parts[] = 'N+1: '.$p->nPlusOneCount();
         }
+        if ($p->sqlPlanIssueCount() > 0) {
+            $parts[] = 'SQL plans: '.$p->sqlPlanIssueCount();
+        }
         if ($p->totalHttp > 0) {
             $parts[] = sprintf('HTTP: %d (%s)', $p->totalHttp, Format::ns($p->httpWallNs()));
         }
@@ -94,17 +97,20 @@ class SummaryPrinter
         $shownSql = 0;
         foreach ($p->sqlGroups() as $g) {
             $dtorNote = $p->sqlGroupDtorSummary($g);
-            if (SqlGroup::SEVERITY_OK === $g->severity && null === $dtorNote) {
+            $hasPlan = $g->hasActionablePlan();
+            if (SqlGroup::SEVERITY_OK === $g->severity && null === $dtorNote && !$hasPlan) {
                 continue;
             }
             if ($shownSql >= 5) {
                 break;
             }
             $shownSql++;
+            $planBadge = str_pad($g->plan?->primaryBadge() ?? 'PLAN', 4);
             $tag = match ($g->severity) {
                 SqlGroup::SEVERITY_N_PLUS_ONE => $g->identicalRaw ? '[DUP!]' : '[N+1 ]',
                 SqlGroup::SEVERITY_SLOW => '[SLOW]',
                 SqlGroup::SEVERITY_DUP => '[DUP ]',
+                SqlGroup::SEVERITY_PLAN => "[{$planBadge}]",
                 default => '[SQL ]',
             };
             $sqlLabel = ($g->async ? 'async ' : '').$g->normalizedSql;
@@ -119,6 +125,9 @@ class SummaryPrinter
                 Format::truncate($g->tableLocation(), 24),
                 Format::truncate($sqlLabel, 72),
             ));
+            if ($hasPlan && null !== $g->plan) {
+                fwrite(\STDOUT, "         └─ Plan: {$g->plan->headline()}\n");
+            }
             if (null !== $dtorNote) {
                 fwrite(\STDOUT, "         └─ {$dtorNote}\n");
             }

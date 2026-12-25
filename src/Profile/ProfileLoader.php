@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace ZendTop\Profile;
 
 use ZendTop\Format;
+use ZendTop\Sql\SqlPlan;
+use ZendTop\Sql\SqlPlanAnalyzer;
 
 final class ProfileLoader
 {
@@ -136,7 +138,22 @@ final class ProfileLoader
                 nodeId: isset($s['node']) ? (int) $s['node'] : -1,
                 process: isset($s['process']) ? (int) $s['process'] : ($processes > 1 ? null : 0),
                 dtorCall: isset($s['dtor_call']) ? max(0, (int) $s['dtor_call']) : 0,
+                planId: isset($s['plan']) && \is_int($s['plan']) && $s['plan'] >= 0 ? $s['plan'] : null,
             );
+        }
+
+        /** @var array<int, SqlPlan> $sqlPlans */
+        $sqlPlans = [];
+        if (\is_array($data['sql_plans'] ?? null)) {
+            foreach ($data['sql_plans'] as $idx => $rawPlan) {
+                if (!\is_int($idx) || !\is_array($rawPlan)) {
+                    continue;
+                }
+                $parsed = SqlPlanAnalyzer::parse($rawPlan);
+                if (null !== $parsed) {
+                    $sqlPlans[$idx] = $parsed;
+                }
+            }
         }
 
         $httpEvents = [];
@@ -448,6 +465,7 @@ final class ProfileLoader
             sampleCount: $sampleCount,
             sampleDropped: $sampleDropped,
             lineSamples: $lineSamples,
+            sqlPlans: $sqlPlans,
         );
     }
 
@@ -525,6 +543,10 @@ final class ProfileLoader
         $sampleDropped = 0;
         /** @var array<string, array{file: string, line: int, func: string, samples: int, ns: int}> $mergedLineSamples */
         $mergedLineSamples = [];
+        /** @var list<array<string, mixed>> $mergedSqlPlans */
+        $mergedSqlPlans = [];
+        /** @var array<string, int> $planKeyToId */
+        $planKeyToId = [];
 
         foreach ($paths as $path) {
             if (!is_file($path) || !is_readable($path)) {
@@ -706,7 +728,25 @@ final class ProfileLoader
                     'incl_net_alloc' => (int) ($n['incl_net_alloc'] ?? 0),
                 ];
             }
-            $eventBatches[] = [$start, $sql, $http, $redis, $batchProcBase, $batchSize, $localToGlobalNode];
+            /** @var array<int, int> $localToGlobalPlan */
+            $localToGlobalPlan = [];
+            if (\is_array($data['sql_plans'] ?? null)) {
+                foreach ($data['sql_plans'] as $pidx => $rawPlan) {
+                    if (!\is_int($pidx) || !\is_array($rawPlan)) {
+                        continue;
+                    }
+                    $pkey = json_encode($rawPlan, \JSON_INVALID_UTF8_SUBSTITUTE);
+                    if (!\is_string($pkey)) {
+                        continue;
+                    }
+                    if (!isset($planKeyToId[$pkey])) {
+                        $planKeyToId[$pkey] = \count($mergedSqlPlans);
+                        $mergedSqlPlans[] = $rawPlan;
+                    }
+                    $localToGlobalPlan[$pidx] = $planKeyToId[$pkey];
+                }
+            }
+            $eventBatches[] = [$start, $sql, $http, $redis, $batchProcBase, $batchSize, $localToGlobalNode, $localToGlobalPlan];
         }
 
         if (0 === $procCount) {
@@ -717,7 +757,7 @@ final class ProfileLoader
         $mergedSql = [];
         $mergedHttp = [];
         $mergedRedis = [];
-        foreach ($eventBatches as [$start, $sql, $http, $redis, $base, $batchSize, $nodeMap]) {
+        foreach ($eventBatches as [$start, $sql, $http, $redis, $base, $batchSize, $nodeMap, $planMap]) {
             $offset = null === $start ? 0 : $start - $firstStart;
             foreach ($sql as $event) {
                 if ($procCount > 1) {
@@ -732,6 +772,14 @@ final class ProfileLoader
                         $event['node'] = $mapped;
                     } else {
                         unset($event['node']);
+                    }
+                }
+                if (isset($event['plan'])) {
+                    $mappedPlan = $planMap[(int) $event['plan']] ?? null;
+                    if (null !== $mappedPlan) {
+                        $event['plan'] = $mappedPlan;
+                    } else {
+                        unset($event['plan']);
                     }
                 }
                 if ($offset && isset($event['start_ns'])) {
@@ -876,6 +924,9 @@ final class ProfileLoader
         ];
         if ($allRedisTracked || [] !== $mergedRedis) {
             $payload['redis'] = $mergedRedis;
+        }
+        if ([] !== $mergedSqlPlans) {
+            $payload['sql_plans'] = $mergedSqlPlans;
         }
         if ([] !== $mergedLineSamples) {
             $lineList = array_values($mergedLineSamples);

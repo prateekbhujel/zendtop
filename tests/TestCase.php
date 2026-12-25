@@ -32,6 +32,11 @@ abstract class TestCase extends BaseTestCase
 
     protected static function extPath(): string
     {
+        $override = trim((string) getenv('ZENDTOP_EXTENSION'));
+        if ('' !== $override && is_file($override)) {
+            return $override;
+        }
+
         return self::rootDir().'/ext/modules/'.('Windows' === \PHP_OS_FAMILY ? 'php_zendtop.dll' : 'zendtop.so');
     }
 

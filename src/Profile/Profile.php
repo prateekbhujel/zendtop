@@ -6,6 +6,7 @@ namespace ZendTop\Profile;
 
 use ZendTop\Format;
 use ZendTop\Sql\QueryNormalizer;
+use ZendTop\Sql\SqlPlan;
 use ZendTop\Sql\UrlNormalizer;
 
 class Profile
@@ -45,6 +46,7 @@ class Profile
      * @param list<array{class: string, delta: int, live: int}>                     $workerGrownClasses
      * @param array<string, int>                                                    $workerTopClasses
      * @param list<array{file: string, line: int, func: string, samples: int, ns: int}> $lineSamples
+     * @param array<int, SqlPlan>                                                       $sqlPlans
      */
     public function __construct(
         public readonly string $sourcePath,
@@ -122,6 +124,7 @@ class Profile
         public readonly int $sampleCount = 0,
         public readonly int $sampleDropped = 0,
         public readonly array $lineSamples = [],
+        public readonly array $sqlPlans = [],
     ) {}
 
     public function hasSessionFinding(): bool
@@ -394,7 +397,31 @@ class Profile
      */
     public function sqlGroups(): array
     {
-        return $this->sqlGroups ??= QueryNormalizer::analyze($this->sqlEvents);
+        return $this->sqlGroups ??= QueryNormalizer::analyze($this->sqlEvents, sqlPlans: $this->sqlPlans);
+    }
+
+    public function sqlPlanIssueCount(): int
+    {
+        $n = 0;
+        foreach ($this->sqlGroups() as $g) {
+            if ($g->hasActionablePlan()) {
+                $n++;
+            }
+        }
+
+        return $n;
+    }
+
+    public function sqlFullScanCount(): int
+    {
+        $n = 0;
+        foreach ($this->sqlGroups() as $g) {
+            if ($g->hasActionablePlan() && null !== $g->plan && ($g->plan->hasFullScan() || $g->plan->hasSubqueryProblem())) {
+                $n++;
+            }
+        }
+
+        return $n;
     }
 
     /**

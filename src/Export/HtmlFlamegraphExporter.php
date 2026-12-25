@@ -79,6 +79,7 @@ class HtmlFlamegraphExporter
                 'callPath' => null !== $resolved ? $profile->callPathForNode($resolved) : [],
                 'sql' => $g->normalizedSql,
                 'dtorNote' => $profile->sqlGroupDtorSummary($g),
+                'plan' => $g->plan?->toArray($g->hasActionablePlan()),
             ];
         }
 
@@ -242,6 +243,8 @@ class HtmlFlamegraphExporter
                 'afterRedisNs' => $a->totalRedisNs,
                 'beforeN1' => $b->nPlusOneCount(),
                 'afterN1' => $a->nPlusOneCount(),
+                'beforeSqlPlanIssues' => $b->sqlPlanIssueCount(),
+                'afterSqlPlanIssues' => $a->sqlPlanIssueCount(),
                 'workChanges' => $diff->workChanges,
                 'functions' => $fnDeltas,
             ];
@@ -280,6 +283,7 @@ class HtmlFlamegraphExporter
                 'metrics' => $d->metrics,
                 'callPath' => $d->callPath,
                 'sql' => $d->sqlQuery,
+                'plan' => $d->sqlPlan?->toArray($d->sqlPlan->hasIssues()),
                 'nodeId' => $nodeId,
                 'appNodeId' => $appNodeId,
                 'appCaller' => $d->metrics['App caller'] ?? null,
@@ -348,6 +352,8 @@ class HtmlFlamegraphExporter
                 'compileCount' => $profile->compileCount,
                 'compileNs' => $profile->compileNs,
                 'nPlusOne' => $profile->nPlusOneCount(),
+                'sqlPlanIssues' => $profile->sqlPlanIssueCount(),
+                'sqlFullScans' => $profile->sqlFullScanCount(),
                 'httpLoops' => $profile->httpNPlusOneCount(),
                 'redisLoops' => $profile->redisLoopCount(),
                 'dropped' => $profile->sqlDropped + $profile->httpDropped + $profile->redisDropped + $profile->nodesDropped,
@@ -532,6 +538,7 @@ class HtmlFlamegraphExporter
         );
 
         $nPlusOne = $profile->nPlusOneCount();
+        $sqlPlanIssues = $profile->sqlPlanIssueCount();
         $httpLoops = $profile->httpNPlusOneCount();
         $redisLoops = $profile->redisLoopCount();
         $dropped = $profile->sqlDropped + $profile->httpDropped + $profile->redisDropped + $profile->nodesDropped;
@@ -571,6 +578,7 @@ class HtmlFlamegraphExporter
 {{GC_STAT}}
 {{COMPILE_STAT}}
 {{N_PLUS_ONE_STAT}}
+{{SQL_PLAN_STAT}}
 {{LOOPS}}
 {{REDIS_LOOPS}}
 {{DROPPED}}
@@ -612,6 +620,7 @@ HTML;
             '{{GC_STAT}}' => $profile->gcRuns > 0 ? '<span>gc <b>'.$profile->gcRuns.'x</b> ('.htmlspecialchars(Format::ns($profile->gcNs), \ENT_QUOTES, 'UTF-8').')</span>' : '',
             '{{COMPILE_STAT}}' => $profile->compileCount > 0 ? '<span>compile <b>'.$profile->compileCount.'</b> ('.htmlspecialchars(Format::ns($profile->compileNs), \ENT_QUOTES, 'UTF-8').')</span>' : '',
             '{{N_PLUS_ONE_STAT}}' => $nPlusOne > 0 ? "<span class=\"stat-red\">{$nPlusOne} N+1</span>" : '',
+            '{{SQL_PLAN_STAT}}' => $sqlPlanIssues > 0 ? "<span class=\"stat-red\">{$sqlPlanIssues} SQL ".(1 === $sqlPlanIssues ? 'plan' : 'plans').'</span>' : '',
             '{{LOOPS}}' => $httpLoops > 0 ? '<span class="stat-red">'.$httpLoops.' HTTP '.(1 === $httpLoops ? 'loop' : 'loops').'</span>' : '',
             '{{REDIS_LOOPS}}' => $redisLoops > 0 ? '<span class="stat-red">'.$redisLoops.' Redis '.(1 === $redisLoops ? 'loop' : 'loops').'</span>' : '',
             '{{DROPPED}}' => $dropped > 0 ? '<span class="stat-red">Dropped '.$dropped.' events</span>' : '',

@@ -115,7 +115,13 @@ class DashboardRenderer
     {
         $bg = Theme::BAR_BG;
         $p = $state->profile;
-        $ioAlerts = $p->nPlusOneCount() + $p->httpNPlusOneCount() + $p->redisLoopCount();
+        $planOnly = 0;
+        foreach ($p->sqlGroups() as $sg) {
+            if (\ZendTop\Profile\SqlGroup::SEVERITY_PLAN === $sg->severity) {
+                $planOnly++;
+            }
+        }
+        $ioAlerts = $p->nPlusOneCount() + $p->httpNPlusOneCount() + $p->redisLoopCount() + $planOnly;
         $ioLabel = ($p->totalHttp > 0 || $p->totalRedis > 0) ? 'I/O' : 'SQL';
 
         $left = Ansi::style(Theme::BRAND, $bg, true).' zendtop '
@@ -214,6 +220,10 @@ class DashboardRenderer
         }
         if ($n1 > 0) {
             $items[] = Ansi::style(Theme::RED, Theme::BG, true).self::loopLabel($p, $n1);
+        }
+        $planIssues = $p->sqlPlanIssueCount();
+        if ($planIssues > 0) {
+            $items[] = Ansi::style(Theme::AMBER, Theme::BG, true).$planIssues.($planIssues === 1 ? ' plan' : ' plans');
         }
         $items[] = Ansi::style(Theme::MUTED, Theme::BG).'peak '.Ansi::style(Theme::TEXT, Theme::BG).self::compactBytes($p->peakMemBytes);
         if ($p->cpuNs > 0) {
@@ -370,7 +380,7 @@ class DashboardRenderer
                 $sel = ($idx === $state->overviewCursor);
                 $rowBg = $sel ? Theme::SELECT_BG : Theme::BG;
                 $gutter = $sel ? Ansi::style(Theme::BRAND, $rowBg, true).'▌' : Ansi::bgRgb($rowBg).' ';
-                $badgeColor = self::diagColor($d->kind);
+                $badgeColor = self::diagColor($d->kind, $d->badge);
                 $badge = Ansi::style($badgeColor, $rowBg, true).Ansi::pad($d->badge, 4);
                 $impactW = min(15, max(9, Format::strLen($d->impact)));
                 $titleW = max(10, $leftW - 1 - 1 - 4 - 1 - $impactW - 1);
@@ -510,7 +520,7 @@ class DashboardRenderer
         $compactH = $height <= 20;
 
         if (null !== $diag) {
-            $badgeColor = self::diagColor($diag->kind);
+            $badgeColor = self::diagColor($diag->kind, $diag->badge);
             $titleBudget = max(8, $width - Format::strLen($diag->badge) - 3);
             $cleanTitle = Format::shortName($diag->title, $titleBudget);
             $rows[] = Ansi::style($badgeColor, Theme::BG, true).$diag->badge
@@ -529,6 +539,15 @@ class DashboardRenderer
             $rows = array_merge($rows, self::renderMetricGrid($pairs, $width, $compactH));
 
             $footerLines = [];
+            if (null !== $diag->sqlPlan && [] !== $diag->sqlPlan->steps) {
+                if (!$compactH) {
+                    $footerLines[] = '';
+                }
+                $footerLines[] = UiBox::sectionHeader('Query Plan', $width, $diag->sqlPlan->driver);
+                foreach (\array_slice($diag->sqlPlan->steps, 0, $compactH ? 2 : 3) as $step) {
+                    $footerLines[] = Ansi::style(Theme::AMBER, Theme::BG).Format::truncate($step, $width);
+                }
+            }
             if (null !== $diag->sqlQuery) {
                 if (!$compactH) {
                     $footerLines[] = '';
@@ -1161,10 +1180,11 @@ class DashboardRenderer
     }
 
     /** @return array{0: int, 1: int, 2: int} */
-    protected static function diagColor(string $kind): array
+    protected static function diagColor(string $kind, ?string $badge = null): array
     {
         return match ($kind) {
             Diagnostic::KIND_N_PLUS_ONE, Diagnostic::KIND_SQL_DUP, Diagnostic::KIND_TX_HTTP => Theme::RED,
+            Diagnostic::KIND_SQL_PLAN => 'SUBQ' === $badge ? Theme::RED : Theme::AMBER,
             Diagnostic::KIND_SQL_SLOW => Theme::TEAL,
             Diagnostic::KIND_HTTP, Diagnostic::KIND_HTTP_SEQ => Theme::HTTP,
             Diagnostic::KIND_REDIS, Diagnostic::KIND_SESSION, Diagnostic::KIND_COMPILE => Theme::AMBER,

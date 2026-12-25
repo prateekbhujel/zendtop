@@ -106,10 +106,11 @@ class QueryNormalizer
     }
 
     /**
-     * @param list<SqlEvent> $events
+     * @param list<SqlEvent>       $events
+     * @param array<int, SqlPlan>  $sqlPlans
      * @return list<SqlGroup>
      */
-    public static function analyze(array $events, int $nPlusOneThreshold = 5, int $slowQueryNs = 10_000_000): array
+    public static function analyze(array $events, int $nPlusOneThreshold = 5, int $slowQueryNs = 10_000_000, array $sqlPlans = []): array
     {
         /** @var array<string, array{normalized: string, sample: string, caller: string, file: string, line: int, driver: string, async: bool, count: int, totalNs: int, maxNs: int, totalAlloc: int, perProc: array<int, array{count: int, sample: string, identical: bool}>, nodeNs: array<int, int>}> $buckets */
         $buckets = [];
@@ -145,7 +146,11 @@ class QueryNormalizer
                     'totalAlloc' => 0,
                     'perProc' => [],
                     'nodeNs' => [],
+                    'planId' => null,
                 ];
+            }
+            if (null === $buckets[$key]['planId'] && null !== $ev->planId && isset($sqlPlans[$ev->planId])) {
+                $buckets[$key]['planId'] = $ev->planId;
             }
 
             // A second worker can use a different constant at this same callsite.
@@ -184,10 +189,15 @@ class QueryNormalizer
             }
             $identicalRaw = !$isControl && $maxPerProc >= 2 && $maxVarying < min($nPlusOneThreshold, $maxPerProc);
 
+            $plan = null !== $b['planId'] ? ($sqlPlans[$b['planId']] ?? null) : null;
+            $actionablePlan = null !== $plan && $plan->isActionable($b['sample'], $b['count'], $b['maxNs']);
+
             if (!$isControl && $maxPerProc >= $nPlusOneThreshold) {
                 $severity = SqlGroup::SEVERITY_N_PLUS_ONE;
             } elseif (!$b['async'] && $b['maxNs'] >= $slowQueryNs) {
                 $severity = SqlGroup::SEVERITY_SLOW;
+            } elseif ($actionablePlan) {
+                $severity = SqlGroup::SEVERITY_PLAN;
             } elseif (!$isControl && $maxPerProc >= 2) {
                 $severity = SqlGroup::SEVERITY_DUP;
             } else {
@@ -215,6 +225,7 @@ class QueryNormalizer
                 driver: $b['driver'],
                 async: $b['async'],
                 nodeId: $nodeId,
+                plan: $plan,
             );
         }
 
@@ -222,8 +233,9 @@ class QueryNormalizer
             $rank = static fn (string $s): int => match ($s) {
                 SqlGroup::SEVERITY_N_PLUS_ONE => 0,
                 SqlGroup::SEVERITY_SLOW => 1,
-                SqlGroup::SEVERITY_DUP => 2,
-                default => 3,
+                SqlGroup::SEVERITY_PLAN => 2,
+                SqlGroup::SEVERITY_DUP => 3,
+                default => 4,
             };
 
             return ($rank($a->severity) <=> $rank($b->severity))

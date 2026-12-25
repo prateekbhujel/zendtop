@@ -98,6 +98,7 @@
       return `<span class="flag flag-n1">${lbl}</span>`;
     }
     if (r.txHttpCount > 0) return `<span class="flag flag-n1">TX(${r.txHttpCount})</span>`;
+    if (r.sqlPlanIssues > 0) return `<span class="flag flag-slow">${r.sqlPlanIssues} plan${r.sqlPlanIssues === 1 ? '' : 's'}</span>`;
     if (r.hasSessionFinding) return `<span class="flag flag-slow">SESS</span>`;
     if (r.gcNs >= 5000000) return `<span class="flag flag-dup">GC</span>`;
     if (r.totalHttp > 0) return `<span class="flag flag-http">HTTP(${r.totalHttp})</span>`;

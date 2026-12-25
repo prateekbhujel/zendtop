@@ -4,11 +4,14 @@ declare(strict_types=1);
 
 namespace ZendTop\Profile;
 
+use ZendTop\Sql\SqlPlan;
+
 final readonly class Diagnostic
 {
     public const KIND_N_PLUS_ONE = 'n+1';
     public const KIND_SQL_DUP = 'sql_dup';
     public const KIND_SQL_SLOW = 'sql_slow';
+    public const KIND_SQL_PLAN = 'sql_plan';
     public const KIND_HTTP = 'http';
     public const KIND_HTTP_SEQ = 'http_seq';
     public const KIND_TX_HTTP = 'tx_http';
@@ -45,6 +48,7 @@ final readonly class Diagnostic
         public ?int $appFuncId = null,
         public ?int $nodeId = null,
         public ?int $appNodeId = null,
+        public ?SqlPlan $sqlPlan = null,
     ) {}
 
     public function shortLocation(): string

@@ -30,6 +30,10 @@ class IoTabRenderer
                 && !str_contains(strtolower($g->caller), $query)
                 && !str_contains(strtolower($g->displayCaller()), $query)
                 && !str_contains(strtolower($g->tableLocation()), $query)
+                && !(null !== $g->plan && (
+                    str_contains(strtolower($g->plan->headline()), $query)
+                    || str_contains(strtolower(implode(' ', $g->plan->steps)), $query)
+                ))
             ) {
                 continue;
             }
@@ -152,14 +156,17 @@ class IoTabRenderer
                 if ('sql' === $entry['kind']) {
                     /** @var SqlGroup $g */
                     $g = $entry['group'];
+                    $planBadge = $g->plan?->primaryBadge() ?? 'PLAN';
                     [$flag, $flagColor] = match (true) {
                         SqlGroup::SEVERITY_N_PLUS_ONE === $g->severity && $g->identicalRaw => ['DUP ', Theme::RED],
                         SqlGroup::SEVERITY_N_PLUS_ONE === $g->severity => ['N+1 ', Theme::RED],
                         SqlGroup::SEVERITY_SLOW === $g->severity => ['SLOW', Theme::AMBER],
                         SqlGroup::SEVERITY_DUP === $g->severity => ['DUP ', Theme::PURPLE],
+                        SqlGroup::SEVERITY_PLAN === $g->severity => [str_pad($planBadge, 4), 'SUBQ' === $planBadge ? Theme::RED : Theme::AMBER],
                         default => ['OK  ', Theme::GREEN],
                     };
-                    $isHot = SqlGroup::SEVERITY_N_PLUS_ONE === $g->severity;
+                    $isHot = SqlGroup::SEVERITY_N_PLUS_ONE === $g->severity
+                        || (SqlGroup::SEVERITY_PLAN === $g->severity && 'SUBQ' === $planBadge);
                     $locColor = $sel ? Theme::TEXT_BRIGHT : Theme::TEAL;
                     $cnt = $g->count;
                     $totNs = $g->totalNs;
@@ -240,6 +247,7 @@ class IoTabRenderer
                 SqlGroup::SEVERITY_N_PLUS_ONE === $g->severity => sprintf('N+1 loop (%dx from same callsite)', $g->count),
                 SqlGroup::SEVERITY_DUP === $g->severity => sprintf('duplicate (%dx)', $g->count),
                 SqlGroup::SEVERITY_SLOW === $g->severity => 'slow (>10ms)',
+                SqlGroup::SEVERITY_PLAN === $g->severity => $g->plan?->headline() ?? 'query plan issue',
                 default => 'ok',
             };
 
@@ -259,7 +267,14 @@ class IoTabRenderer
             $detailRows[] = Ansi::style(Theme::MUTED, Theme::BG).'Caller   '
                 .Ansi::style(Theme::TEAL, Theme::BG, true).Format::truncate($g->displayCaller(), max(10, $leftW - 9));
             $detailRows[] = Ansi::style(Theme::MUTED, Theme::BG).'Pattern  '
-                .Ansi::style(SqlGroup::SEVERITY_N_PLUS_ONE === $g->severity ? Theme::RED : Theme::TEXT, Theme::BG).Format::truncate($pattern, max(10, $leftW - 9));
+                .Ansi::style(SqlGroup::SEVERITY_N_PLUS_ONE === $g->severity ? Theme::RED : (SqlGroup::SEVERITY_PLAN === $g->severity ? Theme::AMBER : Theme::TEXT), Theme::BG).Format::truncate($pattern, max(10, $leftW - 9));
+            if (null !== $g->plan) {
+                $planColor = $g->plan->hasSubqueryProblem()
+                    ? Theme::RED
+                    : ($g->hasActionablePlan() ? Theme::AMBER : Theme::GREEN);
+                $detailRows[] = Ansi::style(Theme::MUTED, Theme::BG).'Plan     '
+                    .Ansi::style($planColor, Theme::BG, $g->hasActionablePlan()).Format::truncate($g->plan->headline(), max(10, $leftW - 9));
+            }
             $dtorNote = $p->sqlGroupDtorSummary($g);
             if (null !== $dtorNote) {
                 $dtorW = max(10, $leftW - 9);
@@ -268,6 +283,20 @@ class IoTabRenderer
                     $prefix = 0 === $idx ? 'Destruct ' : '         ';
                     $detailRows[] = Ansi::style(Theme::MUTED, Theme::BG).$prefix
                         .Ansi::style(Theme::AMBER, Theme::BG).Format::truncate($dl, $dtorW);
+                }
+            }
+
+            if (null !== $g->plan && [] !== $g->plan->steps && !$compactBottom) {
+                $remaining = $bottomH - \count($detailRows);
+                $planStepsBudget = min(\count($g->plan->steps), max(0, $remaining - 4));
+                if ($planStepsBudget >= 1) {
+                    $detailRows[] = UiBox::sectionHeader('Query Plan', $leftW, $g->plan->driver);
+                    foreach (\array_slice($g->plan->steps, 0, $planStepsBudget) as $step) {
+                        $stepColor = (str_contains($step, 'SCAN') || str_contains($step, 'Seq Scan') || str_contains($step, 'ALL ') || str_contains($step, 'SubPlan') || str_contains($step, 'CORRELATED'))
+                            ? Theme::AMBER
+                            : Theme::MUTED;
+                        $detailRows[] = Ansi::style($stepColor, Theme::BG).Format::truncate($step, $leftW);
+                    }
                 }
             }
 

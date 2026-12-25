@@ -27,7 +27,7 @@ Usage:
   zendtop check main.ztp pr.ztp --no-new-http-loops --markdown
 
 Single-profile budgets:
-  --no-n1, --no-http-loops
+  --no-n1, --no-http-loops, --no-full-scans
   --max-sql=N, --max-http=N, --max-mem=64M, --max-wall=200ms
 
 Baseline comparison (requires two profile files):
@@ -78,6 +78,10 @@ TEXT;
             }
             if ('--no-http-loops' === $a) {
                 $rules['no_http_loops'] = true;
+                continue;
+            }
+            if ('--no-full-scans' === $a) {
+                $rules['no_full_scans'] = true;
                 continue;
             }
             if ('--no-new-n1' === $a) {

@@ -311,8 +311,11 @@ window.ZendTopReport = (function () {
       const chips = [];
       for (const g of (data.sql || [])) {
         if (g.severity === 'ok' && !g.dtorNote) continue;
-        const tag = (g.severity === 'n+1' && g.identical) ? 'DUP' : g.severity.toUpperCase();
-        const cls = g.severity === 'n+1' ? 'flag-n1' : g.severity === 'slow' ? 'flag-slow' : 'flag-dup';
+        const planBadge = g.plan && g.plan.badge ? g.plan.badge : 'PLAN';
+        const tag = (g.severity === 'n+1' && g.identical) ? 'DUP' : (g.severity === 'plan' ? planBadge : g.severity.toUpperCase());
+        const cls = (g.severity === 'n+1' || (g.severity === 'plan' && planBadge === 'SUBQ')) ? 'flag-n1'
+          : (g.severity === 'slow' || g.severity === 'plan') ? 'flag-slow'
+          : 'flag-dup';
         chips.push({ tag, cls, count: `${g.count}x`, loc: g.loc, caller: g.caller, nodeId: g.nodeId, context: `SQL ${tag} ${g.count}x` });
         if (chips.length >= 4) break;
       }
@@ -612,6 +615,11 @@ window.ZendTopReport = (function () {
         ['SQL queries', `${d.beforeSql} (${fmtNs(d.beforeSqlNs)})`, `${d.afterSql} (${fmtNs(d.afterSqlNs)})`, `${d.afterSql - d.beforeSql >= 0 ? '+' : ''}${d.afterSql - d.beforeSql}`, d.afterSql - d.beforeSql],
         ['SQL N+1', String(d.beforeN1), String(d.afterN1), `${d.afterN1 - d.beforeN1 >= 0 ? '+' : ''}${d.afterN1 - d.beforeN1}`, d.afterN1 - d.beforeN1],
       ];
+      if ((d.beforeSqlPlanIssues || 0) > 0 || (d.afterSqlPlanIssues || 0) > 0) {
+        const bp = d.beforeSqlPlanIssues || 0;
+        const ap = d.afterSqlPlanIssues || 0;
+        rows.push(['SQL plan issues', String(bp), String(ap), `${ap - bp >= 0 ? '+' : ''}${ap - bp}`, ap - bp]);
+      }
       if (d.beforeHttp || d.afterHttp) {
         rows.push(['HTTP calls', `${d.beforeHttp} (${fmtNs(d.beforeHttpWallNs)})`, `${d.afterHttp} (${fmtNs(d.afterHttpWallNs)})`, `${d.afterHttp - d.beforeHttp >= 0 ? '+' : ''}${d.afterHttp - d.beforeHttp}`, d.afterHttp - d.beforeHttp]);
       }
@@ -647,16 +655,19 @@ window.ZendTopReport = (function () {
         diagEl.innerHTML = '';
         return;
       }
-      const badgeCls = k => (k === 'n+1' || k === 'tx_http' || k === 'retention') ? 'flag-n1'
+      const badgeCls = (k, badge) => (k === 'n+1' || k === 'tx_http' || k === 'retention' || (k === 'sql_plan' && badge === 'SUBQ')) ? 'flag-n1'
         : (k === 'sql_dup' || k === 'gc') ? 'flag-dup'
         : (k === 'http' || k === 'http_seq') ? 'flag-http'
-        : (k === 'sql_slow' || k === 'redis' || k === 'session' || k === 'compile') ? 'flag-slow'
+        : (k === 'sql_slow' || k === 'sql_plan' || k === 'redis' || k === 'session' || k === 'compile') ? 'flag-slow'
         : 'flag-ok';
       const cards = diags.map((d, idx) => {
         const metricsHtml = Object.entries(d.metrics || {})
           .map(([k, v]) => `<span>${esc(k)}: <b>${esc(v)}</b></span>`)
           .join('');
         const sqlHtml = d.sql ? `<div class="diag-sql">${esc(d.sql)}</div>` : '';
+        const planHtml = (d.plan && d.plan.steps && d.plan.steps.length)
+          ? `<div class="diag-plan"><div class="diag-plan-head${d.plan.actionable ? (d.plan.badge === 'SUBQ' ? ' is-bad' : ' is-warn') : ' is-ok'}"><span>Query plan (${esc(d.plan.driver || 'sql')})</span><span>${esc(d.plan.headline || '')}</span></div><pre class="plan-tree">${esc(d.plan.steps.join('\n'))}</pre></div>`
+          : '';
         const pathHtml = (d.callPath && d.callPath.length)
           ? `<span>${d.callPath.slice(-4).map(esc).join(' &rsaquo; ')}</span>`
           : (d.loc ? `<span>${esc(d.loc)}</span>` : '<span></span>');
@@ -669,10 +680,11 @@ window.ZendTopReport = (function () {
         }
         const jumpHtml = jumpBtns.length ? `<span class="diag-actions">${jumpBtns.join('')}</span>` : '';
         return `<article class="diag-card">`
-          + `<div class="diag-head"><div class="diag-left"><span class="flag ${badgeCls(d.kind)}">${esc(d.badge)}</span><span class="diag-title">${esc(d.title)}</span></div><span class="diag-impact">${esc(d.impact)}</span></div>`
+          + `<div class="diag-head"><div class="diag-left"><span class="flag ${badgeCls(d.kind, d.badge)}">${esc(d.badge)}</span><span class="diag-title">${esc(d.title)}</span></div><span class="diag-impact">${esc(d.impact)}</span></div>`
           + `<div class="diag-advice">${esc(d.advice)}</div>`
           + `<div class="diag-meta">${metricsHtml}</div>`
           + sqlHtml
+          + planHtml
           + `<div class="diag-foot">${pathHtml}${jumpHtml}</div>`
           + `</article>`;
       }).join('');
@@ -698,10 +710,24 @@ window.ZendTopReport = (function () {
 
       if (sql.length) {
         const rows = sql.map((g, idx) => {
-          const label = (g.severity === 'n+1' && g.identical) ? 'DUP' : g.severity.toUpperCase();
-          const cls = g.severity === 'n+1' ? 'flag-n1' : g.severity === 'slow' ? 'flag-slow' : g.severity === 'dup' ? 'flag-dup' : 'flag-ok';
+          const planBadge = g.plan && g.plan.badge ? g.plan.badge : 'PLAN';
+          const label = (g.severity === 'n+1' && g.identical) ? 'DUP' : (g.severity === 'plan' ? planBadge : g.severity.toUpperCase());
+          const cls = (g.severity === 'n+1' || (g.severity === 'plan' && planBadge === 'SUBQ')) ? 'flag-n1'
+            : (g.severity === 'slow' || g.severity === 'plan') ? 'flag-slow'
+            : g.severity === 'dup' ? 'flag-dup'
+            : 'flag-ok';
           const prefix = (g.driver ? `[${g.driver}${g.async ? ' async' : ''}] ` : (g.async ? '[async] ' : ''));
           const dtorHtml = g.dtorNote ? `<div style="margin-top:2px;font-size:11px;color:var(--ochre)">${esc(g.dtorNote)}</div>` : '';
+          let planHtml = '';
+          if (g.plan) {
+            const pCls = g.plan.actionable
+              ? (planBadge === 'SUBQ' ? 'is-bad' : 'is-warn')
+              : ((g.plan.indexesUsed && g.plan.indexesUsed.length) ? 'is-ok' : 'is-neutral');
+            const steps = (g.plan.steps && g.plan.steps.length) ? `<pre class="plan-tree">${esc(g.plan.steps.join('\n'))}</pre>` : '';
+            planHtml = steps
+              ? `<details class="sql-plan ${pCls}"><summary><span class="plan-dot"></span>${esc(g.plan.headline || 'plan')}</summary>${steps}</details>`
+              : `<div class="sql-plan-inline ${pCls}"><span class="plan-dot"></span>${esc(g.plan.headline || 'plan')}</div>`;
+          }
           const linked = g.nodeId !== null && g.nodeId !== undefined;
           const callerLine = g.caller ? `<span class="caller-hint">${esc(g.caller)}</span>` : '';
           return `<tr class="io-row" data-kind="sql" data-idx="${idx}">`
@@ -710,7 +736,7 @@ window.ZendTopReport = (function () {
             + `<td class="num">${fmtNs(g.totalNs)}</td>`
             + `<td class="num col-avg">${fmtNs(g.avgNs)}</td>`
             + `<td class="loc"><button type="button" class="caller-btn ${linked ? '' : 'unlinked'}" data-kind="sql" data-idx="${idx}" title="${esc(g.caller)}">${esc(g.loc)}</button>${callerLine}</td>`
-            + `<td class="stmt">${esc(prefix + g.sql)}${dtorHtml}</td></tr>`;
+            + `<td class="stmt">${esc(prefix + g.sql)}${planHtml}${dtorHtml}</td></tr>`;
         }).join('');
         html += `<div class="section-title"><span>SQL Queries (${sql.length} unique)</span><span class="sec-meta">${m.sql || 0} total &middot; ${fmtNs(m.sqlNs || 0)}</span></div>`
           + `<table class="io-table"><thead><tr><th>Flag</th><th class="num">Count</th><th class="num">Total</th><th class="num">Avg</th><th>Location</th><th>Normalized SQL</th></tr></thead><tbody>${rows}</tbody></table>`;
@@ -766,7 +792,8 @@ window.ZendTopReport = (function () {
         });
       });
       ioEl.querySelectorAll('.io-row').forEach(row => {
-        row.addEventListener('click', () => {
+        row.addEventListener('click', e => {
+          if (e.target && e.target.closest && e.target.closest('.sql-plan')) return;
           const sel = window.getSelection ? window.getSelection() : null;
           if (sel && String(sel).trim().length > 0) return;
           handleIoActivate(row.dataset.kind, Number(row.dataset.idx));
@@ -1020,6 +1047,7 @@ window.ZendTopReport = (function () {
     const ioTime = (m.sqlNs || 0) + (m.httpWallNs ?? m.httpNs ?? 0) + (m.redisNs || 0);
     const issueParts = [];
     if ((m.nPlusOne || 0) > 0) issueParts.push(`${m.nPlusOne} N+1`);
+    if ((m.sqlPlanIssues || 0) > 0) issueParts.push(`${m.sqlPlanIssues} SQL plan${m.sqlPlanIssues === 1 ? '' : 's'}`);
     if ((m.httpLoops || 0) > 0) issueParts.push(`${m.httpLoops} HTTP loop`);
     if ((m.redisLoops || 0) > 0) issueParts.push(`${m.redisLoops} Redis loop`);
     if ((m.txHttp || 0) > 0) issueParts.push(`${m.txHttp} HTTP in TX`);

@@ -360,6 +360,7 @@ final class CaptureStore
             'totalRedis' => $e->totalRedis,
             'totalRedisNs' => $e->totalRedisNs,
             'nPlusOneCount' => $e->nPlusOneCount(),
+            'sqlPlanIssues' => $e->sqlPlanIssueCount(),
             'httpLoops' => $e->httpNPlusOneCount(),
             'redisLoops' => $e->redisLoopCount(),
             'txHttpCount' => \count($e->transactionHttpEvents()),

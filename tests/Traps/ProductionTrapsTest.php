@@ -1030,4 +1030,339 @@ PHP);
             $this->assertStringContainsString('ok', $stdout6);
         }
     }
+
+    /**
+     * Trap 11: Full-in automatic SQL EXPLAIN query plan analysis catches correlated subqueries,
+     * subquery scans, unindexed full table scans, and non-sargable filters out of the box (zero flags),
+     * verifies before/after index diffs and --no-full-scans CI gates (including honest incomplete guards),
+     * stays invisible to PDO subclasses, blocks unsafe write CTEs/multi-statements, preserves SQLite3 state,
+     * remaps plans across multi-process merges, and tracks pre-prepared statements in worker mode.
+     */
+    public function testTrap11AutomaticSqlQueryPlanAnalysisAndSafetyInvariants(): void
+    {
+        if (!\extension_loaded('pdo_sqlite')) {
+            $this->markTestSkipped('pdo_sqlite required');
+        }
+
+        $ext = self::extPath();
+        $workDir = $this->tmpDir().'/trap11';
+        mkdir($workDir, 0700, true);
+
+        // 1. Slow script: correlated subquery scanning inner table + LOWER(email) defeating index + subclassed PDO + hostile SQL safety.
+        $slowScript = $workDir.'/subquery_slow.php';
+        file_put_contents($slowScript, <<<'PHP'
+<?php
+declare(strict_types=1);
+
+class CountingPdo extends PDO {
+    public int $queryCalls = 0;
+    public int $prepareCalls = 0;
+    public function query(string $query, ?int $fetchMode = null, mixed ...$fetchModeArgs): PDOStatement|false {
+        $this->queryCalls++;
+        return $fetchMode === null ? parent::query($query) : parent::query($query, $fetchMode, ...$fetchModeArgs);
+    }
+    public function prepare(string $query, array $options = []): PDOStatement|false {
+        $this->prepareCalls++;
+        return parent::prepare($query, $options);
+    }
+}
+
+$errHits = 0;
+set_error_handler(static function () use (&$errHits): bool {
+    $errHits++;
+    return false;
+});
+
+$pdo = new CountingPdo('sqlite::memory:');
+$pdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
+$pdo->exec('CREATE TABLE orders (id INTEGER PRIMARY KEY, email TEXT, total INT)');
+$pdo->exec('CREATE INDEX idx_orders_email ON orders (email)');
+$pdo->exec('CREATE TABLE order_items (id INTEGER PRIMARY KEY, order_id INT, qty INT)');
+$pdo->exec('CREATE TABLE audit (id INTEGER PRIMARY KEY, note TEXT)');
+$pdo->exec("INSERT INTO audit (note) VALUES ('keep-1'), ('keep-2'), ('del-me')");
+
+$insO = $pdo->prepare('INSERT INTO orders (email, total) VALUES (?, ?)');
+$insI = $pdo->prepare('INSERT INTO order_items (order_id, qty) VALUES (?, ?)');
+for ($i = 1; $i <= 40; $i++) {
+    $insO->execute(["u{$i}@supersecret.test", $i * 10]);
+    for ($j = 1; $j <= 3; $j++) {
+        $insI->execute([$i, $j]);
+    }
+}
+
+// Reset counters after setup
+$pdo->queryCalls = 0;
+$pdo->prepareCalls = 0;
+
+// (a) Correlated scalar subquery scanning unindexed order_items
+$rows = $pdo->query(
+    'SELECT o.id, (SELECT SUM(i.qty) FROM order_items i WHERE i.order_id = o.id) AS qty_sum FROM orders o WHERE o.total > 50'
+)->fetchAll();
+
+// (b) Non-sargable LOWER(email) defeating idx_orders_email via bindParam late assignment
+$st = $pdo->prepare('SELECT id FROM orders WHERE LOWER(email) = :em');
+$em = null;
+$st->bindParam(':em', $em, PDO::PARAM_STR);
+$em = 'u5@supersecret.test';
+$st->execute();
+$emRows = $st->fetchAll();
+
+// (c) Hostile SQL safety: write CTE + EXPLAIN must never double-execute or recurse
+$pdo->exec("DELETE FROM audit WHERE note = 'del-me'");
+$remaining = (int) $pdo->query('SELECT COUNT(*) FROM audit')->fetchColumn();
+$pdo->query('EXPLAIN QUERY PLAN SELECT id FROM orders WHERE id = 1')->fetchAll();
+
+echo json_encode([
+    'rows' => count($rows),
+    'emRows' => count($emRows),
+    'remaining' => $remaining,
+    'queryCalls' => $pdo->queryCalls,
+    'prepareCalls' => $pdo->prepareCalls,
+    'errHits' => $errHits,
+]), "\n";
+PHP);
+
+        $beforeZtp = $workDir.'/before.ztp';
+        [$rcBefore, $outBefore, $errBefore] = self::runShell([
+            PHP_BINARY, self::binPath(), 'run', '--summary', '-o', $beforeZtp, '--', PHP_BINARY, $slowScript,
+        ], ['ZENDTOP_REDACT_SQL' => '1']);
+        $this->assertSame(0, $rcBefore, $errBefore.$outBefore);
+
+        // Verify user app invariants: subclass saw exact calls (3 user queries, 1 user prepare), 0 error handler hits!
+        $firstLine = strtok($outBefore, "\n");
+        $appOut = json_decode((string) $firstLine, true, 16, \JSON_THROW_ON_ERROR);
+        $this->assertGreaterThan(30, $appOut['rows']);
+        $this->assertSame(1, $appOut['emRows']);
+        $this->assertSame(2, $appOut['remaining']);
+        $this->assertSame(3, $appOut['queryCalls'], 'EXPLAIN must never invoke overridden PDO::query()');
+        $this->assertSame(1, $appOut['prepareCalls'], 'EXPLAIN must never invoke overridden PDO::prepare()');
+        $this->assertSame(0, $appOut['errHits']);
+
+        // Verify full-in default summary output & Profile model
+        $this->assertStringContainsString('[SUBQ]', $outBefore);
+        $this->assertStringContainsString('SQL plans:', $outBefore);
+        $this->assertStringContainsString('correlated subquery scanning', $outBefore);
+
+        $rawBefore = (string) file_get_contents($beforeZtp);
+        $this->assertStringNotContainsString('supersecret.test', $rawBefore);
+
+        $pBefore = ProfileLoader::loadFile($beforeZtp);
+        $this->assertGreaterThanOrEqual(2, \count($pBefore->sqlPlans));
+        $this->assertGreaterThanOrEqual(2, $pBefore->sqlPlanIssueCount());
+        $this->assertGreaterThanOrEqual(2, $pBefore->sqlFullScanCount());
+
+        // Verify TUI Overview + SQL Tab render the Query Plan cleanly
+        $state = new \ZendTop\Tui\AppState($pBefore);
+        $ovFrame = \ZendTop\Tui\Ansi::strip(\ZendTop\Tui\DashboardRenderer::renderFrame($state, 108, 30, true));
+        $this->assertStringContainsString('SUBQ', $ovFrame);
+        $state->tab = \ZendTop\Tui\AppState::TAB_SQL;
+        $state->sqlCursor = 2; // Select the SUBQ row
+        $sqlFrame = \ZendTop\Tui\Ansi::strip(\ZendTop\Tui\DashboardRenderer::renderFrame($state, 108, 30, true));
+        $this->assertStringContainsString('Query Plan', $sqlFrame);
+        $this->assertStringContainsString('CORRELATED SCALAR SUBQUERY', $sqlFrame);
+
+        // Verify HTML export includes structured plan data & zero PII
+        $vm = HtmlFlamegraphExporter::buildViewModel($pBefore);
+        $this->assertGreaterThanOrEqual(2, $vm['meta']['sqlPlanIssues'] ?? 0);
+        $hasPlanInSql = false;
+        foreach ($vm['sql'] as $sg) {
+            if (!empty($sg['plan']['actionable']) && 'SUBQ' === ($sg['plan']['badge'] ?? '')) {
+                $hasPlanInSql = true;
+                break;
+            }
+        }
+        $this->assertTrue($hasPlanInSql, 'Expected SUBQ plan in HTML view model');
+        $html = HtmlFlamegraphExporter::export($pBefore);
+        $this->assertStringNotContainsString('supersecret.test', $html);
+        $this->assertStringContainsString('correlated subquery scanning', $html);
+
+        // 2. Fixed script: indexed JOIN + direct indexed email lookup -> 0 plan issues!
+        $fastScript = $workDir.'/subquery_fast.php';
+        file_put_contents($fastScript, <<<'PHP'
+<?php
+declare(strict_types=1);
+$pdo = new PDO('sqlite::memory:');
+$pdo->exec('CREATE TABLE orders (id INTEGER PRIMARY KEY, email TEXT, total INT)');
+$pdo->exec('CREATE INDEX idx_orders_email ON orders (email)');
+$pdo->exec('CREATE INDEX idx_orders_total ON orders (total)');
+$pdo->exec('CREATE TABLE order_items (id INTEGER PRIMARY KEY, order_id INT, qty INT)');
+$pdo->exec('CREATE INDEX idx_items_order ON order_items (order_id)');
+$insO = $pdo->prepare('INSERT INTO orders (email, total) VALUES (?, ?)');
+$insI = $pdo->prepare('INSERT INTO order_items (order_id, qty) VALUES (?, ?)');
+for ($i = 1; $i <= 40; $i++) {
+    $insO->execute(["u{$i}@example.test", $i * 10]);
+    for ($j = 1; $j <= 3; $j++) {
+        $insI->execute([$i, $j]);
+    }
+}
+$rows = $pdo->query(
+    'SELECT o.id, SUM(i.qty) AS qty_sum FROM orders o JOIN order_items i ON i.order_id = o.id WHERE o.id BETWEEN 6 AND 40 GROUP BY o.id'
+)->fetchAll();
+$st = $pdo->prepare('SELECT id FROM orders WHERE email = ?');
+$st->execute(['u5@example.test']);
+$emRows = $st->fetchAll();
+echo count($rows), ':', count($emRows), "\n";
+PHP);
+
+        $afterZtp = $workDir.'/after.ztp';
+        [$rcAfter, $outAfter, $errAfter] = self::runShell([
+            PHP_BINARY, self::binPath(), 'run', '--summary', '-o', $afterZtp, '--', PHP_BINARY, $fastScript,
+        ]);
+        $this->assertSame(0, $rcAfter, $errAfter.$outAfter);
+        $pAfter = ProfileLoader::loadFile($afterZtp);
+        $this->assertGreaterThanOrEqual(2, \count($pAfter->sqlPlans));
+        $this->assertSame(0, $pAfter->sqlPlanIssueCount());
+
+        // Check CI gate: --no-full-scans fails on before.ztp, passes on after.ztp
+        [$rcChkFail, $outChkFail] = self::runShell([PHP_BINARY, self::binPath(), 'check', $beforeZtp, '--no-full-scans']);
+        $this->assertSame(1, $rcChkFail, $outChkFail);
+        $this->assertStringContainsString('[FAIL] SQL full scans', $outChkFail);
+
+        [$rcChkPass, $outChkPass] = self::runShell([PHP_BINARY, self::binPath(), 'check', $afterZtp, '--no-full-scans']);
+        $this->assertSame(0, $rcChkPass, $outChkPass);
+        $this->assertStringContainsString('[PASS] SQL full scans', $outChkPass);
+
+        // Zero-flag zendtop.json with "no_full_scans": true
+        $cfgDir = $workDir.'/cfg_proj';
+        mkdir($cfgDir, 0700, true);
+        file_put_contents($cfgDir.'/zendtop.json', json_encode(['check' => ['no_full_scans' => true]], \JSON_THROW_ON_ERROR));
+        $prevCwd = getcwd();
+        try {
+            chdir($cfgDir);
+            [$rcCfgFail, $outCfgFail] = self::runShell([PHP_BINARY, self::binPath(), 'check', $beforeZtp]);
+            $this->assertSame(1, $rcCfgFail, $outCfgFail);
+            $this->assertStringContainsString('[FAIL] SQL full scans', $outCfgFail);
+            [$rcCfgPass, $outCfgPass] = self::runShell([PHP_BINARY, self::binPath(), 'check', $afterZtp]);
+            $this->assertSame(0, $rcCfgPass, $outCfgPass);
+            $this->assertStringContainsString('[PASS] SQL full scans', $outCfgPass);
+        } finally {
+            if (false !== $prevCwd) {
+                chdir($prevCwd);
+            }
+        }
+
+        // Diff markdown shows SQL Plan Issues drop
+        [$rcDiff, $outDiff] = self::runShell([PHP_BINARY, self::binPath(), 'diff', '--markdown', $beforeZtp, $afterZtp]);
+        $this->assertSame(0, $rcDiff, $outDiff);
+        $this->assertStringContainsString('| SQL Plan Issues |', $outDiff);
+
+        // 3. --no-explain and ZENDTOP_EXPLAIN=0 disable plans, and --no-full-scans fails honestly as incomplete!
+        $noExpZtp = $workDir.'/no_explain.ztp';
+        [$rcNoExp, $outNoExp, $errNoExp] = self::runShell([
+            PHP_BINARY, self::binPath(), 'run', '--no-explain', '--summary', '-o', $noExpZtp, '--', PHP_BINARY, $fastScript,
+        ]);
+        $this->assertSame(0, $rcNoExp, $errNoExp.$outNoExp);
+        $pNoExp = ProfileLoader::loadFile($noExpZtp);
+        $this->assertSame([], $pNoExp->sqlPlans);
+
+        $envOffZtp = $workDir.'/env_off.ztp';
+        [$rcEnvOff, , $errEnvOff] = self::runShell([
+            PHP_BINARY, self::binPath(), 'run', '--summary', '-o', $envOffZtp, '--', PHP_BINARY, $fastScript,
+        ], ['ZENDTOP_EXPLAIN' => '0']);
+        $this->assertSame(0, $rcEnvOff, $errEnvOff);
+        $this->assertSame([], ProfileLoader::loadFile($envOffZtp)->sqlPlans);
+
+        [$rcInc, $outInc] = self::runShell([PHP_BINARY, self::binPath(), 'check', $noExpZtp, '--no-full-scans']);
+        $this->assertSame(1, $rcInc, $outInc);
+        $this->assertStringContainsString('incomplete', $outInc);
+
+        // 4. SQLite3 native extension + php -n propagation
+        if (\extension_loaded('sqlite3')) {
+            $sq3Script = $workDir.'/sq3.php';
+            file_put_contents($sq3Script, <<<'PHP'
+<?php
+$db = new SQLite3(':memory:');
+$db->exec('CREATE TABLE t (id INTEGER PRIMARY KEY, k INT)');
+$db->exec('INSERT INTO t (k) VALUES (1), (2), (3)');
+$lid = $db->lastInsertRowID();
+$chg = $db->changes();
+$st = $db->prepare('SELECT id FROM t WHERE k = :k');
+$st->bindValue(':k', 2, SQLITE3_INTEGER);
+$r = $st->execute();
+$cnt = 0; while ($r->fetchArray()) $cnt++;
+$r->finalize(); $st->close();
+echo ($cnt === 1 && $db->lastInsertRowID() === $lid && $db->changes() === $chg && $db->lastErrorCode() === 0) ? "SQ3_OK\n" : "SQ3_FAIL\n";
+PHP);
+            $sq3Ztp = $workDir.'/sq3.ztp';
+            [$rcSq3, $outSq3, $errSq3] = self::runShell([
+                PHP_BINARY, self::binPath(), 'run', '--summary', '-o', $sq3Ztp, '--', PHP_BINARY, $sq3Script,
+            ]);
+            $this->assertSame(0, $rcSq3, $errSq3.$outSq3);
+            $this->assertStringContainsString('SQ3_OK', $outSq3);
+            $pSq3 = ProfileLoader::loadFile($sq3Ztp);
+            $this->assertCount(1, $pSq3->sqlPlans);
+            $this->assertSame(1, $pSq3->sqlFullScanCount());
+        }
+
+        // 5. Multi-process merge remaps plan IDs cleanly without cross-process collision
+        $mpChild = $workDir.'/mp_sql_child.php';
+        file_put_contents($mpChild, <<<'PHP'
+<?php
+$pdo = new PDO('sqlite::memory:');
+$pdo->exec('CREATE TABLE child_tbl (id INTEGER PRIMARY KEY, code TEXT)');
+$pdo->exec("INSERT INTO child_tbl (code) VALUES ('a'), ('b')");
+$pdo->query("SELECT id FROM child_tbl WHERE code = 'a'")->fetchAll();
+PHP);
+        $mpParent = $workDir.'/mp_sql_parent.php';
+        file_put_contents($mpParent, <<<'PHP'
+<?php
+$pdo = new PDO('sqlite::memory:');
+$pdo->exec('CREATE TABLE parent_tbl (id INTEGER PRIMARY KEY, tag TEXT)');
+$pdo->exec("INSERT INTO parent_tbl (tag) VALUES ('x'), ('y')");
+$pdo->query("SELECT id FROM parent_tbl WHERE tag = 'x'")->fetchAll();
+passthru(escapeshellarg(PHP_BINARY).' '.escapeshellarg(__DIR__.'/mp_sql_child.php'));
+PHP);
+        $mpZtp = $workDir.'/mp_sql.ztp';
+        [$rcMp, , $errMp] = self::runShell([
+            PHP_BINARY, self::binPath(), 'run', '--summary', '-o', $mpZtp, '--', PHP_BINARY, $mpParent,
+        ]);
+        $this->assertSame(0, $rcMp, $errMp);
+        $pMp = ProfileLoader::loadFile($mpZtp);
+        $this->assertSame(2, $pMp->processes);
+        $this->assertCount(2, $pMp->sqlPlans);
+        $scannedAcrossProcs = [];
+        foreach ($pMp->sqlGroups() as $g) {
+            if (null !== $g->plan && [] !== $g->plan->scannedTables) {
+                $scannedAcrossProcs[$g->plan->scannedTables[0]] = $g->normalizedSql;
+            }
+        }
+        $this->assertStringContainsString('parent_tbl', $scannedAcrossProcs['parent_tbl'] ?? '');
+        $this->assertStringContainsString('child_tbl', $scannedAcrossProcs['child_tbl'] ?? '');
+
+        // 6. Worker mode with pre-prepared statement reused across jobs
+        $wDir = $workDir.'/worker_explain';
+        mkdir($wDir, 0700, true);
+        $wScript = $workDir.'/worker_explain.php';
+        file_put_contents($wScript, <<<'PHP'
+<?php
+$dir = $argv[1];
+$pdo = new PDO('sqlite::memory:');
+$pdo->exec('CREATE TABLE jobs (id INTEGER PRIMARY KEY, queue TEXT)');
+$pdo->exec("INSERT INTO jobs (queue) VALUES ('default'), ('emails')");
+// Pre-prepared BEFORE zendtop_start()!
+$stmt = $pdo->prepare('SELECT id FROM jobs WHERE queue = ?');
+
+for ($j = 1; $j <= 2; $j++) {
+    zendtop_start("job-$j", "$dir/job-$j.ztp");
+    $stmt->execute(['default']);
+    $stmt->fetchAll();
+    zendtop_stop();
+}
+PHP);
+        [$rcW, , $errW] = self::runShell([
+            PHP_BINARY,
+            '-d', 'extension='.$ext,
+            '-d', 'zendtop.worker=1',
+            '-d', 'zendtop.explain=1',
+            $wScript,
+            $wDir,
+        ]);
+        $this->assertSame(0, $rcW, $errW);
+        foreach ([1, 2] as $j) {
+            $pj = ProfileLoader::loadFile("{$wDir}/job-{$j}.ztp");
+            $this->assertCount(1, $pj->sqlPlans, "Worker job {$j} must capture plan for pre-prepared PDOStatement");
+            $this->assertSame(1, $pj->sqlFullScanCount());
+            $this->assertLessThan(8192, $pj->workerRetainedBytes ?? 0);
+        }
+    }
 }

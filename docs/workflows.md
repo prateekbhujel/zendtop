@@ -15,6 +15,7 @@ Try fetching all customers together. Check that the page still shows the right n
 | Finding | What to check |
 | --- | --- |
 | N+1 | Five or more queries with varying values or placeholders from one line in one process. Check the loop. Bound values are hidden. |
+| SUBQ / SCAN / SORT | Unreleased on `main`: automatic database `EXPLAIN` query plan analysis (SQLite, MySQL, PostgreSQL) catches correlated subqueries, subquery full scans, unindexed full table scans, temporary automatic indexes, and filesorts automatically on `run`, `serve`, and `scale` (pass `--no-explain` to opt out). Only read-only `SELECT`/`WITH` queries are explained, literals are scrubbed before writing, and open transactions or unbuffered cursors are deferred safely. |
 | DUP | Repeated SQL. Can the caller reuse one result? |
 | TX | An HTTP call started inside an open PDO transaction (unreleased on `main`: also `mysqli` and `ext-pgsql`). Can it wait until after commit? |
 | LOOP | Three or more calls to one HTTP endpoint (unreleased on `main`: or five or more direct Redis calls) from one line in a process. Numeric URL path IDs count together. |
@@ -118,7 +119,7 @@ The list shows the latest 200 captures across all apps. **Pause** stops list upd
 
 ### Read the report
 
-- Select a finding or a file in **I/O** to jump to the PHP caller. If zendtop cannot identify a single frame, the zoom stays put.
+- Select a finding or a file in **I/O** to jump to the PHP caller. If zendtop cannot identify a single frame, the zoom stays put. Click a query's plan summary in **I/O** to expand the database execution plan without leaving the table.
 - Search by function or filename. **Jump** reaches calls too narrow to draw. In the search box, `Enter` moves forward and `Shift+Enter` moves back. On a frame, use the arrows, `Enter` to zoom and `Esc` to zoom out.
 - Expand a row in **Classes** to see its methods. Self time excludes child calls. Net memory adds the signed changes from those calls. The file link opens the call site with the most self time.
 - **Waterfall** shows the first 250 timed events. Expand a row for its start time. Untimed calls still appear in **I/O**.

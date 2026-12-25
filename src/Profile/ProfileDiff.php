@@ -108,6 +108,14 @@ final readonly class ProfileDiff
             }
         }
 
+        if ([] !== $before->sqlPlans && [] !== $after->sqlPlans) {
+            $bPlans = $before->sqlFullScanCount();
+            $aPlans = $after->sqlFullScanCount();
+            if ($aPlans !== $bPlans) {
+                $changes[] = ['label' => 'SQL full scans / bad subqueries', 'before' => $bPlans, 'after' => $aPlans];
+            }
+        }
+
         return $changes;
     }
 

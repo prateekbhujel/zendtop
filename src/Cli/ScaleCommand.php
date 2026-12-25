@@ -29,6 +29,7 @@ class ScaleCommand
         $maxSqlOrder = null;
         $allInternals = false;
         $extraInternals = [];
+        $noExplain = false;
 
         foreach ($args as $a) {
             if ($inCmd) {
@@ -76,6 +77,10 @@ class ScaleCommand
             }
             if ('--all-internals' === $a) {
                 $allInternals = true;
+                continue;
+            }
+            if ('--no-explain' === $a) {
+                $noExplain = true;
                 continue;
             }
             if (str_starts_with($a, '--internals=')) {
@@ -155,17 +160,22 @@ class ScaleCommand
                     return 1;
                 }
 
+                $enableExplain = !$noExplain && '0' !== trim((string) getenv('ZENDTOP_EXPLAIN'));
+
                 foreach ($sizes as $n) {
                     $outFile = $tmpDir."/n-{$n}.ztp";
                     $tokens = array_map(
                         static fn (string $tok): string => str_replace('{n}', (string) $n, $tok),
                         $cmdTokens,
                     );
-                    $profCmd = $app->injectPhpFlags($tokens, $extPath);
+                    $profCmd = $app->injectPhpFlags($tokens, $extPath, $enableExplain);
                     $env = getenv();
                     $env['ZENDTOP_OUT'] = $outFile;
                     $env['ZENDTOP_N'] = (string) $n;
-                    unset($env['ZENDTOP_OUT_DIR'], $env['ZENDTOP_TRIGGER']);
+                    unset($env['ZENDTOP_OUT_DIR'], $env['ZENDTOP_TRIGGER'], $env['ZENDTOP_EXPLAIN']);
+                    if ($enableExplain) {
+                        $env['ZENDTOP_EXPLAIN'] = '1';
+                    }
                     if ($allInternals) {
                         $env['ZENDTOP_ALL_INTERNALS'] = '1';
                     } elseif ([] !== $extraInternals) {

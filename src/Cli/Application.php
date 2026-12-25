@@ -160,6 +160,7 @@ class Application
         $extraInternals = [];
         $sampleMs = 0;
         $sampleOnly = false;
+        $noExplain = false;
         $initialTab = null;
         $initialTabRaw = null;
         $cmdTokens = [];
@@ -176,7 +177,7 @@ class Application
                 continue;
             }
             if ('-h' === $a || '--help' === $a) {
-                fwrite(\STDOUT, "Usage: zendtop run [-o saved.ztp] [--summary] [--html=flame.html] [--tab=overview|flame|sql] [--lines] [--sample-ms=N] [--sample-only] [--internals=fn*] [--all-internals] [--] <script.php | php ...>\n");
+                fwrite(\STDOUT, "Usage: zendtop run [-o saved.ztp] [--summary] [--html=flame.html] [--tab=overview|flame|sql] [--lines] [--sample-ms=N] [--sample-only] [--no-explain] [--internals=fn*] [--all-internals] [--] <script.php | php ...>\n");
 
                 return 0;
             }
@@ -211,6 +212,10 @@ class Application
             if ('--sample-only' === $a) {
                 $sampleOnly = true;
                 $sampleMs = $sampleMs > 0 ? $sampleMs : 2;
+                continue;
+            }
+            if ('--no-explain' === $a) {
+                $noExplain = true;
                 continue;
             }
             if ('--sample-ms' === $a) {
@@ -278,6 +283,9 @@ class Application
             if ($sampleOnly) {
                 $preserved[] = '--sample-only';
             }
+            if ($noExplain) {
+                $preserved[] = '--no-explain';
+            }
 
             return $this->cmdRun([...$preserved, ...$picked]);
         }
@@ -313,6 +321,8 @@ class Application
             $tempFile = true;
         }
 
+        $enableExplain = !$sampleOnly && !$noExplain && '0' !== trim((string) getenv('ZENDTOP_EXPLAIN'));
+
         // Write a temporary scan-dir INI so BOTH the parent command AND spawned PHP child
         // processes (e.g. `php artisan test` -> `vendor/bin/phpunit`) inherit zendtop cleanly.
         $iniLines = [];
@@ -322,6 +332,7 @@ class Application
         $iniLines[] = 'zendtop.output=""';
         $iniLines[] = self::iniSetting('zendtop.output_dir', $runDir);
         $iniLines[] = 'zendtop.trigger=""';
+        $iniLines[] = 'zendtop.explain='.($enableExplain ? '1' : '0');
         array_push($iniLines, ...self::CAPTURE_SETTINGS);
         if ($allInternals) {
             $iniLines[] = 'zendtop.all_internals=1';
@@ -351,10 +362,11 @@ class Application
             $usesNoIni ? $internalsSpec : '',
             $usesNoIni ? $sampleMs : 0,
             $usesNoIni && $sampleOnly,
+            $usesNoIni ? $enableExplain : null,
         );
 
         $env = getenv();
-        unset($env['ZENDTOP_OUT'], $env['ZENDTOP_TRIGGER'], $env['ZENDTOP_INTERNALS'], $env['ZENDTOP_ALL_INTERNALS'], $env['ZENDTOP_SAMPLE_MS'], $env['ZENDTOP_SAMPLE_ONLY']);
+        unset($env['ZENDTOP_OUT'], $env['ZENDTOP_TRIGGER'], $env['ZENDTOP_INTERNALS'], $env['ZENDTOP_ALL_INTERNALS'], $env['ZENDTOP_SAMPLE_MS'], $env['ZENDTOP_SAMPLE_ONLY'], $env['ZENDTOP_EXPLAIN']);
         $env['ZENDTOP_OUT_DIR'] = $runDir;
         $existingScan = $env['PHP_INI_SCAN_DIR'] ?? null;
         if (\is_string($existingScan) && '' !== $existingScan) {
@@ -374,6 +386,9 @@ class Application
         }
         if ($sampleOnly) {
             $env['ZENDTOP_SAMPLE_ONLY'] = '1';
+        }
+        if ($enableExplain) {
+            $env['ZENDTOP_EXPLAIN'] = '1';
         }
 
         try {
@@ -447,6 +462,7 @@ class Application
         $extraInternals = [];
         $sampleMs = 0;
         $sampleOnly = false;
+        $noExplain = false;
         $webEnabled = false;
         $webPort = 0;
         $webStrictPort = false;
@@ -454,7 +470,7 @@ class Application
         for ($i = 0, $n = \count($args); $i < $n; $i++) {
             $a = $args[$i];
             if ('-h' === $a || '--help' === $a) {
-                fwrite(\STDOUT, "Usage: zendtop serve [--host=127.0.0.1] [--port=8000] [--docroot=public] [--web[=PORT]] [--lines] [--sample-ms=2] [--sample-only] [--internals=fn*] [--all-internals] [router.php]\n");
+                fwrite(\STDOUT, "Usage: zendtop serve [--host=127.0.0.1] [--port=8000] [--docroot=public] [--web[=PORT]] [--lines] [--sample-ms=2] [--sample-only] [--no-explain] [--internals=fn*] [--all-internals] [router.php]\n");
 
                 return 0;
             }
@@ -489,6 +505,8 @@ class Application
             } elseif ('--sample-only' === $a) {
                 $sampleOnly = true;
                 $sampleMs = $sampleMs > 0 ? $sampleMs : 2;
+            } elseif ('--no-explain' === $a) {
+                $noExplain = true;
             } elseif ('--sample-ms' === $a) {
                 $sampleMs = max(1, min(1000, (int) ($args[++$i] ?? 2)));
             } elseif (str_starts_with($a, '--sample-ms=')) {
@@ -553,6 +571,8 @@ class Application
             $router = $tempRouter;
         }
 
+        $enableExplain = !$sampleOnly && !$noExplain && '0' !== trim((string) getenv('ZENDTOP_EXPLAIN'));
+
         $serverCmd = [PHP_BINARY];
         if (null !== $extPath) {
             $serverCmd[] = '-d';
@@ -564,6 +584,8 @@ class Application
         $serverCmd[] = self::iniSetting('zendtop.output_dir', $watchDir);
         $serverCmd[] = '-d';
         $serverCmd[] = 'zendtop.trigger=';
+        $serverCmd[] = '-d';
+        $serverCmd[] = 'zendtop.explain='.($enableExplain ? '1' : '0');
         foreach (self::CAPTURE_SETTINGS as $setting) {
             $serverCmd[] = '-d';
             $serverCmd[] = $setting;
@@ -593,7 +615,7 @@ class Application
         }
 
         $env = getenv();
-        unset($env['ZENDTOP_OUT'], $env['ZENDTOP_TRIGGER'], $env['ZENDTOP_INTERNALS'], $env['ZENDTOP_ALL_INTERNALS'], $env['ZENDTOP_SAMPLE_MS'], $env['ZENDTOP_SAMPLE_ONLY']);
+        unset($env['ZENDTOP_OUT'], $env['ZENDTOP_TRIGGER'], $env['ZENDTOP_INTERNALS'], $env['ZENDTOP_ALL_INTERNALS'], $env['ZENDTOP_SAMPLE_MS'], $env['ZENDTOP_SAMPLE_ONLY'], $env['ZENDTOP_EXPLAIN']);
         $env['ZENDTOP_OUT_DIR'] = $watchDir;
         if ($allInternals) {
             $env['ZENDTOP_ALL_INTERNALS'] = '1';
@@ -606,6 +628,9 @@ class Application
         }
         if ($sampleOnly) {
             $env['ZENDTOP_SAMPLE_ONLY'] = '1';
+        }
+        if ($enableExplain) {
+            $env['ZENDTOP_EXPLAIN'] = '1';
         }
 
         $nullDev = 'Windows' === \PHP_OS_FAMILY ? 'NUL' : '/dev/null';
@@ -1210,7 +1235,7 @@ class Application
             return 1;
         }
 
-        $profCmd = $this->injectPhpFlags($cmdTokens, $extPath);
+        $profCmd = $this->injectPhpFlags($cmdTokens, $extPath, false);
         $rawTimes = [];
         $idleTimes = [];
         $activeTimes = [];
@@ -1366,13 +1391,13 @@ TEXT);
   zendtop doctor                    Check the installation
 
   serve      --host=127.0.0.1  --port=8000  --docroot=public  --web[=PORT]  [router.php]
-  serve/run  --lines  --sample-ms=2  --sample-only  --internals=ob_*  --all-internals
+  serve/run  --lines  --sample-ms=2  --sample-only  --no-explain  --internals=ob_*  --all-internals
   run        -o saved.ztp  --html=report.html  -- php <command>
   run/view   --summary  --tab=overview|flame|sql
   diff       --markdown
   scale      N1=a.ztp N2=b.ztp ... | --sizes=10,50,200 -- php script.php {n}
   leaks      <dir | files...>  --json  --fail-on-leak  --fail-on-likely
-  check      [base.ztp] pr.ztp  --no-n1  --max-sql=30  --max-mem=64M  --markdown
+  check      [base.ztp] pr.ztp  --no-n1  --no-full-scans  --max-sql=30  --max-mem=64M  --markdown
   html       -o report.html
   bench      --runs=5
 
@@ -1867,6 +1892,7 @@ TEXT);
             ['C', 'Max 30 SQL queries', 'max_sql', 30],
             ['D', 'Max 64 MB peak memory', 'max_mem', '64M'],
             ['E', 'Max 200 ms wall time', 'max_wall', '200ms'],
+            ['G', 'Fail on SQL full table scans', 'no_full_scans', true],
         ];
         $options = [];
         foreach ($choices as [$letter, $label, $key, $value]) {
@@ -1882,7 +1908,7 @@ TEXT);
             implode(' -> ', $files),
             $isCompare ? 'Which regression gates should fail CI?' : 'Which checks should fail CI?',
             $options,
-            'Space or A-F toggle · ↑/↓ move · Enter run · Esc cancel',
+            'Space or A-G toggle · ↑/↓ move · Enter run · Esc cancel',
         );
         $picked = $menu->pickMany($this->createDriver(), [0, 1]);
         if (null === $picked) {
@@ -2217,7 +2243,7 @@ PHP;
         return true;
     }
 
-    public function injectPhpFlags(array $cmd, ?string $extPath): array
+    public function injectPhpFlags(array $cmd, ?string $extPath, ?bool $explain = null): array
     {
         $flags = [];
         if (null !== $extPath) {
@@ -2230,6 +2256,10 @@ PHP;
         $flags[] = 'zendtop.output_dir=';
         $flags[] = '-d';
         $flags[] = 'zendtop.trigger=';
+        if (null !== $explain) {
+            $flags[] = '-d';
+            $flags[] = 'zendtop.explain='.($explain ? '1' : '0');
+        }
         foreach (self::CAPTURE_SETTINGS as $setting) {
             $flags[] = '-d';
             $flags[] = $setting;
@@ -2250,6 +2280,7 @@ PHP;
         string $internalsSpec = '',
         int $sampleMs = 0,
         bool $sampleOnly = false,
+        ?bool $explain = null,
     ): array {
         $flags = [];
         if (null !== $extPath) {
@@ -2263,6 +2294,10 @@ PHP;
             $flags[] = self::iniSetting('zendtop.output_dir', $outDir);
             $flags[] = '-d';
             $flags[] = 'zendtop.trigger=';
+            if (null !== $explain) {
+                $flags[] = '-d';
+                $flags[] = 'zendtop.explain='.($explain ? '1' : '0');
+            }
             if ($allInternals) {
                 $flags[] = '-d';
                 $flags[] = 'zendtop.all_internals=1';

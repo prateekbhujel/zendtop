@@ -26,11 +26,13 @@ class DiagnosticBuilder
         $totalAlloc = max(1, $profile->totalMetric('memory'));
         $coveredCallers = [];
 
-        // 1. SQL N+1 and slow SQL
+        // 1. SQL N+1, slow SQL, and actionable SQL query plans (subquery scans, full table scans, filesorts)
+        $emittedSqlGroups = [];
         foreach ($profile->sqlGroups() as $idx => $g) {
             if (SqlGroup::SEVERITY_N_PLUS_ONE !== $g->severity && SqlGroup::SEVERITY_SLOW !== $g->severity) {
                 continue;
             }
+            $emittedSqlGroups[$idx] = true;
             $isN1 = SqlGroup::SEVERITY_N_PLUS_ONE === $g->severity;
             $isPrepared = QueryNormalizer::hasPlaceholders($g->sampleSql);
             $coveredCallers[$g->caller] = true;
@@ -44,6 +46,7 @@ class DiagnosticBuilder
             $loopParent = $isN1 && !$g->identicalRaw ? self::loopParentForNode($profile, $node, $g->count) : null;
             $interveningWrite = $isN1 && $g->identicalRaw ? self::sqlGroupHasInterveningWrite($profile, $g) : null;
             $cacheSafeRead = $isN1 && $g->identicalRaw && self::isPureCacheableSelect($g->sampleSql, $g->driver);
+            $plan = $g->hasActionablePlan() ? $g->plan : null;
 
             $patternLabel = match (true) {
                 $g->identicalRaw && !$cacheSafeRead => 'identical SQL (stateful or locking)',
@@ -90,12 +93,19 @@ class DiagnosticBuilder
                 $advice = sprintf('Max %s at %s (%s total).', Format::ns($g->maxNs), $locStr, Format::ns($g->totalNs));
             }
 
+            if (null !== $plan) {
+                $advice .= ' Query plan: '.$plan->headline().'.';
+            }
+
             $metrics = [
                 $g->async ? 'Sends' : 'Executions' => Format::count($g->count).'x',
                 $g->async ? 'Total send' : 'Total SQL' => Format::ns($g->totalNs).' ('.Format::pct($g->totalNs, $duration).')',
                 'Avg / Max' => Format::ns($g->avgNs()).' / '.Format::ns($g->maxNs),
                 'Pattern' => $patternLabel,
             ];
+            if (null !== $plan) {
+                $metrics['Query plan'] = $plan->headline();
+            }
             if (null !== $loopParent) {
                 $metrics['Loop caller'] = Format::cleanFuncName($loopParent->func->name).' ('.$loopParent->calls.'x)';
             }
@@ -114,7 +124,7 @@ class DiagnosticBuilder
                         Format::pct($g->totalNs, $duration),
                         $timeLabel,
                     )
-                    : sprintf('Slow SQL max %s', Format::ns($g->maxNs)),
+                    : (null !== $plan ? sprintf('Slow SQL max %s · %s', Format::ns($g->maxNs), $plan->headline()) : sprintf('Slow SQL max %s', Format::ns($g->maxNs))),
                 advice: $advice,
                 file: $fileStr,
                 line: $lineNum,
@@ -126,9 +136,67 @@ class DiagnosticBuilder
                 appFuncId: $appCaller?->funcId,
                 nodeId: $node?->id,
                 appNodeId: $appCaller?->id,
+                sqlPlan: $g->plan,
             );
 
             if (\count($out) >= 3) {
+                break;
+            }
+        }
+
+        // 1b. Actionable SQL query plan findings (correlated subqueries, subquery/full table scans, auto-index, filesort)
+        $planDiagCount = 0;
+        foreach ($profile->sqlGroups() as $idx => $g) {
+            if (isset($emittedSqlGroups[$idx]) || !$g->hasActionablePlan() || null === $g->plan) {
+                continue;
+            }
+            $plan = $g->plan;
+            $coveredCallers[$g->caller] = true;
+            $displayCaller = $resolveTemplates ? $g->displayCaller() : Format::cleanFuncName($g->caller);
+            $locStr = $resolveTemplates
+                ? $g->tableLocation()
+                : ('' !== $g->file ? basename(str_replace('\\', '/', $g->file)).($g->line > 0 ? ':'.$g->line : '') : $displayCaller);
+            $fileStr = $resolveTemplates ? $g->sourceFile() : $g->file;
+            $lineNum = $resolveTemplates ? $g->sourceLine() : $g->line;
+            $node = $profile->resolveEventNode($g->nodeId, $g->caller);
+
+            $advice = $plan->advice($locStr);
+            $metrics = [
+                'Driver' => $plan->driver,
+                'Plan' => $plan->headline(),
+                'Executions' => Format::count($g->count).'x ('.Format::ns($g->totalNs).')',
+            ];
+            if (null !== $plan->estRows) {
+                $metrics['Est. rows'] = Format::count($plan->estRows);
+            }
+            if (null !== $plan->cost) {
+                $metrics['Planner cost'] = sprintf('%.2f', $plan->cost);
+            }
+            $appCaller = self::attachAppCaller($profile, $metrics, $advice, $node);
+
+            $out[] = new Diagnostic(
+                kind: Diagnostic::KIND_SQL_PLAN,
+                badge: $plan->primaryBadge(),
+                title: $displayCaller,
+                impact: null !== $plan->estRows
+                    ? sprintf('%s · est %s rows', $plan->primaryBadge(), Format::count($plan->estRows))
+                    : sprintf('%dx · %s', $g->count, Format::ns($g->totalNs)),
+                summary: ucfirst($plan->headline()),
+                advice: $advice,
+                file: $fileStr,
+                line: $lineNum,
+                metrics: $metrics,
+                callPath: $profile->callPathForNode($node),
+                sqlQuery: $g->normalizedSql,
+                sqlGroupIndex: $idx,
+                funcId: $node?->funcId,
+                appFuncId: $appCaller?->funcId,
+                nodeId: $node?->id,
+                appNodeId: $appCaller?->id,
+                sqlPlan: $plan,
+            );
+            $planDiagCount++;
+            if ($planDiagCount >= 3) {
                 break;
             }
         }
