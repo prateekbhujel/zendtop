@@ -327,7 +327,8 @@ function renderLayout(string $title, string $activeNav, string $bodyHtml, string
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{$pageTitle}</title>
-<meta name="description" content="Find slow functions, repeated SQL queries and outgoing HTTP calls in a PHP request. Try zendtop in your terminal or open the interactive example.">
+<link rel="icon" type="image/svg+xml" href="{$baseUrl}/demo/icon.svg">
+<meta name="description" content="PHP profiler built on zend_observer. Automatic SQL EXPLAIN, 1ms line sampling, O(N^2) scaling checks, worker memory leak detection, terminal and local web UI, and CI gates.">
 <style>
 :root {
   --bg: #faf9f5;
@@ -386,13 +387,21 @@ a:hover { text-decoration: underline; }
 }
 .brand {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   gap: 8px;
   font-family: var(--mono);
   font-weight: 700;
   font-size: 16px;
   color: var(--ink);
   margin-bottom: 22px;
+}
+.brand-icon {
+  width: 24px;
+  height: 24px;
+  margin: 0;
+  border: none;
+  border-radius: 5px;
+  flex-shrink: 0;
 }
 .brand:hover { text-decoration: none; }
 .ver {
@@ -609,7 +618,7 @@ figcaption { margin-top: 8px; font-size: 14px; color: var(--muted); }
 <div class="shell">
   <aside class="sidebar">
     <div>
-      <a class="brand" href="{$baseUrl}/">zendtop <span class="ver">v{$version}</span></a>
+      <a class="brand" href="{$baseUrl}/"><img class="brand-icon" src="{$baseUrl}/demo/icon.svg" alt="" width="24" height="24"><span>zendtop</span> <span class="ver">v{$version}</span></a>
       <nav class="nav">{$navHtml}</nav>
     </div>
     <div class="side-meta">
@@ -677,7 +686,7 @@ mkdir($outDir, 0755, true);
 
 mkdir($outDir.'/demo', 0755, true);
 foreach (scandir($root.'/demo') ?: [] as $entry) {
-    if (str_ends_with($entry, '.png') || str_ends_with($entry, '.gif') || 'flamegraph.html' === $entry) {
+    if (str_ends_with($entry, '.png') || str_ends_with($entry, '.gif') || str_ends_with($entry, '.svg') || 'flamegraph.html' === $entry || 'diff.html' === $entry) {
         copy($root.'/demo/'.$entry, $outDir.'/demo/'.$entry);
     }
 }
@@ -686,10 +695,10 @@ copy($root.'/llms.txt', $outDir.'/llms.txt');
 copy($root.'/skills/zendtop/SKILL.md', $outDir.'/SKILL.md');
 
 $install = [
-    'Composer' => ['sh', "composer require --dev prateekbhujel/zendtop\n./vendor/bin/zendtop serve"],
-    'Windows' => ['powershell', "composer require --dev prateekbhujel/zendtop\n.\\vendor\\bin\\zendtop.bat serve"],
-    'Linux / macOS' => ['sh', "curl -fsSL https://raw.githubusercontent.com/prateekbhujel/zendtop/main/install.sh | sh\nzendtop serve"],
-    'Source' => ['sh', "git clone https://github.com/prateekbhujel/zendtop.git\ncd zendtop\nmake build\n./bin/zendtop serve examples/demo_web.php"],
+    'Composer' => ['sh', "composer require --dev prateekbhujel/zendtop\nvendor/bin/zendtop serve --web"],
+    'Windows' => ['powershell', "composer require --dev prateekbhujel/zendtop\n.\\vendor\\bin\\zendtop.bat serve --web"],
+    'Linux / macOS' => ['sh', "curl -fsSL https://raw.githubusercontent.com/prateekbhujel/zendtop/main/install.sh | sh\nzendtop serve --web"],
+    'Source' => ['sh', "git clone https://github.com/prateekbhujel/zendtop.git\ncd zendtop\nmake build\n./bin/zendtop serve --web examples/demo_web.php"],
 ];
 $installTabs = $installPanels = '';
 foreach ($install as $label => [$language, $command]) {
@@ -699,10 +708,11 @@ foreach ($install as $label => [$language, $command]) {
 }
 
 $views = [
-    'Overview' => ['1-overview', 'Two queries ran 300 times each. Select a finding to see the line that called it.'],
-    'Flamegraph' => ['2-flamegraph', 'The widest branch leads to the order items query.'],
-    'SQL' => ['3-sql', 'Both queries ran 300 times, tagged with their database driver and PHP line.'],
-    'Diff' => ['4-diff', 'Same 300 orders. 607 queries before batching, 9 after.'],
+    'Findings & EXPLAIN' => ['1-overview', 'Automatic read-only SQL EXPLAIN catches a Laravel 13 correlated subquery in a 13.9us local query before it reaches production.'],
+    'Flamegraph' => ['2-flamegraph', 'Real Laravel 13 request flamegraph with one-click N+1 and SUBQ caller jump chips.'],
+    'I/O Waterfall' => ['3-sql', 'Timeline of 181 SQL queries cascading from OrderController.php:31.'],
+    'Classes' => ['8-classes', 'Self time and signed net memory grouped by full class name across Eloquent and app scopes.'],
+    'Diff' => ['4-diff', 'Before/after comparison cutting Laravel wall time by 67.6%, SQL from 181 to 2, and plan issues from 1 to 0.'],
     'Writes & TX' => ['5-tx-diff', 'Cutting 50 queries to 1 still flags dropped audit_log inserts and an HTTP call inside a PDO transaction.'],
     'Interactive CI' => ['7-check', 'Save zendtop.json from the checkbox menu, or launch any workflow from bare zendtop.'],
 ];
@@ -711,24 +721,24 @@ foreach ($views as $label => [$file, $caption]) {
     $active = array_key_first($views) === $label ? ' active' : '';
     $src = $baseUrl.'/demo/screen-'.$file.'.png';
     $viewTabs .= '<button type="button" class="tab-btn'.$active.'">'.$label.'</button>';
-    $viewPanels .= '<figure class="tab-panel'.$active.'"><a href="'.$src.'"><img src="'.$src.'" alt="Orders demo · '.$label.'" width="1308" height="772"></a><figcaption>'.$caption.'</figcaption></figure>';
+    $viewPanels .= '<figure class="tab-panel'.$active.'"><a href="'.$src.'"><img src="'.$src.'" alt="zendtop · '.$label.'" width="1360" height="840"></a><figcaption>'.$caption.'</figcaption></figure>';
 }
 
 $homeHtml = <<<HTML
-<h1>A PHP profiler for your terminal</h1>
-<p class="lead">Trace a slow request to the PHP line behind it. Requires PHP 8.2 or newer.</p>
+<h1>PHP profiler for your terminal and browser</h1>
+<p class="lead">Automatic SQL EXPLAIN, 1ms line sampling, O(N^2) scaling checks, worker memory leak proof, and flamegraphs. No Xdebug. Requires PHP 8.2 or newer.</p>
 
 <div data-tabs id="install">
   <div class="tabs">{$installTabs}</div>
   {$installPanels}
 </div>
-<p>Open <a href="http://127.0.0.1:8000">127.0.0.1:8000</a> and press <kbd>Enter</kbd> on a request, or run bare <code>zendtop</code> in a terminal for the interactive menu. <a href="{$baseUrl}/getting-started/">Setup guide</a></p>
+<p>Open <a href="http://127.0.0.1:8000">127.0.0.1:8000</a> and inspect requests in the terminal or local browser viewer, or run bare <code>zendtop</code> for the interactive menu. <a href="{$baseUrl}/getting-started/">Setup guide</a></p>
 
 <div data-tabs id="views">
   <div class="tabs">{$viewTabs}</div>
   {$viewPanels}
 </div>
-<p><a href="{$baseUrl}/demo/flamegraph.html">Open the interactive report</a></p>
+<p><a href="{$baseUrl}/demo/flamegraph.html">Open the interactive Laravel 13 report</a> · <a href="{$baseUrl}/demo/diff.html">Open before/after diff</a></p>
 
 <p id="commands"><a href="{$baseUrl}/workflows/">Workflows</a> · <a href="{$baseUrl}/production/">PHP-FPM</a> · <a href="{$baseUrl}/ci/">CI/CD</a> · <a href="https://github.com/prateekbhujel/zendtop">GitHub</a></p>
 HTML;
