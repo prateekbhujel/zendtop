@@ -224,7 +224,7 @@ class ExtensionManager
 
     protected static function fetchUrl(string $url): ?string
     {
-        if (\filter_var(\ini_get('allow_url_fopen'), \FILTER_VALIDATE_BOOLEAN)) {
+        if (\in_array(strtolower(trim((string) \ini_get('allow_url_fopen'))), ['1', 'on', 'true', 'yes'], true)) {
             $ctx = stream_context_create([
                 'http' => [
                     'timeout' => 20,

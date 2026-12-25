@@ -279,6 +279,14 @@ class SummaryPrinter
             }
         }
 
+        if ($p->sampleIntervalMs > 0 && 0 === $p->sampleCount) {
+            fwrite(\STDOUT, sprintf(
+                "  Note: request finished in %s, shorter than the %dms sample interval (try --sample-ms=1 or run without --sample-only).\n",
+                Format::ns($p->wallNs),
+                $p->sampleIntervalMs,
+            ));
+        }
+
         if ([] !== $p->lineSamples) {
             $lineTotalNs = max(1, array_sum(array_column($p->lineSamples, 'ns')));
             foreach (\array_slice($p->lineSamples, 0, 5) as $ls) {

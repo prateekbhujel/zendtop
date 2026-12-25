@@ -323,6 +323,7 @@ typedef struct {
 #ifdef PHP_WIN32
     HANDLE thread;
     HANDLE stop_event;
+    HANDLE timer;
 #else
     pthread_t thread;
     pthread_mutex_t mu;
@@ -5577,8 +5578,16 @@ static void zt_interrupt_function(zend_execute_data *execute_data) {
 static DWORD WINAPI zt_sampler_thread_main(LPVOID arg) {
     zt_sampler_ctx_t *ctx = (zt_sampler_ctx_t *)arg;
     DWORD wait_ms = ctx->interval_us >= 1000U ? (DWORD)(ctx->interval_us / 1000U) : 1U;
+    LARGE_INTEGER due;
+    due.QuadPart = -(LONGLONG)ctx->interval_us * 10LL;
+    HANDLE handles[2] = {ctx->stop_event, ctx->timer};
     while (!zend_atomic_bool_load_ex(&ctx->stop)) {
-        DWORD res = WaitForSingleObject(ctx->stop_event, wait_ms);
+        DWORD res;
+        if (ctx->timer && SetWaitableTimer(ctx->timer, &due, 0, NULL, NULL, FALSE)) {
+            res = WaitForMultipleObjects(2, handles, FALSE, INFINITE);
+        } else {
+            res = WaitForSingleObject(ctx->stop_event, wait_ms);
+        }
         if (res == WAIT_OBJECT_0 || zend_atomic_bool_load_ex(&ctx->stop)) {
             break;
         }
@@ -5642,8 +5651,14 @@ static void zt_sampler_start(uint32_t interval_ms) {
         free(ctx);
         return;
     }
+#ifdef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+    ctx->timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+#endif
     ctx->thread = CreateThread(NULL, 0, zt_sampler_thread_main, ctx, 0, NULL);
     if (!ctx->thread) {
+        if (ctx->timer) {
+            CloseHandle(ctx->timer);
+        }
         CloseHandle(ctx->stop_event);
         ZTG(sampler) = NULL;
         free(ctx);
@@ -5698,6 +5713,9 @@ static void zt_sampler_stop(void) {
     SetEvent(ctx->stop_event);
     WaitForSingleObject(ctx->thread, INFINITE);
     CloseHandle(ctx->thread);
+    if (ctx->timer) {
+        CloseHandle(ctx->timer);
+    }
     CloseHandle(ctx->stop_event);
 #else
     pthread_mutex_lock(&ctx->mu);
@@ -5848,8 +5866,10 @@ static bool zt_flush_profile(void) {
     if (ZTG(redact_sql)) {
         fputs(",\"sql_redacted\":true", fp);
     }
-    fputs(",\"pdo_transactions\":true,\"db_transactions\":true", fp);
-    bool dtor_partial = ZTG(nodes_dropped) || ZTG(sql_dropped) || ZTG(http_dropped) || ZTG(redis_dropped) || ZTG(dtor_skipped);
+    if (!ZTG(sample_only)) {
+        fputs(",\"pdo_transactions\":true,\"db_transactions\":true", fp);
+    }
+    bool dtor_partial = ZTG(sample_only) || ZTG(nodes_dropped) || ZTG(sql_dropped) || ZTG(http_dropped) || ZTG(redis_dropped) || ZTG(dtor_skipped);
     if (ZTG(programmatic)) {
         uint32_t live_total = (ZTG(dtor_last_obj) ? 1U : 0U) + ZTG(dtor_cur_count)
             + (ZTG(dtor_first) ? zend_hash_num_elements(ZTG(dtor_first)) : 0);

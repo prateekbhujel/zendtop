@@ -19,9 +19,14 @@ final readonly class ProfileDiff
         public Profile $after,
         public array $functions,
     ) {
-        $changed = $before->internalsMode !== $after->internalsMode
+        $changed = $before->sampleOnly !== $after->sampleOnly
+            || $before->internalsMode !== $after->internalsMode
             || ('custom' === $before->internalsMode && self::patterns($before) !== self::patterns($after));
-        $this->tracingNote = $changed ? 'Tracing settings differ. Call counts and self time may shift.' : null;
+        $this->tracingNote = $changed
+            ? ($before->sampleOnly !== $after->sampleOnly
+                ? 'One profile used sample-only mode (I/O and exact call counts are not traced).'
+                : 'Tracing settings differ. Call counts and self time may shift.')
+            : null;
         $this->workChanges = self::workChanges($before, $after);
     }
 
@@ -29,7 +34,8 @@ final readonly class ProfileDiff
     private static function workChanges(Profile $before, Profile $after): array
     {
         foreach ([$before, $after] as $profile) {
-            if ($profile->sqlDropped || $profile->httpDropped || $profile->redisDropped || $profile->nodesDropped
+            if ($profile->sampleOnly
+                || $profile->sqlDropped || $profile->httpDropped || $profile->redisDropped || $profile->nodesDropped
                 || $profile->totalSql !== \count($profile->sqlEvents)
                 || $profile->totalHttp !== \count($profile->httpEvents)
                 || $profile->totalRedis !== \count($profile->redisEvents)) {

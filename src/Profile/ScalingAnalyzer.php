@@ -91,6 +91,13 @@ class ScalingAnalyzer
                 $memSampled = true;
                 $warnings[] = "N={$r['n']} used sampled worker peak memory.";
             }
+            if ($p->sampleOnly) {
+                $sqlIncomplete = true;
+                $httpIncomplete = true;
+                $redisIncomplete = true;
+                $nodesIncomplete = true;
+                $warnings[] = "N={$r['n']} used sample-only mode (SQL, HTTP, Redis, and call counts are not traced).";
+            }
         }
         if (\count($internalsModes) > 1) {
             $warnings[] = 'Internal tracing settings differed across runs ('.implode(', ', array_keys($internalsModes)).').';

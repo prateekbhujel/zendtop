@@ -454,7 +454,7 @@ class Application
         for ($i = 0, $n = \count($args); $i < $n; $i++) {
             $a = $args[$i];
             if ('-h' === $a || '--help' === $a) {
-                fwrite(\STDOUT, "Usage: zendtop serve [--host=127.0.0.1] [--port=8000] [--docroot=public] [--web[=PORT]] [--internals=fn*] [--all-internals] [router.php]\n");
+                fwrite(\STDOUT, "Usage: zendtop serve [--host=127.0.0.1] [--port=8000] [--docroot=public] [--web[=PORT]] [--lines] [--sample-ms=2] [--sample-only] [--internals=fn*] [--all-internals] [router.php]\n");
 
                 return 0;
             }
@@ -1365,7 +1365,7 @@ TEXT);
   zendtop build                     Compile the extension
   zendtop doctor                    Check the installation
 
-  serve      --host=127.0.0.1  --port=8000  --docroot=public  [router.php]
+  serve      --host=127.0.0.1  --port=8000  --docroot=public  --web[=PORT]  [router.php]
   serve/run  --lines  --sample-ms=2  --sample-only  --internals=ob_*  --all-internals
   run        -o saved.ztp  --html=report.html  -- php <command>
   run/view   --summary  --tab=overview|flame|sql

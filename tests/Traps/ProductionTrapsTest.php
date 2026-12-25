@@ -893,6 +893,23 @@ PHP);
         $this->assertStringNotContainsString($workDir, $html);
         $this->assertStringContainsString('giant_fn.php:', $html);
 
+        // 3b. Honest guards: check, scale, and diff must NEVER falsely pass I/O budgets on sample-only captures.
+        $chkIo = \ZendTop\Profile\ProfileChecker::evaluate($pSo, ['no_n1' => true, 'max_sql' => 10, 'max_wall_ns' => 5_000_000_000]);
+        $this->assertFalse($chkIo['passed']);
+        $this->assertSame('incomplete', $chkIo['checks'][0]['actual']);
+        $this->assertSame('incomplete', $chkIo['checks'][1]['actual']);
+        $this->assertTrue($chkIo['checks'][2]['passed']);
+        $chkWallOnly = \ZendTop\Profile\ProfileChecker::evaluate($pSo, ['max_wall_ns' => 5_000_000_000]);
+        $this->assertTrue($chkWallOnly['passed']);
+
+        $scaleSo = ScalingAnalyzer::analyze([['n' => 10, 'profile' => $pSo], ['n' => 50, 'profile' => $pSo]]);
+        $this->assertSame(ScalingAnalyzer::ORDER_INCOMPLETE, $scaleSo['totals']['sql']['order']);
+        $this->assertSame(ScalingAnalyzer::ORDER_INCOMPLETE, $scaleSo['totals']['calls']['order']);
+
+        $diffMixed = \ZendTop\Profile\ProfileDiff::compare($pLines, $pSo);
+        $this->assertTrue(null !== $diffMixed->tracingNote && str_contains($diffMixed->tracingNote, 'sample-only'));
+        $this->assertSame([], $diffMixed->workChanges);
+
         // 4. TUI Overview renders cleanly and highlights the hot sampled line on both Finding & Function views.
         $state = new \ZendTop\Tui\AppState($pLines);
         $plainFrame = \ZendTop\Tui\Ansi::strip(\ZendTop\Tui\DashboardRenderer::renderFrame($state, 96, 28, true));

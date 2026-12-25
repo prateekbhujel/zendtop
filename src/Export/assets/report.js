@@ -189,8 +189,9 @@ window.ZendTopReport = (function () {
 
     function showNodeDetails(n, extraHtml = '') {
       const path = buildPathToNode(n.id).slice(-5, -1).map(p => esc(p.short)).join(' &rsaquo; ');
+      const countLbl = (m.sampling && m.sampling.sampleOnly) ? 'Samples' : 'Calls';
       detailsEl.innerHTML =
-        `<b>${esc(n.name)}</b> (${esc(n.loc)}) &middot; Total <b>${fmtNs(n.inclNs)}</b> &middot; Self <b>${fmtNs(n.selfNs)}</b> &middot; Alloc <b>${fmtB(n.inclAlloc)}</b> &middot; Net <b>${fmtSignedB(n.selfNet)}</b> &middot; Calls <b>${n.calls}</b>`
+        `<b>${esc(n.name)}</b> (${esc(n.loc)}) &middot; Total <b>${fmtNs(n.inclNs)}</b> &middot; Self <b>${fmtNs(n.selfNs)}</b> &middot; Alloc <b>${fmtB(n.inclAlloc)}</b> &middot; Net <b>${fmtSignedB(n.selfNet)}</b> &middot; ${countLbl} <b>${n.calls}</b>`
         + (path ? `<div style="margin-top:3px;font-size:11px;color:var(--muted)">${path}</div>` : '')
         + extraHtml;
     }
@@ -445,6 +446,14 @@ window.ZendTopReport = (function () {
         }
       }
       updateSearchControls(visibleHitCount);
+
+      if (!rects.length) {
+        const emptyMsg = (m.sampling && m.sampling.sampleOnly && !(m.sampling.samples > 0))
+          ? `Request finished in ${fmtNs(m.wallNs || 0)}, shorter than the ${m.sampling.intervalMs}ms sample interval. Try --sample-ms=1 or capture without --sample-only for short requests.`
+          : (mode === 'memory' ? 'No memory allocations recorded in this view.' : 'No call frames recorded in this capture.');
+        chartEl.innerHTML = `<div style="padding:18px 12px;color:var(--muted);font-size:12px">${esc(emptyMsg)}</div>`;
+        return;
+      }
 
       const H = (maxD + 1) * (rowH + gap) + 10;
       const isLight = document.documentElement.getAttribute('data-theme') === 'light';
