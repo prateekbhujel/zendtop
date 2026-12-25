@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 568 128" width="568" height="128" role="img" aria-label="zendtop PHP profiler">
+  <g transform="translate(18, 24)">
+    <rect x="0" y="0" width="80" height="80" rx="14" fill="#111217" stroke="#1f2128" stroke-width="2"/>
+    <rect x="14" y="17" width="52" height="11" rx="2.5" fill="#e0243c"/>
+    <rect x="14" y="34" width="36" height="11" rx="2.5" fill="#e05b38"/>
+    <rect x="54" y="34" width="12" height="11" rx="2.5" fill="#323540"/>
+    <rect x="14" y="51" width="23" height="11" rx="2.5" fill="#d98236"/>
+    <rect x="41" y="51" width="14" height="11" rx="2.5" fill="#323540"/>
+  </g>
+  <text x="118" y="76" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="60" font-weight="800" letter-spacing="-2.2">
+    <tspan fill="#111318">zend</tspan><tspan fill="#cc1e35">top</tspan>
+  </text>
+  <rect x="366" y="44" width="66" height="26" rx="5" fill="#cc1e35" fill-opacity="0.08" stroke="#cc1e35" stroke-opacity="0.45" stroke-width="1.25"/>
+  <text x="399" y="61" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13" font-weight="700" fill="#b8172c">v0.4.0</text>
+  <text x="120" y="102" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="600" letter-spacing="1.6" fill="#525866">PHP PROFILER  ·  AUTO SQL EXPLAIN  ·  FLAMEGRAPH</text>
+</svg>
