@@ -158,7 +158,7 @@ final class ServeCommandTest extends TestCase
 
         $port = self::allocateFreePort();
         $proc = proc_open(
-            [PHP_BINARY, '-d', 'extension='.self::extPath(), '-d', 'zendtop.output=', '-d', 'zendtop.output_dir='.$outDir, '-d', 'zendtop.trigger=', '-S', "127.0.0.1:{$port}", '-t', $pub, $router],
+            [PHP_BINARY, '-d', 'extension="'.self::extPath().'"', '-d', 'zendtop.output=', '-d', 'zendtop.output_dir="'.$outDir.'"', '-d', 'zendtop.trigger=', '-S', "127.0.0.1:{$port}", '-t', $pub, $router],
             [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
             $pipes,
             $appDir,

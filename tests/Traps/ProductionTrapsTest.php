@@ -509,9 +509,9 @@ PHP);
 
         [$rc, , $err] = self::runShell([
             PHP_BINARY,
-            '-d', 'extension='.self::extPath(),
+            '-d', 'extension="'.self::extPath().'"',
             '-d', 'zendtop.worker=1',
-            '-d', 'zendtop.output_dir='.$outDir,
+            '-d', 'zendtop.output_dir="'.$outDir.'"',
             '-d', 'zendtop.sample_rate=1',
             '-d', 'zendtop.min_wall_ms=0',
             $script,
@@ -766,9 +766,9 @@ PHP);
 
             [$rc, , $err] = self::runShell([
                 PHP_BINARY,
-                '-d', 'extension='.self::extPath(),
+                '-d', 'extension="'.self::extPath().'"',
                 '-d', 'zendtop.worker=1',
-                '-d', 'zendtop.output_dir='.$dir,
+                '-d', 'zendtop.output_dir="'.$dir.'"',
                 '-d', 'zendtop.sample_rate=1',
                 '-d', 'zendtop.min_wall_ms=0',
                 $script,
@@ -1021,8 +1021,8 @@ echo "ok\n";
 PHP);
             [$rc6, $stdout6, $stderr6] = self::runShell([
                 PHP_BINARY,
-                '-d', 'extension='.$ext,
-                '-d', 'zendtop.output_dir='.$forkDir,
+                '-d', 'extension="'.$ext.'"',
+                '-d', 'zendtop.output_dir="'.$forkDir.'"',
                 '-d', 'zendtop.sample_interval_ms=1',
                 $forkScript,
             ]);

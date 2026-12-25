@@ -348,6 +348,7 @@ final class WebUiServer
     /** @param resource $client */
     private function serveClient(mixed $client): void
     {
+        $drainBeforeClose = false;
         try {
             stream_set_blocking($client, true);
             stream_set_timeout($client, 1, 500_000);
@@ -370,6 +371,7 @@ final class WebUiServer
                 if ('' !== $raw) {
                     $status = \strlen($raw) >= self::MAX_HEADER_BYTES ? 431 : 400;
                     $reason = 431 === $status ? 'Request Header Fields Too Large' : 'Bad Request';
+                    $drainBeforeClose = true;
                     $this->writeResponse($client, $this->jsonError($status, $reason, $reason));
                 }
 
@@ -381,6 +383,7 @@ final class WebUiServer
             $lines = explode("\r\n", $headStr);
             $reqLine = array_shift($lines);
             if (!\is_string($reqLine) || 1 !== preg_match('/^([A-Z]+) (\S+) HTTP\/1\.[01]\z/', $reqLine, $m)) {
+                $drainBeforeClose = true;
                 $this->writeResponse($client, $this->jsonError(400, 'Bad Request', 'Malformed HTTP request line.'));
 
                 return;
@@ -389,12 +392,14 @@ final class WebUiServer
             $headers = [];
             foreach ($lines as $line) {
                 if (!preg_match('/^([a-z0-9!#$%&\'*+.^_`|~-]+):([^\x00-\x08\x0a-\x1f\x7f]*)\z/i', $line, $parts)) {
+                    $drainBeforeClose = true;
                     $this->writeResponse($client, $this->jsonError(400, 'Bad Request', 'Malformed header.'));
 
                     return;
                 }
                 $name = strtolower($parts[1]);
                 if (isset($headers[$name]) && \in_array($name, ['host', 'origin', 'sec-fetch-site', 'x-zendtop-ui', 'content-length'], true)) {
+                    $drainBeforeClose = true;
                     $this->writeResponse($client, $this->jsonError(400, 'Bad Request', 'Duplicate header.'));
 
                     return;
@@ -404,12 +409,14 @@ final class WebUiServer
 
             $length = $headers['content-length'] ?? '0';
             if (isset($headers['transfer-encoding']) || !preg_match('/^\d+\z/', $length)) {
+                $drainBeforeClose = true;
                 $this->writeResponse($client, $this->jsonError(400, 'Bad Request', 'Invalid body framing.'));
 
                 return;
             }
             $contentLength = (int) $length;
             if ($contentLength > self::MAX_BODY_BYTES) {
+                $drainBeforeClose = true;
                 $this->writeResponse($client, $this->jsonError(413, 'Payload Too Large', 'Request body too large.'));
 
                 return;
@@ -423,6 +430,7 @@ final class WebUiServer
                 $body .= $chunk;
             }
             if (\strlen($body) !== $contentLength) {
+                $drainBeforeClose = true;
                 $this->writeResponse($client, $this->jsonError(400, 'Bad Request', 'Body length mismatch.'));
 
                 return;
@@ -434,8 +442,27 @@ final class WebUiServer
             }
             $this->writeResponse($client, $response);
         } catch (\Throwable) {
+            $drainBeforeClose = true;
             $this->writeResponse($client, $this->jsonError(500, 'Internal Server Error', 'Internal error.'));
         } finally {
+            @stream_socket_shutdown($client, \STREAM_SHUT_WR);
+            if ($drainBeforeClose) {
+                @stream_set_blocking($client, false);
+                $deadline = microtime(true) + 0.05;
+                $drained = 0;
+                while ($drained < 65536 && microtime(true) < $deadline && !@feof($client)) {
+                    $r = [$client];
+                    $w = $e = null;
+                    if (1 !== @stream_select($r, $w, $e, 0, 10_000)) {
+                        break;
+                    }
+                    $discard = @fread($client, 4096);
+                    if (false === $discard || '' === $discard) {
+                        break;
+                    }
+                    $drained += \strlen($discard);
+                }
+            }
             @fclose($client);
         }
     }

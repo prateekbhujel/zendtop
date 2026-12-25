@@ -946,9 +946,9 @@ PHP);
 
         [$rc, $out, $err] = self::runShell([
             PHP_BINARY,
-            '-d', 'extension='.self::extPath(),
+            '-d', 'extension="'.self::extPath().'"',
             '-d', 'zendtop.worker=1',
-            '-d', 'zendtop.output_dir='.$outDir,
+            '-d', 'zendtop.output_dir="'.$outDir.'"',
             '-d', 'zendtop.sample_rate=1',
             '-d', 'zendtop.min_wall_ms=0',
             $script,
