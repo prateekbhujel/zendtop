@@ -36,6 +36,7 @@ On a fresh install, run `$ZT run --summary -- php -r "echo PHP_VERSION, PHP_EOL;
 | Saved `.ztp` file from a server or teammate | `$ZT view --summary <file.ztp>` |
 | Verify a fix with exact numbers | Capture `/tmp/zt-after.ztp`, then run `$ZT diff --markdown /tmp/zt-before.ztp /tmp/zt-after.ztp` |
 | Classify empirical SQL/HTTP/Redis/call/RAM scaling across sizes (unreleased) | `$ZT scale 10=n10.ztp 50=n50.ztp 200=n200.ztp --json --no-quadratic` |
+| Prove or rule out long-lived worker memory leaks across GC runs (unreleased) | `$ZT leaks <worker-dir> --json --fail-on-leak` |
 | Gate CI builds on N+1s or SQL/HTTP/RAM budgets | `$ZT check [base.ztp] pr.ztp` (reads `zendtop.json`) or `--no-n1 --max-sql=30 --max-mem=64M --markdown` |
 | Production VPS / PHP-FPM request | Configure `zendtop.output_dir` with `zendtop.trigger=<secret>` (or bounded `sample_rate`/`min_wall_ms`/`max_nodes`/`max_files`) and inspect via `$ZT view --summary` or `zendtop watch` (see Section 5) |
 

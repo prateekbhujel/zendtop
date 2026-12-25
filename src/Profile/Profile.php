@@ -43,6 +43,7 @@ class Profile
      * @param array<int, WorkerDtorCall> $workerDtorCalls
      * @param list<RedisEvent>         $redisEvents
      * @param list<array{class: string, delta: int, live: int}> $workerGrownClasses
+     * @param array<string, int>                                $workerTopClasses
      */
     public function __construct(
         public readonly string $sourcePath,
@@ -107,6 +108,14 @@ class Profile
         public readonly ?int $workerLiveObjectsDelta = null,
         public readonly bool $workerObjectsTruncated = false,
         public readonly array $workerGrownClasses = [],
+        public readonly ?int $workerPid = null,
+        public readonly ?int $workerLiveObjectsStart = null,
+        public readonly ?int $workerLiveObjectsEnd = null,
+        public readonly ?int $workerGcRunsStart = null,
+        public readonly ?int $workerGcRunsEnd = null,
+        public readonly array $workerTopClasses = [],
+        public readonly ?int $workerStartGcRoots = null,
+        public readonly ?int $workerEndGcRoots = null,
     ) {}
 
     public function hasSessionFinding(): bool

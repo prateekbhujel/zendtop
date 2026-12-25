@@ -77,6 +77,7 @@ class Application
             'view' => $this->cmdView($args),
             'diff' => $this->cmdDiff($args),
             'scale' => $this->cmdScale($args),
+            'leaks' => LeaksCommand::run($args),
             'check' => $this->cmdCheck($args),
             'html' => $this->cmdHtml($args),
             'bench' => $this->cmdBench($args),
@@ -126,7 +127,7 @@ class Application
         if ('' === $needle || str_starts_with($needle, '-')) {
             return null;
         }
-        $commands = ['run', 'serve', 'watch', 'view', 'diff', 'scale', 'check', 'html', 'bench', 'build', 'doctor', 'version', 'help'];
+        $commands = ['run', 'serve', 'watch', 'view', 'diff', 'scale', 'leaks', 'check', 'html', 'bench', 'build', 'doctor', 'version', 'help'];
         $best = null;
         $bestDist = 3;
         foreach ($commands as $cand) {
@@ -1288,6 +1289,7 @@ TEXT);
         fwrite(\STDOUT, <<<'TEXT'
   zendtop watch <dir>               Watch a profile directory
   zendtop scale --sizes=10,50,200   Check O(1)/O(N)/O(N^2) growth across sizes
+  zendtop leaks <dir-or-files>      Prove or rule out worker memory leaks across GC runs
   zendtop check pr.ztp --no-n1      Fail CI on budgets or regressions
   zendtop bench -- php report.php   Measure overhead
   zendtop build                     Compile the extension
@@ -1299,6 +1301,7 @@ TEXT);
   run/view   --summary  --tab=overview|flame|sql
   diff       --markdown
   scale      N1=a.ztp N2=b.ztp ... | --sizes=10,50,200 -- php script.php {n}
+  leaks      <dir | files...>  --json  --fail-on-leak  --fail-on-likely
   check      [base.ztp] pr.ztp  --no-n1  --max-sql=30  --max-mem=64M  --markdown
   html       -o report.html
   bench      --runs=5

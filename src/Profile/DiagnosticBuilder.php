@@ -43,7 +43,7 @@ class DiagnosticBuilder
             $node = $profile->resolveEventNode($g->nodeId, $g->caller);
             $loopParent = $isN1 && !$g->identicalRaw ? self::loopParentForNode($profile, $node, $g->count) : null;
             $interveningWrite = $isN1 && $g->identicalRaw ? self::sqlGroupHasInterveningWrite($profile, $g) : null;
-            $cacheSafeRead = $isN1 && $g->identicalRaw && self::isPureCacheableSelect($g->sampleSql);
+            $cacheSafeRead = $isN1 && $g->identicalRaw && self::isPureCacheableSelect($g->sampleSql, $g->driver);
 
             $patternLabel = match (true) {
                 $g->identicalRaw && !$cacheSafeRead => 'identical SQL (stateful or locking)',
@@ -437,26 +437,16 @@ class DiagnosticBuilder
                 $topClasses[] = sprintf('%s +%d (%d live)', $gc['class'], $gc['delta'], $gc['live']);
             }
             $truncNote = $profile->workerObjectsTruncated ? ' (object scan truncated)' : '';
-            $possibleUncollectedCycles = $objDelta >= 10
-                && $gcRootsDelta >= (int) floor($objDelta * 0.8);
             if ($profile->workerRetainedBytes < 65_536 && $maxClassGrowth >= 10 && [] !== $topClasses) {
                 $retAdvice = sprintf(
-                    '%s grew while overall worker heap changed by %s (GC likely freed unrelated memory during this job)%s. Compare across multiple jobs to confirm retention.',
+                    '%s grew while overall worker heap changed by %s (GC likely freed unrelated memory during this job)%s. Compare multiple jobs to verify retention.',
                     implode(', ', $topClasses),
                     $retStr,
                     $truncNote,
                 );
-            } elseif ($possibleUncollectedCycles) {
-                $retAdvice = sprintf(
-                    'Worker heap grew by %s and %+d live objects%s, matching GC root buffer growth (%+d). These may be uncollected cyclic objects rather than a permanent leak; compare across jobs or run gc_collect_cycles() to verify.',
-                    $retStr,
-                    $objDelta,
-                    [] !== $topClasses ? ' ('.implode(', ', $topClasses).')' : $truncNote,
-                    $gcRootsDelta,
-                );
             } elseif ([] !== $topClasses) {
                 $retAdvice = sprintf(
-                    'Worker heap retained %s and %+d live objects across this job (%s)%s. Check static properties, registries, or listeners holding references across jobs.',
+                    'Worker heap grew by %s and %+d live objects on this job (%s)%s. Single-job growth can reflect warmup, uncollected cycles, or retained references; compare multiple jobs to verify.',
                     $retStr,
                     $objDelta,
                     implode(', ', $topClasses),
@@ -464,14 +454,14 @@ class DiagnosticBuilder
                 );
             } elseif ($objDelta > 0 || $profile->workerObjectsTruncated) {
                 $retAdvice = sprintf(
-                    'Worker heap retained %s and %+d live objects across this job%s. Class breakdown was incomplete due to scan limits; compare across multiple jobs to confirm retention.',
+                    'Worker heap grew by %s and %+d live objects on this job%s. Class breakdown was incomplete due to scan limits; compare multiple jobs to verify retention.',
                     $retStr,
                     $objDelta,
                     $truncNote,
                 );
             } else {
                 $retAdvice = sprintf(
-                    'Worker heap retained %s across this job with no live object growth (likely strings or arrays retained in static properties or globals).',
+                    'Worker heap grew by %s on this job with no live object growth (likely strings or arrays). Compare multiple jobs to verify retention.',
                     $retStr,
                 );
             }
@@ -670,53 +660,80 @@ class DiagnosticBuilder
     }
 
     /**
-     * Strip SQL comments and quoted literals so keyword checks never fire on strings or trace tags.
+     * Strip SQL comments, quoted strings, and quoted identifiers conservatively.
+     *
+     * Returns null when backslash-quote escapes make string boundaries ambiguous across dialects.
      */
-    protected static function stripSqlCommentsAndStrings(string $sql): string
+    protected static function stripSqlCommentsAndStrings(string $sql, string $driver = ''): ?string
     {
-        $stripped = preg_replace(
-            '~/\*[\s\S]*?\*/|--[^\r\n]*|#[^\r\n]*|\'(?:\'\'|\\\\.|[^\'\\\\])*\'|"(?:""|\\\\.|[^"\\\\])*"~',
-            ' ',
-            $sql,
-        );
+        if (str_contains($sql, "\\'") || str_contains($sql, '\\"')) {
+            return null;
+        }
+        $commentHash = 'pgsql' !== $driver && 'sqlite' !== $driver ? '|#[^\r\n]*' : '';
+        $pattern = '~(?<![\w$])(?<tag>\$(?:[a-zA-Z_]\w*)?\$)[\s\S]*?(?:\k<tag>|\z)|/\*[\s\S]*?\*/|--[^\r\n]*'.$commentHash.'|`(?:``|[^`]++)*+`|\'(?:\'\'|[^\'\\\\]++)*+\'|"(?:""|[^"\\\\]++)*+"~';
+        $stripped = preg_replace($pattern, ' ', $sql);
+        if (null === $stripped) {
+            return null;
+        }
+        // Unclosed quote or ambiguous tail: bail out conservatively instead of trusting partial strips.
+        if (str_contains($stripped, "'") || str_contains($stripped, '"') || str_contains($stripped, '`') || str_contains($stripped, '/*')) {
+            return null;
+        }
 
-        return trim($stripped ?? $sql);
+        return trim($stripped);
     }
 
     /**
-     * Determine whether an SQL statement is strictly read-only (never a write CTE or DML).
+     * Determine whether an SQL statement is strictly a single read-only query.
      */
-    protected static function isReadOnlySql(string $rawSql): bool
+    protected static function isReadOnlySql(string $rawSql, string $driver = ''): bool
     {
-        $clean = self::stripSqlCommentsAndStrings($rawSql);
-        if ('' === $clean) {
+        $clean = self::stripSqlCommentsAndStrings($rawSql, $driver);
+        if (null === $clean || '' === $clean) {
             return false;
         }
-        if (1 === preg_match('/^WITH\b/i', $clean)) {
-            return 1 !== preg_match('/\b(?:INSERT|UPDATE|DELETE|MERGE|REPLACE|CREATE|ALTER|DROP|TRUNCATE)\b/i', $clean);
+        $trimmed = rtrim($clean, "; \t\n\r\f\v");
+        // Multi-statement SQL (e.g. `SELECT 1; DELETE FROM t`) is never assumed read-only.
+        if ('' === $trimmed || str_contains($trimmed, ';')) {
+            return false;
+        }
+        if (1 === preg_match('/^PRAGMA\b/i', $trimmed)) {
+            return !str_contains($trimmed, '=');
+        }
+        if (1 === preg_match('/\bINTO\b/i', $trimmed)) {
+            return false;
+        }
+        if (1 === preg_match('/^WITH\b/i', $trimmed)) {
+            return 1 !== preg_match('/\b(?:INSERT|UPDATE|DELETE|MERGE|REPLACE|CREATE|ALTER|DROP|TRUNCATE|CALL|DO)\b/i', $trimmed);
         }
 
-        return 1 === preg_match('/^(?:SELECT|SHOW|EXPLAIN|DESCRIBE|DESC|PRAGMA)\b/i', $clean);
+        return 1 === preg_match('/^(?:SELECT|SHOW|EXPLAIN|DESCRIBE|DESC)\b/i', $trimmed);
     }
 
     /**
-     * Determine whether a SELECT query is free of row locks and non-deterministic/stateful calls.
+     * Determine whether a SELECT query is free of row locks, writes, and stateful/time calls.
      */
-    protected static function isPureCacheableSelect(string $rawSql): bool
+    protected static function isPureCacheableSelect(string $rawSql, string $driver = ''): bool
     {
-        $clean = self::stripSqlCommentsAndStrings($rawSql);
-        if ('' === $clean || !self::isReadOnlySql($rawSql)) {
+        if (!self::isReadOnlySql($rawSql, $driver)) {
+            return false;
+        }
+        $clean = self::stripSqlCommentsAndStrings($rawSql, $driver);
+        if (null === $clean || '' === $clean) {
             return false;
         }
         if (1 !== preg_match('/^(?:SELECT|WITH)\b/i', $clean)) {
             return false;
         }
-        if (1 === preg_match('/\bFOR\s+(?:UPDATE|SHARE|NO\s+KEY\s+UPDATE|KEY\s+SHARE)\b|\bLOCK\s+IN\s+SHARE\s+MODE\b|\bINTO\s+(?:OUTFILE|DUMPFILE)\b/i', $clean)) {
+        if (1 === preg_match('/\bFOR\s+(?:UPDATE|SHARE|NO\s+KEY\s+UPDATE|KEY\s+SHARE)\b|\bLOCK\s+IN\s+SHARE\s+MODE\b/i', $clean)) {
+            return false;
+        }
+        if (1 === preg_match('/\b(?:CURRENT_TIMESTAMP|CURRENT_DATE|CURRENT_TIME|LOCALTIME|LOCALTIMESTAMP|SYSDATE)\b/i', $clean)) {
             return false;
         }
 
         return 1 !== preg_match(
-            '/\b(?:nextval|setval|currval|lastval|last_insert_id|found_rows|row_count|rand|random|uuid|uuid_short|gen_random_uuid|now|sysdate|current_timestamp|clock_timestamp|statement_timestamp|sleep|pg_sleep|pg_advisory_lock|pg_try_advisory_lock|get_lock|release_lock)\s*\(/i',
+            '/\b(?:nextval|setval|currval|lastval|last_insert_id|found_rows|row_count|rand|random|uuid|uuid_short|gen_random_uuid|now|clock_timestamp|statement_timestamp|sleep|pg_sleep|pg_advisory_lock|pg_try_advisory_lock|get_lock|release_lock|set_config)\s*\(/i',
             $clean,
         );
     }
@@ -750,7 +767,7 @@ class DiagnosticBuilder
             return null;
         }
         for ($i = $first + 1; $i < $last; $i++) {
-            if (!self::isReadOnlySql($profile->sqlEvents[$i]->sql)) {
+            if (!self::isReadOnlySql($profile->sqlEvents[$i]->sql, $profile->sqlEvents[$i]->driver)) {
                 return true;
             }
         }

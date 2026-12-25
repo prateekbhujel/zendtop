@@ -117,7 +117,7 @@ window.ZendTopReport = (function () {
       }
     }
 
-    function setActiveTab(tabId, focusTab = false) {
+    function setActiveTab(tabId, focusTab = false, persist = true) {
       if (!tabButtons.some(b => b.dataset.tab === tabId)) {
         tabId = tabButtons[0] ? tabButtons[0].dataset.tab : 'flame';
       }
@@ -136,7 +136,7 @@ window.ZendTopReport = (function () {
         lastWidth = chartEl.clientWidth;
         renderChart();
       }
-      notifyPrefs();
+      if (persist) notifyPrefs();
     }
 
     tabButtons.forEach((pill, idx) => {
@@ -954,7 +954,7 @@ window.ZendTopReport = (function () {
     renderIoTables();
     renderClasses();
     renderWaterfall();
-    setActiveTab(activeTab, false);
+    setActiveTab(activeTab, false, false);
 
     return {
       rerender: () => renderChart(),

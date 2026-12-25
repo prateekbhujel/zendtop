@@ -581,6 +581,7 @@ ZEND_BEGIN_MODULE_GLOBALS(zendtop)
     /* Worker heap & live object retention snapshot (C heap only, +0 B PHP heap). */
     size_t worker_start_mem;
     uint32_t worker_start_gc_roots;
+    uint32_t worker_start_gc_runs;
     zt_obj_snap_t *worker_start_objs;
     uint32_t worker_start_obj_count;
     uint32_t worker_start_obj_live;
@@ -5197,6 +5198,20 @@ static int zt_obj_growth_cmp(const void *a, const void *b) {
     return ga->name_len < gb->name_len ? -1 : (ga->name_len > gb->name_len ? 1 : 0);
 }
 
+static int zt_obj_live_cmp(const void *a, const void *b) {
+    const zt_obj_snap_t *sa = (const zt_obj_snap_t *)a;
+    const zt_obj_snap_t *sb = (const zt_obj_snap_t *)b;
+    if (sa->count != sb->count) {
+        return sa->count < sb->count ? 1 : -1;
+    }
+    size_t min_len = sa->name_len < sb->name_len ? sa->name_len : sb->name_len;
+    int cmp = memcmp(sa->name, sb->name, min_len);
+    if (cmp != 0) {
+        return cmp;
+    }
+    return sa->name_len < sb->name_len ? -1 : (sa->name_len > sb->name_len ? 1 : 0);
+}
+
 static void zt_emit_worker_memory(FILE *fp, size_t end_mem) {
     int64_t retained_bytes = (int64_t)end_mem - (int64_t)ZTG(worker_start_mem);
     zend_gc_status end_gcs;
@@ -5281,10 +5296,11 @@ static void zt_emit_worker_memory(FILE *fp, size_t end_mem) {
         truncated = true;
     }
 
-    fprintf(fp, ",\"worker_memory\":{\"start_bytes\":%zu,\"end_bytes\":%zu,\"retained_bytes\":%lld",
-        ZTG(worker_start_mem), end_mem, (long long)retained_bytes);
-    fprintf(fp, ",\"start_gc_roots\":%u,\"end_gc_roots\":%u,\"gc_roots_delta\":%lld",
-        ZTG(worker_start_gc_roots), end_gcs.num_roots, (long long)gc_roots_delta);
+    fprintf(fp, ",\"worker_memory\":{\"pid\":%ld,\"start_bytes\":%zu,\"end_bytes\":%zu,\"retained_bytes\":%lld",
+        (long)getpid(), ZTG(worker_start_mem), end_mem, (long long)retained_bytes);
+    fprintf(fp, ",\"start_gc_roots\":%u,\"end_gc_roots\":%u,\"gc_roots_delta\":%lld,\"gc_runs_start\":%u,\"gc_runs_end\":%u",
+        ZTG(worker_start_gc_roots), end_gcs.num_roots, (long long)gc_roots_delta,
+        ZTG(worker_start_gc_runs), end_gcs.runs);
     fprintf(fp, ",\"live_objects_start\":%u,\"live_objects_end\":%u,\"live_objects_delta\":%lld",
         ZTG(worker_start_obj_live), end_obj_live, (long long)live_delta);
     fprintf(fp, ",\"objects_truncated\":%s,\"grown_classes\":[", truncated ? "true" : "false");
@@ -5295,6 +5311,17 @@ static void zt_emit_worker_memory(FILE *fp, size_t end_mem) {
         fputs("{\"class\":", fp);
         zt_json_write_escaped_len(fp, grown[i].name, grown[i].name_len);
         fprintf(fp, ",\"delta\":%u,\"live\":%u}", grown[i].delta, grown[i].live);
+    }
+    fputs("],\"top_classes\":[", fp);
+    if (end_obj_count > 1) {
+        qsort(end_objs, end_obj_count, sizeof(zt_obj_snap_t), zt_obj_live_cmp);
+    }
+    uint32_t top_n = end_obj_count > ZT_OBJ_GROWTH_TOP ? ZT_OBJ_GROWTH_TOP : end_obj_count;
+    for (uint32_t i = 0; i < top_n; i++) {
+        if (i > 0) fputc(',', fp);
+        fputs("{\"class\":", fp);
+        zt_json_write_escaped_len(fp, end_objs[i].name, end_objs[i].name_len);
+        fprintf(fp, ",\"live\":%u}", end_objs[i].count);
     }
     fputs("]}", fp);
 
@@ -5778,6 +5805,7 @@ static void zt_cleanup_session(void) {
     zt_free_obj_snap(&ZTG(worker_start_objs), &ZTG(worker_start_obj_count));
     ZTG(worker_start_mem) = 0;
     ZTG(worker_start_gc_roots) = 0;
+    ZTG(worker_start_gc_runs) = 0;
     ZTG(worker_start_obj_live) = 0;
     ZTG(worker_start_obj_truncated) = false;
     if (ZTG(programmatic)) {
@@ -6003,6 +6031,7 @@ static bool zt_start_session(
         zend_gc_get_status(&gcs);
         ZTG(worker_start_mem) = ZTG(session_peak_mem);
         ZTG(worker_start_gc_roots) = gcs.num_roots;
+        ZTG(worker_start_gc_runs) = gcs.runs;
         zt_free_obj_snap(&ZTG(worker_start_objs), &ZTG(worker_start_obj_count));
         zt_snapshot_live_objects(
             &ZTG(worker_start_objs),
@@ -6283,6 +6312,7 @@ static PHP_RINIT_FUNCTION(zendtop) {
     ZTG(redis_dropped) = 0;
     ZTG(worker_start_mem) = 0;
     ZTG(worker_start_gc_roots) = 0;
+    ZTG(worker_start_gc_runs) = 0;
     ZTG(worker_start_objs) = NULL;
     ZTG(worker_start_obj_count) = 0;
     ZTG(worker_start_obj_live) = 0;

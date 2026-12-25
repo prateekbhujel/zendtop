@@ -533,7 +533,7 @@ PHP);
         $p2 = ProfileLoader::loadFile($files[1]);
         $ret2 = array_values(array_filter($p2->diagnostics(false), static fn (Diagnostic $d): bool => Diagnostic::KIND_RETENTION === $d->kind));
         $this->assertCount(1, $ret2);
-        $this->assertStringContainsString('uncollected cyclic objects', $ret2[0]->advice);
+        $this->assertStringContainsString('compare multiple jobs', $ret2[0]->advice);
         $this->assertStringNotContainsString('Check static properties', $ret2[0]->advice);
 
         $p3 = ProfileLoader::loadFile($files[2]);
@@ -631,6 +631,46 @@ PHP);
         ])->diagnostics(false)[0];
         $this->assertStringContainsString('0 writes in between', $dCmt->metrics['Pattern']);
 
+        // Second-order SQL bypass hardening: multi-statement, backslash-quote, PRAGMA write, SELECT INTO, bare CURRENT_TIMESTAMP, backtick column `delete`.
+        $dMulti = $mkSqlProfile([
+            'SELECT * FROM settings', 'SELECT * FROM settings',
+            'SELECT 1; DELETE FROM settings',
+            'SELECT * FROM settings', 'SELECT * FROM settings', 'SELECT * FROM settings',
+        ])->diagnostics(false)[0];
+        $this->assertStringContainsString('writes occurred in between', $dMulti->metrics['Pattern']);
+
+        $dBs = $mkSqlProfile([
+            'SELECT * FROM settings', 'SELECT * FROM settings',
+            "SELECT 'C:\\'; DELETE FROM settings WHERE a = 'x'",
+            'SELECT * FROM settings', 'SELECT * FROM settings', 'SELECT * FROM settings',
+        ])->diagnostics(false)[0];
+        $this->assertStringContainsString('writes occurred in between', $dBs->metrics['Pattern']);
+
+        $dPragma = $mkSqlProfile([
+            'SELECT * FROM settings', 'SELECT * FROM settings',
+            'PRAGMA foreign_keys = OFF',
+            'SELECT * FROM settings', 'SELECT * FROM settings', 'SELECT * FROM settings',
+        ])->diagnostics(false)[0];
+        $this->assertStringContainsString('writes occurred in between', $dPragma->metrics['Pattern']);
+
+        $dInto = $mkSqlProfile([
+            'SELECT * FROM settings', 'SELECT * FROM settings',
+            'SELECT * INTO backup_settings FROM settings',
+            'SELECT * FROM settings', 'SELECT * FROM settings', 'SELECT * FROM settings',
+        ])->diagnostics(false)[0];
+        $this->assertStringContainsString('writes occurred in between', $dInto->metrics['Pattern']);
+
+        $dBacktick = $mkSqlProfile([
+            'SELECT * FROM settings', 'SELECT * FROM settings',
+            'WITH c AS (SELECT `delete` FROM t) SELECT * FROM c',
+            'SELECT * FROM settings', 'SELECT * FROM settings', 'SELECT * FROM settings',
+        ])->diagnostics(false)[0];
+        $this->assertStringContainsString('0 writes in between', $dBacktick->metrics['Pattern']);
+
+        $dTs = $mkSqlProfile(array_fill(0, 6, 'SELECT CURRENT_TIMESTAMP'))->diagnostics(false)[0];
+        $this->assertStringContainsString('stateful or locking', $dTs->metrics['Pattern']);
+        $this->assertStringNotContainsString('Caching', $dTs->advice);
+
         // 3. QueryNormalizer static cache must NOT pin megabytes of raw SQL literals in RAM.
         $memBefore = memory_get_usage(false);
         for ($i = 0; $i < 1000; $i++) {
@@ -646,5 +686,131 @@ PHP);
         $smallQuad = ScalingAnalyzer::classifySeries([10, 50, 200], [51, 275, 1400], 'count', 20);
         $this->assertSame(ScalingAnalyzer::ORDER_GROWING, $smallQuad['order']);
         $this->assertNull($smallQuad['projectedValue'], 'Must not extrapolate a linear projection when marginal rate is rising');
+    }
+
+    public function testTrap9WorkerLeakProofDistinguishesWarmupCyclicGcAndRealLeaksAcrossJobs(): void
+    {
+        $runWorker = function (string $name, string $mode): array {
+            $dir = $this->tmpDir().'/leaks-'.$name;
+            mkdir($dir, 0700, true);
+            $script = $this->tmpDir().'/worker_'.$name.'.php';
+            file_put_contents($script, <<<'PHP'
+<?php
+$mode = $argv[1] ?? 'warmup';
+final class RealLeakingOrder {
+    public string $pad;
+    public function __construct() { $this->pad = str_repeat('O', 4096); }
+}
+final class OrderRegistry {
+    /** @var list<RealLeakingOrder> */
+    public static array $items = [];
+    public static function record(RealLeakingOrder $o): void { self::$items[] = $o; }
+}
+$warmup = [];
+$stringLeak = [];
+
+for ($job = 1; $job <= 10; $job++) {
+    zendtop_start("job-{$job}");
+    if ($mode === 'warmup') {
+        if ($job === 1) {
+            for ($i = 0; $i < 40; $i++) {
+                $warmup[] = str_repeat('W', 16384);
+            }
+        } else {
+            $tmp = str_repeat('t', 32768);
+            unset($tmp);
+        }
+    } elseif ($mode === 'cyclic_gc') {
+        for ($i = 0; $i < 40; $i++) {
+            $a = new stdClass();
+            $b = new stdClass();
+            $a->b = $b;
+            $b->a = $a;
+            $a->pad = str_repeat('c', 4096);
+            unset($a, $b);
+        }
+        if ($job === 5 || $job === 10) {
+            gc_collect_cycles();
+        }
+    } elseif ($mode === 'post_gc_same_job_cycles') {
+        if ($job === 4) {
+            gc_collect_cycles();
+            for ($i = 0; $i < 40; $i++) {
+                $a = new stdClass();
+                $b = new stdClass();
+                $a->b = $b;
+                $b->a = $a;
+                $a->pad = str_repeat('p', 4096);
+                unset($a, $b);
+            }
+        }
+    } elseif ($mode === 'real_obj_leak') {
+        // Real pattern: local variable passed to static registry then leaves scope (refcount 2 -> 1).
+        for ($i = 0; $i < 25; $i++) {
+            $item = new RealLeakingOrder();
+            OrderRegistry::record($item);
+            unset($item);
+        }
+        if ($job === 5 || $job === 10) {
+            gc_collect_cycles();
+        }
+    } elseif ($mode === 'real_string_leak') {
+        $stringLeak[] = str_repeat('S', 262144);
+        if ($job === 5 || $job === 10) {
+            gc_collect_cycles();
+        }
+    }
+    zendtop_stop();
+}
+PHP);
+
+            [$rc, , $err] = self::runShell([
+                PHP_BINARY,
+                '-d', 'extension='.self::extPath(),
+                '-d', 'zendtop.worker=1',
+                '-d', 'zendtop.output_dir='.$dir,
+                '-d', 'zendtop.sample_rate=1',
+                '-d', 'zendtop.min_wall_ms=0',
+                $script,
+                $mode,
+            ]);
+            $this->assertSame(0, $rc, $err);
+
+            [$lrc, $lout, $lerr] = self::runShell([
+                PHP_BINARY, self::binPath(), 'leaks', $dir, '--json', '--fail-on-leak',
+            ]);
+
+            return [$lrc, json_decode($lout, true, 512, \JSON_THROW_ON_ERROR), $lerr];
+        };
+
+        // 1. Job #1 warmup only -> PASS (exit 0, warmup_only)
+        [$rcW, $repW] = $runWorker('warmup', 'warmup');
+        $this->assertSame(0, $rcW);
+        $this->assertSame(\ZendTop\Profile\WorkerLeakAnalyzer::VERDICT_WARMUP_ONLY, $repW['workers'][0]['verdict']);
+        $this->assertFalse($repW['hasProvenLeak']);
+
+        // 2. Temporary cyclic garbage cleared by PHP GC -> PASS (exit 0, gc_collected)
+        [$rcC, $repC] = $runWorker('cyclic', 'cyclic_gc');
+        $this->assertSame(0, $rcC);
+        $this->assertSame(\ZendTop\Profile\WorkerLeakAnalyzer::VERDICT_GC_COLLECTED, $repC['workers'][0]['verdict']);
+        $this->assertFalse($repC['hasProvenLeak']);
+
+        // 3. Same-job post-GC cycles -> MUST NOT falsely claim proven_leak
+        [$rcP, $repP] = $runWorker('postgc', 'post_gc_same_job_cycles');
+        $this->assertSame(0, $rcP);
+        $this->assertNotSame(\ZendTop\Profile\WorkerLeakAnalyzer::VERDICT_PROVEN_LEAK, $repP['workers'][0]['verdict']);
+
+        // 4. Real static-array object leak (local var -> static registry, survives GC) -> FAIL (exit 1, proven_leak)
+        [$rcO, $repO] = $runWorker('objleak', 'real_obj_leak');
+        $this->assertSame(1, $rcO);
+        $this->assertSame(\ZendTop\Profile\WorkerLeakAnalyzer::VERDICT_PROVEN_LEAK, $repO['workers'][0]['verdict']);
+        $this->assertSame('RealLeakingOrder', $repO['workers'][0]['leakingClasses'][0]['class'] ?? '');
+        $this->assertGreaterThan(100, $repO['workers'][0]['leakingClasses'][0]['growth'] ?? 0);
+
+        // 5. Real string/array leak (zero object growth, survives GC) -> FAIL (exit 1, proven_leak)
+        [$rcS, $repS] = $runWorker('strleak', 'real_string_leak');
+        $this->assertSame(1, $rcS);
+        $this->assertSame(\ZendTop\Profile\WorkerLeakAnalyzer::VERDICT_PROVEN_LEAK, $repS['workers'][0]['verdict']);
+        $this->assertGreaterThan(1_000_000, $repS['workers'][0]['netBytes']);
     }
 }

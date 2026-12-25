@@ -17,6 +17,7 @@
 | Print PR-ready before/after table | `zendtop diff --markdown /tmp/before.ztp /tmp/after.ztp` |
 | Fail CI on N+1, query/HTTP/RAM budgets, or baseline regressions | `zendtop check [base.ztp] pr.ztp` (with `zendtop.json`) or `--no-n1 --max-sql=30 --max-mem=64M --markdown` |
 | Classify SQL/HTTP/Redis/call/RAM scaling across sizes (unreleased) | `zendtop scale 10=a.ztp 50=b.ztp 200=c.ztp [--json] [--no-quadratic] [--max-sql-order=constant\|linear]` |
+| Prove or rule out worker memory leaks across jobs & GC runs (unreleased) | `zendtop leaks <dir-or-files...> [--json] [--fail-on-leak]` |
 | Inspect an existing `.ztp` without TUI | `zendtop view --summary <file.ztp>` |
 | Export shareable HTML flamegraph | `zendtop html <file.ztp> -o flame.html` |
 | Benchmark extension overhead | `zendtop bench --runs=5 -- php <script.php>` |

@@ -243,8 +243,20 @@ final class ProfileLoader
         $workerLiveObjectsDelta = null;
         $workerObjectsTruncated = false;
         $workerGrownClasses = [];
+        $workerPid = null;
+        $workerLiveObjectsStart = null;
+        $workerLiveObjectsEnd = null;
+        $workerGcRunsStart = null;
+        $workerGcRunsEnd = null;
+        $workerStartGcRoots = null;
+        $workerEndGcRoots = null;
+        /** @var array<string, int> $workerTopClasses */
+        $workerTopClasses = [];
         if (\is_array($meta['worker_memory'] ?? null)) {
             $wm = $meta['worker_memory'];
+            if (isset($wm['pid']) && \is_int($wm['pid']) && $wm['pid'] > 0) {
+                $workerPid = $wm['pid'];
+            }
             if (isset($wm['start_bytes']) && \is_int($wm['start_bytes'])) {
                 $workerStartMem = max(0, $wm['start_bytes']);
             }
@@ -257,8 +269,26 @@ final class ProfileLoader
             if (isset($wm['gc_roots_delta']) && \is_int($wm['gc_roots_delta'])) {
                 $workerGcRootsDelta = $wm['gc_roots_delta'];
             }
+            if (isset($wm['start_gc_roots']) && \is_int($wm['start_gc_roots'])) {
+                $workerStartGcRoots = max(0, $wm['start_gc_roots']);
+            }
+            if (isset($wm['end_gc_roots']) && \is_int($wm['end_gc_roots'])) {
+                $workerEndGcRoots = max(0, $wm['end_gc_roots']);
+            }
+            if (isset($wm['live_objects_start']) && \is_int($wm['live_objects_start'])) {
+                $workerLiveObjectsStart = max(0, $wm['live_objects_start']);
+            }
+            if (isset($wm['live_objects_end']) && \is_int($wm['live_objects_end'])) {
+                $workerLiveObjectsEnd = max(0, $wm['live_objects_end']);
+            }
             if (isset($wm['live_objects_delta']) && \is_int($wm['live_objects_delta'])) {
                 $workerLiveObjectsDelta = $wm['live_objects_delta'];
+            }
+            if (isset($wm['gc_runs_start']) && \is_int($wm['gc_runs_start'])) {
+                $workerGcRunsStart = max(0, $wm['gc_runs_start']);
+            }
+            if (isset($wm['gc_runs_end']) && \is_int($wm['gc_runs_end'])) {
+                $workerGcRunsEnd = max(0, $wm['gc_runs_end']);
             }
             $workerObjectsTruncated = (bool) ($wm['objects_truncated'] ?? false);
             if (\is_array($wm['grown_classes'] ?? null)) {
@@ -271,11 +301,26 @@ final class ProfileLoader
                     if ($delta <= 0) {
                         continue;
                     }
+                    $cleanCls = Format::cleanFuncName(Format::sanitizeText($gc['class']));
                     $workerGrownClasses[] = [
-                        'class' => Format::cleanFuncName(Format::sanitizeText($gc['class'])),
+                        'class' => $cleanCls,
                         'delta' => $delta,
                         'live' => max(0, $live),
                     ];
+                    $workerTopClasses[$cleanCls] = max($workerTopClasses[$cleanCls] ?? 0, max(0, $live));
+                }
+            }
+            if (\is_array($wm['top_classes'] ?? null)) {
+                foreach (\array_slice($wm['top_classes'], 0, 16) as $tc) {
+                    if (!\is_array($tc) || !\is_string($tc['class'] ?? null)) {
+                        continue;
+                    }
+                    $live = (int) ($tc['live'] ?? 0);
+                    if ($live <= 0) {
+                        continue;
+                    }
+                    $cleanCls = Format::cleanFuncName(Format::sanitizeText($tc['class']));
+                    $workerTopClasses[$cleanCls] = max($workerTopClasses[$cleanCls] ?? 0, $live);
                 }
             }
         }
@@ -353,6 +398,14 @@ final class ProfileLoader
             workerLiveObjectsDelta: $workerLiveObjectsDelta,
             workerObjectsTruncated: $workerObjectsTruncated,
             workerGrownClasses: $workerGrownClasses,
+            workerPid: $workerPid,
+            workerLiveObjectsStart: $workerLiveObjectsStart,
+            workerLiveObjectsEnd: $workerLiveObjectsEnd,
+            workerGcRunsStart: $workerGcRunsStart,
+            workerGcRunsEnd: $workerGcRunsEnd,
+            workerTopClasses: $workerTopClasses,
+            workerStartGcRoots: $workerStartGcRoots,
+            workerEndGcRoots: $workerEndGcRoots,
         );
     }
 
