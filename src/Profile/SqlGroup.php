@@ -5,11 +5,13 @@ declare(strict_types=1);
 namespace ZendTop\Profile;
 
 use ZendTop\Format;
+use ZendTop\Sql\SqlPlan;
 
 final readonly class SqlGroup
 {
     public const SEVERITY_OK = 'ok';
     public const SEVERITY_DUP = 'dup';
+    public const SEVERITY_PLAN = 'plan';
     public const SEVERITY_SLOW = 'slow';
     public const SEVERITY_N_PLUS_ONE = 'n+1';
 
@@ -28,7 +30,13 @@ final readonly class SqlGroup
         public string $driver = '',
         public bool $async = false,
         public int $nodeId = -1,
+        public ?SqlPlan $plan = null,
     ) {}
+
+    public function hasActionablePlan(): bool
+    {
+        return null !== $this->plan && $this->plan->isActionable($this->sampleSql, $this->count, $this->maxNs);
+    }
 
     public function avgNs(): int
     {

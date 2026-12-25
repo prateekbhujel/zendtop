@@ -18,7 +18,7 @@ jobs:
         php: ['8.2', '8.3', '8.4', '8.5', '8.6']
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Setup PHP ${{ matrix.php }}
         uses: shivammathur/setup-php@v2
@@ -35,17 +35,17 @@ jobs:
           cp ext/modules/zendtop.so "dist/zendtop-php${{ matrix.php }}-linux-x86_64.so"
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: zendtop-php${{ matrix.php }}-linux-x86_64.so
           path: dist/zendtop-php${{ matrix.php }}-linux-x86_64.so
 
   build-macos:
     name: Build macOS arm64 binaries (PHP 8.2-8.5)
-    runs-on: macos-latest
+    runs-on: macos-15
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Build PHP 8.2
         uses: shivammathur/setup-php@v2
@@ -93,7 +93,7 @@ jobs:
           cp ext/modules/zendtop.so dist/zendtop-php8.5-darwin-arm64.so
 
       - name: Upload macOS artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: zendtop-darwin-arm64
           path: dist/zendtop-php*-darwin-arm64.so
@@ -107,7 +107,7 @@ jobs:
         php: ['8.2', '8.3', '8.4', '8.5']
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Build and test inside Alpine (musl)
         run: |
@@ -120,7 +120,7 @@ jobs:
           cp ext/modules/zendtop.so "dist/zendtop-php${{ matrix.php }}-linux-musl-x86_64.so"
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: zendtop-php${{ matrix.php }}-linux-musl-x86_64.so
           path: dist/zendtop-php${{ matrix.php }}-linux-musl-x86_64.so
@@ -135,7 +135,7 @@ jobs:
         ts: ['nts', 'ts']
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - id: setup-php-sdk
         uses: php/setup-php-sdk@v0.12
@@ -172,7 +172,7 @@ jobs:
           copy /Y ext\modules\php_zendtop.dll "dist\php_zendtop-php${{ matrix.php }}-win-x64-${{ matrix.ts }}.dll"
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: php_zendtop-php${{ matrix.php }}-win-x64-${{ matrix.ts }}.dll
           path: dist/php_zendtop-php${{ matrix.php }}-win-x64-${{ matrix.ts }}.dll
@@ -181,9 +181,9 @@ jobs:
     needs: [build-linux, build-macos, build-alpine, build-windows]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true

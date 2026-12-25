@@ -15,16 +15,17 @@ Try fetching all customers together. Check that the page still shows the right n
 | Finding | What to check |
 | --- | --- |
 | N+1 | Five or more queries with varying values or placeholders from one line in one process. Check the loop. Bound values are hidden. |
+| SUBQ / SCAN / SORT | Automatic database `EXPLAIN` query plan analysis (SQLite, MySQL, PostgreSQL) catches correlated subqueries, subquery full scans, unindexed full table scans, temporary automatic indexes, and filesorts automatically on `run`, `serve`, and `scale` (pass `--no-explain` to opt out). Only read-only `SELECT`/`WITH` queries are explained, literals are scrubbed before writing, and open transactions or unbuffered cursors are deferred safely. |
 | DUP | Repeated SQL. Can the caller reuse one result? |
-| TX | An HTTP call started inside a PDO, mysqli, or PostgreSQL transaction. Can it wait until after commit? |
-| LOOP | Three or more calls to one HTTP endpoint (or five or more direct Redis calls) from one line in a process. Numeric URL path IDs count together. |
+| TX | An HTTP call started inside an open PDO, `mysqli`, or `ext-pgsql` transaction. Can it wait until after commit? |
+| LOOP | Three or more calls to one HTTP endpoint, or five or more direct Redis calls, from one line in a process. Numeric URL path IDs count together. |
 | RDS | Direct Redis loops, failed or discarded `MULTI`/`PIPELINE` batches, or slow Redis calls. Keys and values are never recorded. |
 | SEQ | Back-to-back HTTP calls. Check for dependencies before parallelizing. |
 | SESS | The slowest `session_start()`. A shared session lock or slow storage can cause a delay. |
 
-zendtop groups SQL by database driver. It covers PDO (including first-class callables), mysqli, SQLite3 and PostgreSQL. Blade and Twig queries can point back to the template. Timings for `pg_send_query`, `pg_send_query_params`, `pg_send_prepare` and `pg_send_execute` cover dispatch only.
+zendtop groups SQL by database driver. It covers PDO (including first-class callables), mysqli, SQLite3 and PostgreSQL. The terminal can trace Blade and Twig queries back to the template. Browser reports use the captured filename. Timings for `pg_send_query`, `pg_send_query_params`, `pg_send_execute`, and `pg_send_prepare` cover dispatch only.
 
-For `curl_exec`, `curl_multi_*` and HTTP/HTTPS stream calls (`file_get_contents`, `fopen`, `readfile`, `file`, `copy`, `get_headers`), the summary counts overlapping time once per process. Three parallel 100 ms calls can take about 100 ms together.
+For `curl_exec`, `curl_multi_*`, `file_get_contents`, and HTTP/HTTPS stream functions (`fopen`, `readfile`, `file`, `copy`, `get_headers`), the summary counts overlapping time once per process. Three parallel 100 ms calls can take about 100 ms together.
 
 For `phpredis` (`Redis` and `RedisCluster`), zendtop distinguishes direct commands, multi-key operations (`MGET`, `MSET`, `DEL`, `UNLINK`, `EXISTS`), `pipeline()`, `multi(Redis::PIPELINE)`, `multi()`/`exec()`, `discard()`, and failed batches without capturing keys, values, or credentials.
 
@@ -64,9 +65,11 @@ Run one Laravel job on a local test queue.
 zendtop run artisan queue:work --once
 ```
 
-In Overview, press `s` until **Net Mem** appears. Positive means memory grew. Negative means it shrank. Check several jobs before calling it a leak.
+In Overview, press `s` until **Net Mem** appears. A positive number means the PHP heap grew during a call. A negative number means the call freed more than it allocated.
 
-Press `2` then `m` for allocations. A wide frame with little net change suggests temporary allocations.
+A method that returns a 1 MB string can show `+1 MB` even if the caller frees it immediately. To check retention, compare heap usage at the end of several identical jobs.
+
+Press `2` then `m` for allocations. A wide frame with small net change points to short-lived allocations that were already freed.
 
 ## Profile a test
 
@@ -92,15 +95,38 @@ For PHP-FPM, set `zendtop.internals="ob_*,preg_match"` in the server configurati
 
 ## Open a report in a browser
 
+Save a single HTML file and open it offline.
+
 ```sh
 zendtop html before.ztp -o before.html
 ```
 
-Click a frame to zoom. Expand a waterfall row to see its start time. The waterfall shows the first 250 timed events. Untimed queries still appear in groups.
+### Compare live requests
 
-Check identifiers, URL paths and file paths before sharing HTML. Profiles contain raw SQL by default. See [production settings](production.md) for `zendtop.redact_sql`.
+From v0.4.0, you can inspect live requests in a local browser UI alongside the terminal viewer. From the repository root with PDO SQLite enabled, run the demo:
 
-## Keys
+```sh
+zendtop serve --web examples/demo_web.php
+```
+
+1. Open the viewer address printed by zendtop, usually `http://127.0.0.1:8001`. **Open app** takes you to the other port.
+2. Visit `/orders` in the app. In the viewer, select **GET /orders** and click **Pin as baseline**.
+3. Visit `/orders-fast`, select it and click **Compare with baseline**. Both pages render 300 orders. SQL drops from 607 queries to 9.
+
+Already running `serve` or `watch`? Press `w` in the request list. The viewer listens on `127.0.0.1` until you quit zendtop. Use `--web=9001` to choose a different viewer port.
+
+The list shows the latest 200 captures across all apps. **Pause** stops list updates while profiling continues. Pins live in the viewer process, so replacing or deleting the original file leaves the baseline available. The viewer keeps up to eight pins across tabs.
+
+### Read the report
+
+- Select a finding or a file in **I/O** to jump to the PHP caller. If zendtop cannot identify a single frame, the zoom stays put. Click a query's plan summary in **I/O** to expand the database execution plan without leaving the table.
+- Search by function or filename. **Jump** reaches calls too narrow to draw. In the search box, `Enter` moves forward and `Shift+Enter` moves back. On a frame, use the arrows, `Enter` to zoom and `Esc` to zoom out.
+- Expand a row in **Classes** to see its methods. Self time excludes child calls. Net memory adds the signed changes from those calls. The file link opens the call site with the most self time.
+- **Waterfall** shows the first 250 timed events. Expand a row for its start time. Untimed calls still appear in **I/O**.
+
+Review URL paths, filenames, labels and SQL identifiers before sharing HTML. Keep raw `.ztp` files private. See [production settings](production.md) for `zendtop.redact_sql`.
+
+## Terminal keys
 
 | Key | Action |
 | --- | --- |
@@ -115,6 +141,7 @@ Check identifiers, URL paths and file paths before sharing HTML. Profiles contai
 | `/` | Filter by name |
 | `b` `d` `c` | Mark baseline, compare or clear the request list |
 | `a` | Cycle app filters in `watch` |
+| `w` | Open the local browser viewer in `serve` or `watch` |
 | `e` | Export a timestamped HTML file, including the comparison if open |
 | `q` | Back or quit |
 

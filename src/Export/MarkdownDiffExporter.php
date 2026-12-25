@@ -47,6 +47,9 @@ final class MarkdownDiffExporter
         $lines[] = sprintf('| SQL Queries | %s | %s | **%s** |', Format::count($b->totalSql), Format::count($a->totalSql), Format::deltaPct($b->totalSql, $a->totalSql));
         $lines[] = sprintf('| SQL Time | %s | %s | **%s** |', Format::ns($b->totalSqlNs), Format::ns($a->totalSqlNs), Format::deltaPct($b->totalSqlNs, $a->totalSqlNs));
         $lines[] = sprintf('| N+1 Patterns | %d | %d | **%+d** |', $b->nPlusOneCount(), $a->nPlusOneCount(), $a->nPlusOneCount() - $b->nPlusOneCount());
+        if ($b->sqlPlanIssueCount() > 0 || $a->sqlPlanIssueCount() > 0) {
+            $lines[] = sprintf('| SQL Plan Issues | %d | %d | **%+d** |', $b->sqlPlanIssueCount(), $a->sqlPlanIssueCount(), $a->sqlPlanIssueCount() - $b->sqlPlanIssueCount());
+        }
         if ($b->totalHttp > 0 || $a->totalHttp > 0) {
             $lines[] = sprintf('| HTTP Calls | %d (%s) | %d (%s) | **%s** |', $b->totalHttp, Format::ns($b->httpWallNs()), $a->totalHttp, Format::ns($a->httpWallNs()), Format::deltaPct($b->httpWallNs(), $a->httpWallNs()));
         }

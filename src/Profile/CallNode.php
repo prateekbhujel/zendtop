@@ -27,9 +27,4 @@ final class CallNode
     {
         return 'memory' === $mode ? $this->inclAlloc : $this->inclNs;
     }
-
-    public function selfMetric(string $mode): int
-    {
-        return 'memory' === $mode ? $this->selfAlloc : $this->selfNs;
-    }
 }

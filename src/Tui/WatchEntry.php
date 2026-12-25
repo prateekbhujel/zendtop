@@ -42,6 +42,7 @@ final readonly class WatchEntry
         public int $totalRedis = 0,
         public int $totalRedisNs = 0,
         public int $redisLoops = 0,
+        public int $sqlPlanIssues = 0,
     ) {}
 
     public static function fromProfile(Profile $p, string $fallbackApp = ''): self
@@ -81,6 +82,7 @@ final readonly class WatchEntry
             totalRedis: $p->totalRedis,
             totalRedisNs: $p->totalRedisNs,
             redisLoops: $p->redisLoopCount(),
+            sqlPlanIssues: $p->sqlPlanIssueCount(),
         );
     }
 

@@ -70,11 +70,22 @@ zendtop.max_nodes=50000
 zendtop.max_files=200
 ```
 
-`max_nodes` caps the call tree. `max_files` prunes old captures in the output directory. Give each app its own directory and press `a` in the watcher to filter by app, or save `"apps"` in `zendtop.json` so bare `zendtop watch` loads all projects automatically:
+`max_nodes` caps the call tree. `max_files` prunes old captures in the output directory. Give each app its own directory and press `a` in the watcher to filter by app.
+
+From v0.4.0, you can also save `"apps"` in `zendtop.json` or pass `name=dir` pairs so `zendtop watch` loads all projects automatically:
 
 ```sh
 zendtop watch shop=/var/lib/zendtop/shop billing=/var/lib/zendtop/billing
 ```
+
+For continuous low-overhead production CPU and line-level profiling without per-call observer hooks, enable sample-only mode in `99-zendtop.ini`:
+
+```ini
+zendtop.sample_only=1
+zendtop.sample_interval_ms=2
+```
+
+When `zendtop.sample_only=1` is set in `php.ini`, zendtop skips `zend_observer` registration completely and uses a signal-free background ticker with PHP's `vm_interrupt` hook (compatible with OPcache JIT, ZTS, and `pcntl`). It records call stacks and exact hot `file:line` locations with minimal overhead, without capturing per-call SQL/HTTP/Redis events or exact call counts. Setting `zendtop.sample_interval_ms=2` without `sample_only` adds line-level sampling on top of full tracing.
 
 When finished, remove the temporary configuration, reload PHP-FPM, and delete remaining profiles.
 
@@ -126,10 +137,11 @@ This local PHP-FPM 8.4 run used two static workers and 200 FastCGI requests afte
 
 PHP-FPM writes profiles synchronously during request shutdown. Use a trigger or a low sample rate and measure the impact on your app.
 
-- Timings for `pg_send_query`, `pg_send_query_params`, `pg_send_prepare` and `pg_send_execute` cover dispatch only.
-- `TX` marks an HTTP call that started with a tracked PDO, `mysqli`, or `ext-pgsql` transaction open (including `mysqli` methods/functions and single-statement transaction SQL; `ROLLBACK TO SAVEPOINT` keeps the transaction open). For `curl_multi` handles, zendtop checks on first dispatch. Multi-statement SQL strings are ignored, and transaction overlap alone does not prove lock contention. SQLite on PHP before 8.4 can miss implicit rollbacks.
+- Timings for `pg_send_query`, `pg_send_query_params`, `pg_send_execute`, and `pg_send_prepare` cover dispatch only.
+- `TX` marks an HTTP call that started with a tracked PDO, `mysqli` (`begin_transaction`, `commit`, `rollback`, `autocommit`, `close`, and single-statement transaction SQL), or `ext-pgsql` (single-statement transaction SQL; `ROLLBACK TO SAVEPOINT` keeps the transaction open) transaction. For `curl_multi` handles, zendtop checks on first dispatch. Multi-statement SQL strings are ignored, and transaction overlap alone does not prove lock contention. SQLite on PHP before 8.4 can miss implicit rollbacks.
 - Native Redis capture covers `phpredis` (`Redis` and `RedisCluster`) without recording keys, values, or credentials. `Predis` is not hooked natively, though its PHP methods still appear in the call tree.
-- Worker mode (`zendtop.worker=1`) links SQL and Redis calls executed inside userland `__destruct()` back to an earlier observed constructor capture within the same PHP worker process (capped at 512 live objects and 128 destructor calls per capture; withheld on partial captures or multi-process merges).
+- Automatic SQL `EXPLAIN` query plan capture (`zendtop.explain=1`, `PHP_INI_SYSTEM`) defaults to `0` in `php.ini` so production PHP-FPM stays passive unless you explicitly enable it (CLI `zendtop run`, `serve`, and `scale` turn it on automatically; pass `--no-explain` or `ZENDTOP_EXPLAIN=0` to disable). Only read-only `SELECT`/`WITH` statements are explained, literals inside MySQL/PostgreSQL plan conditions are redacted before writing, unbuffered cursors and open transactions are deferred safely, and `EXPLAIN` time is subtracted from profile wall time.
+- Worker mode (`zendtop.worker=1`) links SQL and Redis calls executed inside userland `__destruct()` back to an earlier observed constructor capture within the same PHP worker process (capped at 512 live objects and 128 destructor calls per capture; withheld on partial captures or multi-process merges). Use `zendtop leaks <dir>` to verify heap and object retention across worker jobs and GC cycles.
 
 ## Shared hosting
 

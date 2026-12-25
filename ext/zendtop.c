@@ -19,6 +19,7 @@
 #include "zend_fibers.h"
 #include "zend_gc.h"
 #include "zend_vm_opcodes.h"
+#include "Zend/zend_atomic.h"
 #include "php_zendtop.h"
 #include "zendtop_tty.h"
 
@@ -31,6 +32,8 @@
 
 #ifdef __APPLE__
 #include <mach/mach_time.h>
+#include <pthread.h>
+#include <errno.h>
 #include <strings.h>
 #include <unistd.h>
 #include <fcntl.h>
@@ -48,6 +51,8 @@
 #define getpid _getpid
 #endif
 #else
+#include <pthread.h>
+#include <errno.h>
 #include <strings.h>
 #include <unistd.h>
 #include <fcntl.h>
@@ -285,6 +290,49 @@ typedef struct {
 } zt_dtor_slot_t;
 
 typedef struct {
+    char *name;
+    size_t name_len;
+    uint64_t hash;
+    uint32_t count;
+} zt_obj_snap_t;
+
+typedef struct {
+    const char *name;
+    size_t name_len;
+    uint32_t delta;
+    uint32_t live;
+} zt_obj_growth_t;
+
+typedef struct {
+    char *file;
+    size_t file_len;
+    char *func;
+    size_t func_len;
+    uint32_t line;
+    uint32_t samples;
+    uint64_t ns;
+    uint64_t hash;
+} zt_line_sample_t;
+
+typedef struct {
+    zend_atomic_bool *vm_interrupt_ptr;
+    zend_atomic_bool stop;
+    zend_atomic_bool pending;
+    uint32_t interval_us;
+    long owner_pid;
+#ifdef PHP_WIN32
+    HANDLE thread;
+    HANDLE stop_event;
+    HANDLE timer;
+#else
+    pthread_t thread;
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    bool has_cond_monotonic;
+#endif
+} zt_sampler_ctx_t;
+
+typedef struct {
     zend_fiber_context *fiber;
     uint64_t paused_ns;
     uint64_t pause_start_ns;
@@ -312,7 +360,80 @@ typedef struct {
     uint32_t line;
     int32_t node_id;
     uint32_t dtor_call;
+    int32_t plan_id;
+    uint64_t plan_hash;
 } zt_sql_event_t;
+
+typedef struct {
+    int32_t id;
+    int32_t parent;
+    char *detail;
+    size_t detail_len;
+} zt_sql_plan_step_t;
+
+typedef struct {
+    uint64_t shape_hash;
+    const char *driver;
+    char *json;
+    size_t json_len;
+    zt_sql_plan_step_t *steps;
+    uint32_t step_count;
+} zt_sql_plan_t;
+
+typedef struct {
+    bool is_named;
+    int64_t index;
+    char *name;
+    size_t name_len;
+    uint8_t val_type;
+    int64_t lval;
+    double dval;
+    char *sval;
+    size_t sval_len;
+    int64_t pdo_type;
+} zt_explain_param_t;
+
+typedef struct {
+    uint32_t stmt_handle;
+    zend_object *conn_obj;
+    uint32_t conn_handle;
+    uint8_t conn_kind;
+} zt_stmt_conn_entry_t;
+
+typedef struct {
+    uint32_t stmt_handle;
+    zt_explain_param_t *params;
+    uint32_t param_count;
+} zt_stmt_bind_entry_t;
+
+typedef struct {
+    uint64_t shape_hash;
+    zend_object *conn_obj;
+    uint32_t conn_handle;
+    uint8_t conn_kind;
+    const char *driver;
+    char *sql;
+    size_t sql_len;
+    zt_explain_param_t *params;
+    uint32_t param_count;
+    bool is_prepared;
+    bool done;
+} zt_pending_explain_t;
+
+#define ZT_CONN_PDO     1U
+#define ZT_CONN_SQLITE3 2U
+#define ZT_CONN_MYSQLI  3U
+#define ZT_CONN_PGSQL   4U
+
+#define ZT_MAX_SQL_PLANS         32U
+#define ZT_MAX_EXPLAIN_SQL_LEN   8192U
+#define ZT_MAX_EXPLAIN_JSON_LEN  24576U
+#define ZT_MAX_SQLITE_PLAN_STEPS 64U
+#define ZT_MAX_STMT_CONNS        256U
+#define ZT_MAX_BIND_STMTS        64U
+#define ZT_MAX_BIND_PARAMS       16U
+#define ZT_MAX_BIND_STR_LEN      128U
+#define ZT_MAX_PENDING_EXPLAINS  32U
 
 typedef struct {
     char *url;
@@ -563,6 +684,50 @@ ZEND_BEGIN_MODULE_GLOBALS(zendtop)
     uint32_t redis_cap;
     uint64_t total_redis_ns;
     uint64_t redis_dropped;
+
+    /* Worker heap & live object retention snapshot (C heap only, +0 B PHP heap). */
+    size_t worker_start_mem;
+    uint32_t worker_start_gc_roots;
+    uint32_t worker_start_gc_runs;
+    zt_obj_snap_t *worker_start_objs;
+    uint32_t worker_start_obj_count;
+    uint32_t worker_start_obj_live;
+    bool worker_start_obj_truncated;
+
+    /* Production low-overhead vm_interrupt line-level sampler (off when interval == 0). */
+    zend_long ini_sample_interval_ms;
+    bool ini_sample_only;
+    bool sample_only;
+    uint32_t sample_interval_ms;
+    bool in_sampler;
+    zt_sampler_ctx_t *sampler;
+
+    /* Automatic SQL EXPLAIN plan capture (safe, read-only, deduplicated). */
+    bool ini_explain;
+    bool explain_enabled;
+    bool in_explain;
+    uint64_t explain_ns;
+    uint64_t explain_cpu_ns;
+    zt_sql_plan_t *sql_plans;
+    uint32_t sql_plan_count;
+    uint32_t sql_plan_cap;
+    zt_pending_explain_t *pending_explains;
+    uint32_t pending_explain_count;
+    uint32_t pending_explain_cap;
+    zt_stmt_conn_entry_t *stmt_conns;
+    uint32_t stmt_conn_count;
+    uint32_t stmt_conn_cap;
+    uint32_t stmt_conn_cursor;
+    zt_stmt_bind_entry_t *stmt_binds;
+    uint32_t stmt_bind_count;
+    uint32_t stmt_bind_cap;
+    uint32_t stmt_bind_cursor;
+    uint64_t sampler_last_ns;
+    uint64_t sampler_total_samples;
+    uint64_t sampler_dropped;
+    zt_line_sample_t *line_samples;
+    uint32_t line_sample_count;
+    uint32_t *line_sample_ht;
 ZEND_END_MODULE_GLOBALS(zendtop)
 
 ZEND_DECLARE_MODULE_GLOBALS(zendtop)
@@ -2185,7 +2350,7 @@ static zt_frame_t *zt_finish_frame(void *marker, uint64_t *elapsed) {
 
 static int zt_gc_collect_cycles(void) {
     /* Zend ignores collection attempts from destructors during a collection. */
-    if (UNEXPECTED(!ZTG(active) || ZTG(collecting))) {
+    if (UNEXPECTED(!ZTG(active) || ZTG(collecting) || ZTG(in_explain))) {
         return orig_gc_collect_cycles();
     }
 
@@ -2570,6 +2735,8 @@ static int zt_sql_tx_action(const char *sql, size_t len) {
     return 0;
 }
 
+static void zt_explain_drain_conn(zend_object *filter_conn);
+
 static void zt_update_tx(zend_execute_data *ex, zval *retval, zt_tx_kind kind) {
     if (!retval || Z_TYPE_P(retval) != IS_TRUE) {
         return;
@@ -2586,8 +2753,11 @@ static void zt_update_tx(zend_execute_data *ex, zval *retval, zt_tx_kind kind) {
                 ZVAL_TRUE(&flag);
                 zend_weakrefs_hash_add(ZTG(pdo_tx_conns), obj, &flag);
             }
-        } else if (ZTG(pdo_tx_conns)) {
-            zend_weakrefs_hash_del(ZTG(pdo_tx_conns), obj);
+        } else {
+            if (ZTG(pdo_tx_conns)) {
+                zend_weakrefs_hash_del(ZTG(pdo_tx_conns), obj);
+            }
+            zt_explain_drain_conn(obj);
         }
         return;
     }
@@ -3804,6 +3974,8 @@ static zval *zt_pg_statement(zend_execute_data *ex, bool prepare) {
     return zend_hash_update(Z_ARRVAL_P(map), Z_STR_P(name), &sql);
 }
 
+#include "zt_explain.h"
+
 /* A prepared statement may outlive a single worker job. */
 static void zt_update_statement(zend_execute_data *ex, zval *retval, zt_sql_kind kind) {
     if (kind == ZT_SQL_PG_PREPARE) {
@@ -3835,6 +4007,13 @@ static void zt_update_statement(zend_execute_data *ex, zval *retval, zt_sql_kind
             if (Z_TYPE_P(arg) == IS_STRING && Z_STRLEN_P(arg) > 0) {
                 zt_handle_map_put(&ZTG(stmt_map), Z_OBJ_HANDLE_P(retval), Z_STRVAL_P(arg), Z_STRLEN_P(arg), ZT_MAX_SQL_LEN);
             }
+            zend_object *conn_obj = zt_sql_receiver(ex);
+            if (conn_obj) {
+                zend_class_entry *sc = ex->func->common.scope;
+                uint8_t ckind = (sc && strncasecmp(ZSTR_VAL(sc->name), "SQLite3", 7) == 0) ? ZT_CONN_SQLITE3 : ZT_CONN_MYSQLI;
+                zt_stmt_conn_put(Z_OBJ_HANDLE_P(retval), conn_obj, conn_obj->handle, ckind);
+                zt_stmt_bind_del(Z_OBJ_HANDLE_P(retval));
+            }
         }
         return;
     }
@@ -3843,6 +4022,12 @@ static void zt_update_statement(zend_execute_data *ex, zval *retval, zt_sql_kind
             zval *arg = ZEND_CALL_ARG(ex, 2);
             if (Z_TYPE_P(arg) == IS_STRING && Z_STRLEN_P(arg) > 0) {
                 zt_handle_map_put(&ZTG(stmt_map), Z_OBJ_HANDLE_P(retval), Z_STRVAL_P(arg), Z_STRLEN_P(arg), ZT_MAX_SQL_LEN);
+            }
+            zval *conn = ZEND_CALL_ARG(ex, 1);
+            ZVAL_DEREF(conn);
+            if (Z_TYPE_P(conn) == IS_OBJECT) {
+                zt_stmt_conn_put(Z_OBJ_HANDLE_P(retval), Z_OBJ_P(conn), Z_OBJ_HANDLE_P(conn), ZT_CONN_MYSQLI);
+                zt_stmt_bind_del(Z_OBJ_HANDLE_P(retval));
             }
         }
         return;
@@ -3854,6 +4039,7 @@ static void zt_update_statement(zend_execute_data *ex, zval *retval, zt_sql_kind
             if (Z_TYPE_P(arg) == IS_STRING && Z_STRLEN_P(arg) > 0) {
                 zt_handle_map_put(&ZTG(stmt_map), stmt->handle, Z_STRVAL_P(arg), Z_STRLEN_P(arg), ZT_MAX_SQL_LEN);
             }
+            zt_stmt_bind_del(stmt->handle);
         }
         return;
     }
@@ -3862,6 +4048,12 @@ static void zt_update_statement(zend_execute_data *ex, zval *retval, zt_sql_kind
             zval *arg = ZEND_CALL_ARG(ex, 2);
             if (Z_TYPE_P(arg) == IS_STRING && Z_STRLEN_P(arg) > 0) {
                 zt_handle_map_put(&ZTG(stmt_map), Z_OBJ_HANDLE(ex->This), Z_STRVAL_P(arg), Z_STRLEN_P(arg), ZT_MAX_SQL_LEN);
+            }
+            zval *conn = ZEND_CALL_ARG(ex, 1);
+            ZVAL_DEREF(conn);
+            if (Z_TYPE_P(conn) == IS_OBJECT) {
+                zt_stmt_conn_put(Z_OBJ_HANDLE(ex->This), Z_OBJ_P(conn), Z_OBJ_HANDLE_P(conn), ZT_CONN_MYSQLI);
+                zt_stmt_bind_del(Z_OBJ_HANDLE(ex->This));
             }
         }
         return;
@@ -3872,6 +4064,7 @@ static void zt_update_statement(zend_execute_data *ex, zval *retval, zt_sql_kind
             zval *arg = ZEND_CALL_ARG(ex, 2);
             if (Z_TYPE_P(stmt) == IS_OBJECT && Z_TYPE_P(arg) == IS_STRING && Z_STRLEN_P(arg) > 0) {
                 zt_handle_map_put(&ZTG(stmt_map), Z_OBJ_HANDLE_P(stmt), Z_STRVAL_P(arg), Z_STRLEN_P(arg), ZT_MAX_SQL_LEN);
+                zt_stmt_bind_del(Z_OBJ_HANDLE_P(stmt));
             }
         }
         return;
@@ -3880,6 +4073,8 @@ static void zt_update_statement(zend_execute_data *ex, zval *retval, zt_sql_kind
         zend_object *stmt = zt_sql_receiver(ex);
         if (stmt) {
             zt_handle_map_del(&ZTG(stmt_map), stmt->handle);
+            zt_stmt_conn_del(stmt->handle);
+            zt_stmt_bind_del(stmt->handle);
         }
         return;
     }
@@ -3888,6 +4083,8 @@ static void zt_update_statement(zend_execute_data *ex, zval *retval, zt_sql_kind
             zval *stmt = ZEND_CALL_ARG(ex, 1);
             if (Z_TYPE_P(stmt) == IS_OBJECT) {
                 zt_handle_map_del(&ZTG(stmt_map), Z_OBJ_HANDLE_P(stmt));
+                zt_stmt_conn_del(Z_OBJ_HANDLE_P(stmt));
+                zt_stmt_bind_del(Z_OBJ_HANDLE_P(stmt));
             }
         }
         return;
@@ -3915,7 +4112,10 @@ static void zt_track_sql_tx(zend_execute_data *ex, zval *retval, zt_sql_kind kin
             if (Z_TYPE_P(arg) == IS_OBJECT) {
                 zend_object *conn = Z_OBJ_P(arg);
                 if (action > 0) zt_weak_set_add(&ZTG(pg_tx_conns), conn);
-                else zt_weak_set_del(ZTG(pg_tx_conns), conn);
+                else {
+                    zt_weak_set_del(ZTG(pg_tx_conns), conn);
+                    zt_explain_drain_conn(conn);
+                }
             }
         }
     } else if (kind == ZT_SQL_MYSQLI_METHOD || kind == ZT_SQL_MYSQLI_FUNC) {
@@ -4121,7 +4321,11 @@ static void zt_handle_sql(
     ev->file_len = caller_file_len;
     ev->line = caller_line;
     ev->node_id = node_id;
+    ev->plan_id = -1;
+    ev->plan_hash = 0;
     ZTG(total_sql_ns) += dur_ns;
+
+    zt_explain_maybe_capture(ex, retval, kind, sql_str, sql_len, driver, ev);
 
     if (Z_TYPE(rv) != IS_UNDEF) {
         zval_ptr_dtor(&rv);
@@ -4263,6 +4467,10 @@ static zend_never_inline void zendtop_user_fcall_end(zend_execute_data *execute_
             parent->child_alloc += incl_alloc;
             parent->child_net_alloc += incl_net;
             parent->last_mem = end_mem;
+        } else if (UNEXPECTED(!ZTG(programmatic) && ZTG(pending_explain_count) > 0 && ZTG(explain_enabled)
+            && ZTG(stacks) && st == &ZTG(stacks)[0] && execute_data->prev_execute_data == NULL)) {
+            /* Drain deferred EXPLAINs as {main} returns while DB connections are still alive before RSHUTDOWN destructors. */
+            zt_explain_drain_conn(NULL);
         }
         return;
     }
@@ -4274,6 +4482,9 @@ static zend_never_inline void zendtop_user_fcall_end(zend_execute_data *execute_
 static void zendtop_fcall_begin(zend_execute_data *execute_data) {
     if (UNEXPECTED(!ZTG(active) || ZTG(reading_curl_info))) {
         return;
+    }
+    if (UNEXPECTED(ZTG(pending_explain_count) > 0 && ZTG(explain_enabled))) {
+        zt_explain_maybe_pre_close(execute_data);
     }
 
     uint32_t func_id;
@@ -4322,6 +4533,9 @@ static void zendtop_fcall_end(zend_execute_data *execute_data, zval *retval) {
         zt_handle_redis(execute_data, retval, f->redis_kind, start_offset_ns, elapsed, incl_alloc, frame->tx_flags);
     } else if (UNEXPECTED(f->is_session_start)) {
         zt_handle_session_start(execute_data, elapsed, frame->node_id);
+    }
+    if (UNEXPECTED(ZTG(explain_enabled) && zt_is_explain_meta_func(execute_data->func))) {
+        zendtop_explain_meta_end(execute_data, retval);
     }
 }
 
@@ -4375,6 +4589,9 @@ static void zendtop_handle_end(zend_execute_data *ex, zval *retval) {
                     }
                 }
             }
+        }
+        if (UNEXPECTED(ZTG(ini_explain) && zt_is_explain_meta_func(ex->func))) {
+            zendtop_explain_meta_end(ex, retval);
         }
     }
 }
@@ -4694,12 +4911,15 @@ static void zendtop_dtor_fcall_end(zend_execute_data *ex, zval *retval) {
 static zend_observer_fcall_handlers zendtop_fcall_init(zend_execute_data *execute_data) {
     zend_observer_fcall_handlers handlers = {NULL, NULL};
 
-    if ((!ZTG(active) && !ZTG(worker_armed)) || !execute_data || !execute_data->func) {
+    if ((!ZTG(active) && !ZTG(worker_armed)) || ZTG(sample_only) || !execute_data || !execute_data->func) {
         return handlers;
     }
 
     zend_function *func = execute_data->func;
     if (func->type == ZEND_INTERNAL_FUNCTION && !zt_is_tracked_internal(func)) {
+        if ((ZTG(explain_enabled) || (ZTG(worker_armed) && ZTG(ini_explain))) && zt_is_explain_meta_func(func)) {
+            handlers.end = zendtop_explain_meta_end;
+        }
         return handlers;
     }
 
@@ -5041,15 +5261,648 @@ static void zt_prune_output_dir(const char *dir, uint32_t max_files) {
     free(names);
 }
 
+#define ZT_OBJ_SNAP_MAX_SCAN 262144U
+#define ZT_OBJ_SNAP_MAX_CLASSES 4096U
+#define ZT_OBJ_SNAP_MAP_CAP 8192U
+#define ZT_OBJ_GROWTH_TOP 16U
+
+static void zt_free_obj_snap(zt_obj_snap_t **arr, uint32_t *count) {
+    if (*arr) {
+        for (uint32_t i = 0; i < *count; i++) {
+            free((*arr)[i].name);
+        }
+        free(*arr);
+        *arr = NULL;
+    }
+    *count = 0;
+}
+
+static void zt_snapshot_live_objects(
+    zt_obj_snap_t **out_arr,
+    uint32_t *out_count,
+    uint32_t *out_live,
+    bool *out_truncated
+) {
+    *out_arr = NULL;
+    *out_count = 0;
+    *out_live = 0;
+    *out_truncated = false;
+
+    if (!EG(objects_store).object_buckets || EG(objects_store).top <= 1) {
+        return;
+    }
+
+    uint32_t top = EG(objects_store).top;
+    uint32_t limit = top;
+    if (limit > ZT_OBJ_SNAP_MAX_SCAN) {
+        limit = ZT_OBJ_SNAP_MAX_SCAN;
+        *out_truncated = true;
+    }
+
+    const zend_class_entry **keys = (const zend_class_entry **)calloc(ZT_OBJ_SNAP_MAP_CAP, sizeof(const zend_class_entry *));
+    uint32_t *counts = (uint32_t *)calloc(ZT_OBJ_SNAP_MAP_CAP, sizeof(uint32_t));
+    if (!keys || !counts) {
+        free(keys);
+        free(counts);
+        *out_truncated = true;
+        return;
+    }
+    uint32_t used = 0;
+    uint32_t live = 0;
+
+    for (uint32_t i = 1; i < limit; i++) {
+        zend_object *obj = EG(objects_store).object_buckets[i];
+        if (!obj || !IS_OBJ_VALID(obj)) {
+            continue;
+        }
+        live++;
+        const zend_class_entry *ce = obj->ce;
+        if (!ce || !ce->name) {
+            continue;
+        }
+        uint32_t idx = (uint32_t)(zt_mix64((uint64_t)(uintptr_t)ce) & (ZT_OBJ_SNAP_MAP_CAP - 1U));
+        for (uint32_t step = 0; step < ZT_OBJ_SNAP_MAP_CAP; step++) {
+            const zend_class_entry *slot = keys[idx];
+            if (slot == ce) {
+                counts[idx]++;
+                break;
+            }
+            if (!slot) {
+                if (used < ZT_OBJ_SNAP_MAX_CLASSES) {
+                    keys[idx] = ce;
+                    counts[idx] = 1;
+                    used++;
+                } else {
+                    *out_truncated = true;
+                }
+                break;
+            }
+            idx = (idx + 1U) & (ZT_OBJ_SNAP_MAP_CAP - 1U);
+        }
+    }
+
+    *out_live = live;
+    if (used == 0) {
+        free(keys);
+        free(counts);
+        return;
+    }
+
+    zt_obj_snap_t *arr = (zt_obj_snap_t *)calloc(used, sizeof(zt_obj_snap_t));
+    if (!arr) {
+        free(keys);
+        free(counts);
+        *out_truncated = true;
+        return;
+    }
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < ZT_OBJ_SNAP_MAP_CAP; i++) {
+        if (!keys[i]) {
+            continue;
+        }
+        size_t len = ZSTR_LEN(keys[i]->name);
+        char *copy = zt_memdup_z(ZSTR_VAL(keys[i]->name), len);
+        if (!copy) {
+            *out_truncated = true;
+            continue;
+        }
+        arr[n].name = copy;
+        arr[n].name_len = len;
+        arr[n].hash = zt_fnv1a_bytes(14695981039346656037ULL, copy, len);
+        arr[n].count = counts[i];
+        n++;
+    }
+    free(keys);
+    free(counts);
+    *out_arr = arr;
+    *out_count = n;
+}
+
+static int zt_obj_growth_cmp(const void *a, const void *b) {
+    const zt_obj_growth_t *ga = (const zt_obj_growth_t *)a;
+    const zt_obj_growth_t *gb = (const zt_obj_growth_t *)b;
+    if (ga->delta != gb->delta) {
+        return ga->delta < gb->delta ? 1 : -1;
+    }
+    if (ga->live != gb->live) {
+        return ga->live < gb->live ? 1 : -1;
+    }
+    size_t min_len = ga->name_len < gb->name_len ? ga->name_len : gb->name_len;
+    int cmp = memcmp(ga->name, gb->name, min_len);
+    if (cmp != 0) {
+        return cmp;
+    }
+    return ga->name_len < gb->name_len ? -1 : (ga->name_len > gb->name_len ? 1 : 0);
+}
+
+static int zt_obj_live_cmp(const void *a, const void *b) {
+    const zt_obj_snap_t *sa = (const zt_obj_snap_t *)a;
+    const zt_obj_snap_t *sb = (const zt_obj_snap_t *)b;
+    if (sa->count != sb->count) {
+        return sa->count < sb->count ? 1 : -1;
+    }
+    size_t min_len = sa->name_len < sb->name_len ? sa->name_len : sb->name_len;
+    int cmp = memcmp(sa->name, sb->name, min_len);
+    if (cmp != 0) {
+        return cmp;
+    }
+    return sa->name_len < sb->name_len ? -1 : (sa->name_len > sb->name_len ? 1 : 0);
+}
+
+static void zt_emit_worker_memory(FILE *fp, size_t end_mem) {
+    int64_t retained_bytes = (int64_t)end_mem - (int64_t)ZTG(worker_start_mem);
+    zend_gc_status end_gcs;
+    zend_gc_get_status(&end_gcs);
+    int64_t gc_roots_delta = (int64_t)end_gcs.num_roots - (int64_t)ZTG(worker_start_gc_roots);
+
+    zt_obj_snap_t *end_objs = NULL;
+    uint32_t end_obj_count = 0;
+    uint32_t end_obj_live = 0;
+    bool end_truncated = false;
+    zt_snapshot_live_objects(&end_objs, &end_obj_count, &end_obj_live, &end_truncated);
+
+    bool truncated = ZTG(worker_start_obj_truncated) || end_truncated;
+    int64_t live_delta = (int64_t)end_obj_live - (int64_t)ZTG(worker_start_obj_live);
+
+    /* O(1) hash index over worker_start_objs so diffing up to 4,096 classes stays linear. */
+    uint32_t start_count = ZTG(worker_start_obj_count);
+    uint32_t start_cap = 0;
+    uint32_t *start_ht = NULL;
+    if (start_count > 0 && end_obj_count > 0) {
+        start_cap = 16U;
+        while (start_cap < start_count * 2U && start_cap < (ZT_OBJ_SNAP_MAP_CAP * 2U)) {
+            start_cap <<= 1U;
+        }
+        start_ht = (uint32_t *)calloc(start_cap, sizeof(uint32_t));
+        if (start_ht) {
+            uint32_t mask = start_cap - 1U;
+            for (uint32_t j = 0; j < start_count; j++) {
+                uint32_t idx = (uint32_t)(ZTG(worker_start_objs)[j].hash & mask);
+                while (start_ht[idx] != 0U) {
+                    idx = (idx + 1U) & mask;
+                }
+                start_ht[idx] = j + 1U;
+            }
+        }
+    }
+
+    zt_obj_growth_t *grown = end_obj_count > 0
+        ? (zt_obj_growth_t *)calloc(end_obj_count, sizeof(zt_obj_growth_t))
+        : NULL;
+    uint32_t grown_count = 0;
+    if (grown) {
+        uint32_t mask = start_cap > 0 ? (start_cap - 1U) : 0U;
+        for (uint32_t i = 0; i < end_obj_count; i++) {
+            uint32_t start_c = 0;
+            if (start_ht) {
+                uint32_t idx = (uint32_t)(end_objs[i].hash & mask);
+                while (start_ht[idx] != 0U) {
+                    const zt_obj_snap_t *st = &ZTG(worker_start_objs)[start_ht[idx] - 1U];
+                    if (st->hash == end_objs[i].hash
+                        && st->name_len == end_objs[i].name_len
+                        && memcmp(st->name, end_objs[i].name, end_objs[i].name_len) == 0
+                    ) {
+                        start_c = st->count;
+                        break;
+                    }
+                    idx = (idx + 1U) & mask;
+                }
+            } else {
+                for (uint32_t j = 0; j < start_count; j++) {
+                    if (ZTG(worker_start_objs)[j].hash == end_objs[i].hash
+                        && ZTG(worker_start_objs)[j].name_len == end_objs[i].name_len
+                        && memcmp(ZTG(worker_start_objs)[j].name, end_objs[i].name, end_objs[i].name_len) == 0
+                    ) {
+                        start_c = ZTG(worker_start_objs)[j].count;
+                        break;
+                    }
+                }
+            }
+            if (end_objs[i].count > start_c) {
+                grown[grown_count].name = end_objs[i].name;
+                grown[grown_count].name_len = end_objs[i].name_len;
+                grown[grown_count].delta = end_objs[i].count - start_c;
+                grown[grown_count].live = end_objs[i].count;
+                grown_count++;
+            }
+        }
+        if (grown_count > 1) {
+            qsort(grown, grown_count, sizeof(zt_obj_growth_t), zt_obj_growth_cmp);
+        }
+    } else if (end_obj_count > 0) {
+        truncated = true;
+    }
+
+    fprintf(fp, ",\"worker_memory\":{\"pid\":%ld,\"start_bytes\":%zu,\"end_bytes\":%zu,\"retained_bytes\":%lld",
+        (long)getpid(), ZTG(worker_start_mem), end_mem, (long long)retained_bytes);
+    fprintf(fp, ",\"start_gc_roots\":%u,\"end_gc_roots\":%u,\"gc_roots_delta\":%lld,\"gc_runs_start\":%u,\"gc_runs_end\":%u",
+        ZTG(worker_start_gc_roots), end_gcs.num_roots, (long long)gc_roots_delta,
+        ZTG(worker_start_gc_runs), end_gcs.runs);
+    fprintf(fp, ",\"live_objects_start\":%u,\"live_objects_end\":%u,\"live_objects_delta\":%lld",
+        ZTG(worker_start_obj_live), end_obj_live, (long long)live_delta);
+    fprintf(fp, ",\"objects_truncated\":%s,\"grown_classes\":[", truncated ? "true" : "false");
+
+    uint32_t emit_n = grown_count > ZT_OBJ_GROWTH_TOP ? ZT_OBJ_GROWTH_TOP : grown_count;
+    for (uint32_t i = 0; i < emit_n; i++) {
+        if (i > 0) fputc(',', fp);
+        fputs("{\"class\":", fp);
+        zt_json_write_escaped_len(fp, grown[i].name, grown[i].name_len);
+        fprintf(fp, ",\"delta\":%u,\"live\":%u}", grown[i].delta, grown[i].live);
+    }
+    fputs("],\"top_classes\":[", fp);
+    if (end_obj_count > 1) {
+        qsort(end_objs, end_obj_count, sizeof(zt_obj_snap_t), zt_obj_live_cmp);
+    }
+    uint32_t top_n = end_obj_count > ZT_OBJ_GROWTH_TOP ? ZT_OBJ_GROWTH_TOP : end_obj_count;
+    for (uint32_t i = 0; i < top_n; i++) {
+        if (i > 0) fputc(',', fp);
+        fputs("{\"class\":", fp);
+        zt_json_write_escaped_len(fp, end_objs[i].name, end_objs[i].name_len);
+        fprintf(fp, ",\"live\":%u}", end_objs[i].count);
+    }
+    fputs("]}", fp);
+
+    free(start_ht);
+    free(grown);
+    zt_free_obj_snap(&end_objs, &end_obj_count);
+}
+
+#define ZT_LINE_SAMPLE_MAX 4096U
+#define ZT_LINE_SAMPLE_CAP 8192U
+#define ZT_LINE_SAMPLE_EMIT_TOP 128U
+#define ZT_SAMPLE_MAX_DEPTH 256U
+
+static void (*orig_zend_interrupt_function)(zend_execute_data *execute_data) = NULL;
+
+static void zt_free_line_samples(void) {
+    if (ZTG(line_samples)) {
+        for (uint32_t i = 0; i < ZTG(line_sample_count); i++) {
+            free(ZTG(line_samples)[i].file);
+            free(ZTG(line_samples)[i].func);
+        }
+        free(ZTG(line_samples));
+        ZTG(line_samples) = NULL;
+    }
+    free(ZTG(line_sample_ht));
+    ZTG(line_sample_ht) = NULL;
+    ZTG(line_sample_count) = 0;
+    ZTG(sampler_total_samples) = 0;
+    ZTG(sampler_dropped) = 0;
+}
+
+static void zt_record_line_sample(
+    const char *file,
+    size_t file_len,
+    uint32_t line,
+    const char *func,
+    size_t func_len,
+    uint64_t dt_ns
+) {
+    if (!file || file_len == 0) {
+        return;
+    }
+    if (!ZTG(line_samples)) {
+        ZTG(line_samples) = (zt_line_sample_t *)calloc(ZT_LINE_SAMPLE_MAX, sizeof(zt_line_sample_t));
+        ZTG(line_sample_ht) = (uint32_t *)calloc(ZT_LINE_SAMPLE_CAP, sizeof(uint32_t));
+        if (!ZTG(line_samples) || !ZTG(line_sample_ht)) {
+            free(ZTG(line_samples));
+            free(ZTG(line_sample_ht));
+            ZTG(line_samples) = NULL;
+            ZTG(line_sample_ht) = NULL;
+            ZTG(sampler_dropped)++;
+            return;
+        }
+    }
+
+    uint64_t h = zt_fnv1a_bytes(14695981039346656037ULL, file, file_len);
+    h = zt_fnv1a_bytes(h, func ? func : "", func_len);
+    h ^= (uint64_t)line * 0x9e3779b97f4a7c15ULL;
+    h = zt_mix64(h);
+
+    uint32_t mask = ZT_LINE_SAMPLE_CAP - 1U;
+    uint32_t idx = (uint32_t)(h & mask);
+    for (uint32_t step = 0; step < ZT_LINE_SAMPLE_CAP; step++) {
+        uint32_t slot = ZTG(line_sample_ht)[idx];
+        if (slot == 0U) {
+            if (ZTG(line_sample_count) >= ZT_LINE_SAMPLE_MAX) {
+                ZTG(sampler_dropped)++;
+                return;
+            }
+            uint32_t pos = ZTG(line_sample_count);
+            char *fcopy = zt_memdup_z(file, file_len);
+            char *ncopy = zt_memdup_z(func ? func : "{main}", func ? func_len : 6);
+            if (!fcopy || !ncopy) {
+                free(fcopy);
+                free(ncopy);
+                ZTG(sampler_dropped)++;
+                return;
+            }
+            zt_line_sample_t *ls = &ZTG(line_samples)[pos];
+            ls->file = fcopy;
+            ls->file_len = file_len;
+            ls->func = ncopy;
+            ls->func_len = func ? func_len : 6;
+            ls->line = line;
+            ls->samples = 1;
+            ls->ns = dt_ns;
+            ls->hash = h;
+            ZTG(line_sample_count) = pos + 1U;
+            ZTG(line_sample_ht)[idx] = pos + 1U;
+            return;
+        }
+        zt_line_sample_t *ls = &ZTG(line_samples)[slot - 1U];
+        if (ls->hash == h && ls->line == line && ls->file_len == file_len && ls->func_len == func_len
+            && memcmp(ls->file, file, file_len) == 0
+            && (func_len == 0 || memcmp(ls->func, func, func_len) == 0)
+        ) {
+            ls->samples++;
+            ls->ns += dt_ns;
+            return;
+        }
+        idx = (idx + 1U) & mask;
+    }
+    ZTG(sampler_dropped)++;
+}
+
+static void zt_record_vm_sample(zend_execute_data *execute_data) {
+    uint64_t now = zt_now_ns();
+    uint64_t default_dt = (uint64_t)(ZTG(sample_interval_ms) > 0 ? ZTG(sample_interval_ms) : 2U) * 1000000ULL;
+    uint64_t dt = (now > ZTG(sampler_last_ns)) ? (now - ZTG(sampler_last_ns)) : default_dt;
+    ZTG(sampler_last_ns) = now;
+    ZTG(sampler_total_samples)++;
+
+    size_t mem = zend_memory_usage(0);
+    if (mem > ZTG(session_peak_mem)) {
+        ZTG(session_peak_mem) = mem;
+    }
+
+    zend_function *frames[ZT_SAMPLE_MAX_DEPTH];
+    uint32_t depth = 0;
+    const zend_execute_data *user_top = NULL;
+
+    for (const zend_execute_data *cur = execute_data; cur && depth < ZT_SAMPLE_MAX_DEPTH; cur = cur->prev_execute_data) {
+        if (!cur->func) {
+            continue;
+        }
+        if (!user_top && ZEND_USER_CODE(cur->func->type) && cur->func->op_array.filename) {
+            user_top = cur;
+        }
+        if (ZTG(sample_only)) {
+            frames[depth++] = cur->func;
+        } else if (user_top) {
+            break;
+        }
+    }
+
+    if (user_top) {
+        zend_function *uf = user_top->func;
+        uint32_t lineno = (user_top->opline && user_top->opline->lineno > 0)
+            ? user_top->opline->lineno
+            : uf->op_array.line_start;
+        size_t flen = 0;
+        char *fname = zt_format_func_name(uf, &flen);
+        zt_record_line_sample(
+            ZSTR_VAL(uf->op_array.filename),
+            ZSTR_LEN(uf->op_array.filename),
+            lineno,
+            fname ? fname : "{main}",
+            fname ? flen : 6,
+            dt
+        );
+        free(fname);
+    }
+
+    if (ZTG(sample_only) && depth > 0) {
+        int32_t parent_id = -1;
+        uint32_t seen_fids[ZT_SAMPLE_MAX_DEPTH];
+        uint32_t seen_n = 0;
+        for (uint32_t k = depth; k > 0; k--) {
+            zend_function *f = frames[k - 1];
+            uint32_t fid = zt_register_func(f);
+            if (fid == UINT32_MAX) {
+                break;
+            }
+            uint32_t nid = zt_trie_get_or_create(parent_id, fid);
+            if (nid == UINT32_MAX) {
+                break;
+            }
+            ZTG(nodes)[nid].incl_ns += dt;
+            bool dup_fid = false;
+            for (uint32_t j = 0; j < seen_n; j++) {
+                if (seen_fids[j] == fid) {
+                    dup_fid = true;
+                    break;
+                }
+            }
+            if (!dup_fid) {
+                seen_fids[seen_n++] = fid;
+                ZTG(funcs)[fid].incl_ns += dt;
+            }
+            if (k == 1) {
+                ZTG(nodes)[nid].self_ns += dt;
+                ZTG(nodes)[nid].calls++;
+                ZTG(funcs)[fid].self_ns += dt;
+                ZTG(funcs)[fid].calls++;
+                ZTG(total_calls)++;
+            }
+            parent_id = (int32_t)nid;
+        }
+    }
+}
+
+static void zt_interrupt_function(zend_execute_data *execute_data) {
+    if (ZTG(active) && !ZTG(in_sampler) && !ZTG(in_explain) && ZTG(sampler)
+        && zend_atomic_bool_exchange_ex(&ZTG(sampler)->pending, false)
+    ) {
+        ZTG(in_sampler) = true;
+        zt_record_vm_sample(execute_data);
+        ZTG(in_sampler) = false;
+    }
+    if (orig_zend_interrupt_function) {
+        orig_zend_interrupt_function(execute_data);
+    }
+}
+
+#ifdef PHP_WIN32
+static DWORD WINAPI zt_sampler_thread_main(LPVOID arg) {
+    zt_sampler_ctx_t *ctx = (zt_sampler_ctx_t *)arg;
+    DWORD wait_ms = ctx->interval_us >= 1000U ? (DWORD)(ctx->interval_us / 1000U) : 1U;
+    LARGE_INTEGER due;
+    due.QuadPart = -(LONGLONG)ctx->interval_us * 10LL;
+    HANDLE handles[2] = {ctx->stop_event, ctx->timer};
+    while (!zend_atomic_bool_load_ex(&ctx->stop)) {
+        DWORD res;
+        if (ctx->timer && SetWaitableTimer(ctx->timer, &due, 0, NULL, NULL, FALSE)) {
+            res = WaitForMultipleObjects(2, handles, FALSE, INFINITE);
+        } else {
+            res = WaitForSingleObject(ctx->stop_event, wait_ms);
+        }
+        if (res == WAIT_OBJECT_0 || zend_atomic_bool_load_ex(&ctx->stop)) {
+            break;
+        }
+        zend_atomic_bool_store_ex(&ctx->pending, true);
+        zend_atomic_bool_store_ex(ctx->vm_interrupt_ptr, true);
+    }
+    return 0;
+}
+#else
+static void *zt_sampler_thread_main(void *arg) {
+    zt_sampler_ctx_t *ctx = (zt_sampler_ctx_t *)arg;
+    pthread_mutex_lock(&ctx->mu);
+    while (!zend_atomic_bool_load_ex(&ctx->stop)) {
+#ifdef __APPLE__
+        struct timespec rel;
+        rel.tv_sec = (time_t)(ctx->interval_us / 1000000U);
+        rel.tv_nsec = (long)((ctx->interval_us % 1000000U) * 1000U);
+        pthread_cond_timedwait_relative_np(&ctx->cv, &ctx->mu, &rel);
+#else
+        struct timespec ts;
+        clock_gettime(ctx->has_cond_monotonic ? CLOCK_MONOTONIC : CLOCK_REALTIME, &ts);
+        uint64_t nsec = (uint64_t)ts.tv_nsec + (uint64_t)ctx->interval_us * 1000ULL;
+        ts.tv_sec += (time_t)(nsec / 1000000000ULL);
+        ts.tv_nsec = (long)(nsec % 1000000000ULL);
+        pthread_cond_timedwait(&ctx->cv, &ctx->mu, &ts);
+#endif
+        if (zend_atomic_bool_load_ex(&ctx->stop)) {
+            break;
+        }
+        zend_atomic_bool_store_ex(&ctx->pending, true);
+        zend_atomic_bool_store_ex(ctx->vm_interrupt_ptr, true);
+    }
+    pthread_mutex_unlock(&ctx->mu);
+    return NULL;
+}
+#endif
+
+static void zt_sampler_start(uint32_t interval_ms) {
+    if (interval_ms == 0 || ZTG(sampler) != NULL) {
+        return;
+    }
+    if (interval_ms > 1000U) {
+        interval_ms = 1000U;
+    }
+    zt_sampler_ctx_t *ctx = (zt_sampler_ctx_t *)calloc(1, sizeof(zt_sampler_ctx_t));
+    if (!ctx) {
+        return;
+    }
+    ctx->vm_interrupt_ptr = &EG(vm_interrupt);
+    zend_atomic_bool_store_ex(&ctx->stop, false);
+    zend_atomic_bool_store_ex(&ctx->pending, false);
+    ctx->interval_us = interval_ms * 1000U;
+    ctx->owner_pid = (long)getpid();
+    ZTG(sampler_last_ns) = ZTG(request_start_ns);
+    ZTG(sampler) = ctx;
+
+#ifdef PHP_WIN32
+    ctx->stop_event = CreateEvent(NULL, TRUE, FALSE, NULL);
+    if (!ctx->stop_event) {
+        ZTG(sampler) = NULL;
+        free(ctx);
+        return;
+    }
+#ifdef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+    ctx->timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+#endif
+    ctx->thread = CreateThread(NULL, 0, zt_sampler_thread_main, ctx, 0, NULL);
+    if (!ctx->thread) {
+        if (ctx->timer) {
+            CloseHandle(ctx->timer);
+        }
+        CloseHandle(ctx->stop_event);
+        ZTG(sampler) = NULL;
+        free(ctx);
+        return;
+    }
+#else
+    if (pthread_mutex_init(&ctx->mu, NULL) != 0) {
+        ZTG(sampler) = NULL;
+        free(ctx);
+        return;
+    }
+    pthread_condattr_t attr;
+    pthread_condattr_init(&attr);
+#if !defined(__APPLE__) && defined(CLOCK_MONOTONIC)
+    if (pthread_condattr_setclock(&attr, CLOCK_MONOTONIC) == 0) {
+        ctx->has_cond_monotonic = true;
+    }
+#endif
+    if (pthread_cond_init(&ctx->cv, &attr) != 0) {
+        pthread_condattr_destroy(&attr);
+        pthread_mutex_destroy(&ctx->mu);
+        ZTG(sampler) = NULL;
+        free(ctx);
+        return;
+    }
+    pthread_condattr_destroy(&attr);
+    if (pthread_create(&ctx->thread, NULL, zt_sampler_thread_main, ctx) != 0) {
+        pthread_cond_destroy(&ctx->cv);
+        pthread_mutex_destroy(&ctx->mu);
+        ZTG(sampler) = NULL;
+        free(ctx);
+        return;
+    }
+#endif
+}
+
+static void zt_sampler_stop(void) {
+    zt_sampler_ctx_t *ctx = ZTG(sampler);
+    if (!ctx) {
+        return;
+    }
+    ZTG(sampler) = NULL;
+    zend_atomic_bool_store_ex(&ctx->stop, true);
+    zend_atomic_bool_store_ex(&ctx->pending, false);
+
+    /* Never join a parent thread inside a pcntl_fork() child process. */
+    if ((long)getpid() != ctx->owner_pid) {
+        return;
+    }
+
+#ifdef PHP_WIN32
+    SetEvent(ctx->stop_event);
+    WaitForSingleObject(ctx->thread, INFINITE);
+    CloseHandle(ctx->thread);
+    if (ctx->timer) {
+        CloseHandle(ctx->timer);
+    }
+    CloseHandle(ctx->stop_event);
+#else
+    pthread_mutex_lock(&ctx->mu);
+    pthread_cond_signal(&ctx->cv);
+    pthread_mutex_unlock(&ctx->mu);
+    pthread_join(ctx->thread, NULL);
+    pthread_cond_destroy(&ctx->cv);
+    pthread_mutex_destroy(&ctx->mu);
+#endif
+    free(ctx);
+}
+
+static int zt_line_sample_cmp(const void *a, const void *b) {
+    const zt_line_sample_t *la = (const zt_line_sample_t *)a;
+    const zt_line_sample_t *lb = (const zt_line_sample_t *)b;
+    if (la->ns != lb->ns) {
+        return la->ns < lb->ns ? 1 : -1;
+    }
+    if (la->samples != lb->samples) {
+        return la->samples < lb->samples ? 1 : -1;
+    }
+    return la->line < lb->line ? -1 : (la->line > lb->line ? 1 : 0);
+}
+
 static bool zt_flush_profile(void) {
+    zt_sampler_stop();
     if (!ZTG(output_path) || ZTG(output_path)[0] == '\0') {
         return false;
     }
 
+    zt_explain_drain_conn(NULL);
+
     uint64_t end_ns = zt_now_ns();
     uint64_t end_cpu_ns = zt_thread_cpu_ns();
-    uint64_t wall_ns = (end_ns >= ZTG(request_start_ns)) ? (end_ns - ZTG(request_start_ns)) : 0;
-    uint64_t cpu_ns = (end_cpu_ns >= ZTG(request_start_cpu_ns)) ? (end_cpu_ns - ZTG(request_start_cpu_ns)) : 0;
+    uint64_t raw_wall_ns = (end_ns >= ZTG(request_start_ns)) ? (end_ns - ZTG(request_start_ns)) : 0;
+    uint64_t wall_ns = raw_wall_ns >= ZTG(explain_ns) ? (raw_wall_ns - ZTG(explain_ns)) : 0;
+    uint64_t raw_cpu_ns = (end_cpu_ns >= ZTG(request_start_cpu_ns)) ? (end_cpu_ns - ZTG(request_start_cpu_ns)) : 0;
+    uint64_t cpu_ns = raw_cpu_ns >= ZTG(explain_cpu_ns) ? (raw_cpu_ns - ZTG(explain_cpu_ns)) : 0;
 
     if (ZTG(min_wall_ns) > 0 && wall_ns < ZTG(min_wall_ns)) {
         return false;
@@ -5081,9 +5934,10 @@ static bool zt_flush_profile(void) {
     }
 
     size_t peak_mem;
+    size_t end_mem = 0;
     if (ZTG(programmatic)) {
-        size_t cur_mem = zend_memory_usage(0);
-        peak_mem = cur_mem > ZTG(session_peak_mem) ? cur_mem : ZTG(session_peak_mem);
+        end_mem = zend_memory_usage(0);
+        peak_mem = end_mem > ZTG(session_peak_mem) ? end_mem : ZTG(session_peak_mem);
     } else {
         peak_mem = zend_memory_peak_usage(0);
     }
@@ -5165,8 +6019,10 @@ static bool zt_flush_profile(void) {
     if (ZTG(redact_sql)) {
         fputs(",\"sql_redacted\":true", fp);
     }
-    fputs(",\"pdo_transactions\":true,\"db_transactions\":true", fp);
-    bool dtor_partial = ZTG(nodes_dropped) || ZTG(sql_dropped) || ZTG(http_dropped) || ZTG(redis_dropped) || ZTG(dtor_skipped);
+    if (!ZTG(sample_only)) {
+        fputs(",\"pdo_transactions\":true,\"db_transactions\":true", fp);
+    }
+    bool dtor_partial = ZTG(sample_only) || ZTG(nodes_dropped) || ZTG(sql_dropped) || ZTG(http_dropped) || ZTG(redis_dropped) || ZTG(dtor_skipped);
     if (ZTG(programmatic)) {
         uint32_t live_total = (ZTG(dtor_last_obj) ? 1U : 0U) + ZTG(dtor_cur_count)
             + (ZTG(dtor_first) ? zend_hash_num_elements(ZTG(dtor_first)) : 0);
@@ -5183,6 +6039,15 @@ static bool zt_flush_profile(void) {
             fputc('}', fp);
         }
         fputs("]}", fp);
+        zt_emit_worker_memory(fp, end_mem);
+    }
+    if (ZTG(sample_interval_ms) > 0) {
+        fprintf(fp, ",\"sampling\":{\"interval_ms\":%u,\"sample_only\":%s,\"samples\":%llu,\"dropped\":%llu}",
+            ZTG(sample_interval_ms),
+            ZTG(sample_only) ? "true" : "false",
+            (unsigned long long)ZTG(sampler_total_samples),
+            (unsigned long long)ZTG(sampler_dropped)
+        );
     }
     fprintf(fp, ",\"total_calls\":%llu", (unsigned long long)ZTG(total_calls));
     fprintf(fp, ",\"total_sql\":%u", ZTG(sql_count));
@@ -5293,6 +6158,9 @@ static bool zt_flush_profile(void) {
         if (!dtor_partial && ev->dtor_call) {
             fprintf(fp, ",\"dtor_call\":%u", ev->dtor_call);
         }
+        if (ev->plan_id >= 0) {
+            fprintf(fp, ",\"plan\":%d", ev->plan_id);
+        }
         fputc('}', fp);
     }
 
@@ -5373,6 +6241,49 @@ static bool zt_flush_profile(void) {
         fputc('}', fp);
     }
 
+    if (ZTG(sql_plan_count) > 0) {
+        fprintf(fp, "],\"sql_plans\":[");
+        for (uint32_t i = 0; i < ZTG(sql_plan_count); i++) {
+            zt_sql_plan_t *pl = &ZTG(sql_plans)[i];
+            if (i > 0) fputc(',', fp);
+            fprintf(fp, "{\"driver\":\"%s\"", pl->driver);
+            if (pl->json && pl->json_len > 0) {
+                fputs(",\"json\":", fp);
+                zt_json_write_escaped_len(fp, pl->json, pl->json_len);
+            }
+            if (pl->steps && pl->step_count > 0) {
+                fputs(",\"steps\":[", fp);
+                for (uint32_t j = 0; j < pl->step_count; j++) {
+                    if (j > 0) fputc(',', fp);
+                    fprintf(fp, "{\"id\":%d,\"parent\":%d,\"detail\":", pl->steps[j].id, pl->steps[j].parent);
+                    zt_json_write_escaped_len(fp, pl->steps[j].detail, pl->steps[j].detail_len);
+                    fputc('}', fp);
+                }
+                fputc(']', fp);
+            }
+            fputc('}', fp);
+        }
+    }
+
+    if (ZTG(line_sample_count) > 0 && ZTG(line_samples)) {
+        fprintf(fp, "],\"line_samples\":[");
+        if (ZTG(line_sample_count) > 1) {
+            qsort(ZTG(line_samples), ZTG(line_sample_count), sizeof(zt_line_sample_t), zt_line_sample_cmp);
+        }
+        uint32_t emit_lines = ZTG(line_sample_count) > ZT_LINE_SAMPLE_EMIT_TOP
+            ? ZT_LINE_SAMPLE_EMIT_TOP
+            : ZTG(line_sample_count);
+        for (uint32_t i = 0; i < emit_lines; i++) {
+            const zt_line_sample_t *ls = &ZTG(line_samples)[i];
+            if (i > 0) fputc(',', fp);
+            fputs("{\"file\":", fp);
+            zt_json_write_escaped_len(fp, ls->file, ls->file_len);
+            fprintf(fp, ",\"line\":%u,\"func\":", ls->line);
+            zt_json_write_escaped_len(fp, ls->func, ls->func_len);
+            fprintf(fp, ",\"samples\":%u,\"ns\":%llu}", ls->samples, (unsigned long long)ls->ns);
+        }
+    }
+
     fprintf(fp, "]}\n");
     bool write_ok = !ferror(fp);
     if (fclose(fp) != 0) {
@@ -5396,6 +6307,8 @@ static bool zt_flush_profile(void) {
 }
 
 static void zt_cleanup_session(void) {
+    zt_sampler_stop();
+    zt_free_line_samples();
     for (uint32_t i = 0; i < ZTG(func_count); i++) {
         free(ZTG(funcs)[i].name);
         free(ZTG(funcs)[i].file);
@@ -5511,6 +6424,20 @@ static void zt_cleanup_session(void) {
     ZTG(max_files) = 0;
     ZTG(nodes_dropped) = 0;
     ZTG(session_peak_mem) = 0;
+    zt_free_obj_snap(&ZTG(worker_start_objs), &ZTG(worker_start_obj_count));
+    ZTG(worker_start_mem) = 0;
+    ZTG(worker_start_gc_roots) = 0;
+    ZTG(worker_start_gc_runs) = 0;
+    ZTG(worker_start_obj_live) = 0;
+    ZTG(worker_start_obj_truncated) = false;
+    ZTG(sample_interval_ms) = 0;
+    ZTG(in_sampler) = false;
+    ZTG(sampler_last_ns) = 0;
+    zt_explain_free_plans();
+    zt_explain_free_pending();
+    ZTG(explain_ns) = 0;
+    ZTG(explain_cpu_ns) = 0;
+    ZTG(in_explain) = false;
     if (ZTG(programmatic)) {
         zt_dtor_promote_survivors();
     }
@@ -5729,7 +6656,63 @@ static bool zt_start_session(
         ZTG(redact_sql) = ZTG(ini_redact_sql) || (env_redact && strcmp(env_redact, "1") == 0);
     }
     ZTG(session_peak_mem) = zend_memory_usage(0);
+    ZTG(sample_interval_ms) = 0;
+    ZTG(sample_only) = false;
+    {
+        zend_long ms = ZTG(ini_sample_interval_ms);
+        bool so = ZTG(ini_sample_only);
+        if (!has_ini_scope) {
+            const char *env_ms = getenv("ZENDTOP_SAMPLE_MS");
+            if (env_ms && env_ms[0] != '\0') {
+                long parsed = strtol(env_ms, NULL, 10);
+                if (parsed > 0) {
+                    ms = (zend_long)parsed;
+                }
+            }
+            const char *env_so = getenv("ZENDTOP_SAMPLE_ONLY");
+            if (env_so && strcmp(env_so, "1") == 0) {
+                so = true;
+            }
+        }
+        if (so && ms <= 0) {
+            ms = 2;
+        }
+        if (ms > 0) {
+            ZTG(sample_interval_ms) = ms > 1000 ? 1000U : (uint32_t)ms;
+            ZTG(sample_only) = so;
+        }
+    }
+    ZTG(explain_ns) = 0;
+    ZTG(explain_cpu_ns) = 0;
+    ZTG(in_explain) = false;
+    {
+        bool exp = ZTG(ini_explain);
+        if (!exp && !has_ini_scope) {
+            const char *env_exp = getenv("ZENDTOP_EXPLAIN");
+            if (env_exp && strcmp(env_exp, "1") == 0) {
+                exp = true;
+            }
+        }
+        ZTG(explain_enabled) = exp && !ZTG(sample_only);
+    }
+    if (programmatic) {
+        zend_gc_status gcs;
+        zend_gc_get_status(&gcs);
+        ZTG(worker_start_mem) = ZTG(session_peak_mem);
+        ZTG(worker_start_gc_roots) = gcs.num_roots;
+        ZTG(worker_start_gc_runs) = gcs.runs;
+        zt_free_obj_snap(&ZTG(worker_start_objs), &ZTG(worker_start_obj_count));
+        zt_snapshot_live_objects(
+            &ZTG(worker_start_objs),
+            &ZTG(worker_start_obj_count),
+            &ZTG(worker_start_obj_live),
+            &ZTG(worker_start_obj_truncated)
+        );
+    }
     ZTG(active) = true;
+    if (ZTG(sample_interval_ms) > 0) {
+        zt_sampler_start(ZTG(sample_interval_ms));
+    }
     return true;
 }
 
@@ -5853,6 +6836,9 @@ PHP_INI_BEGIN()
     STD_PHP_INI_ENTRY("zendtop.max_files", "0", PHP_INI_SYSTEM, OnUpdateLongGEZero, ini_max_files, zend_zendtop_globals, zendtop_globals)
     STD_PHP_INI_ENTRY("zendtop.worker", "0", PHP_INI_SYSTEM, OnUpdateBool, ini_worker, zend_zendtop_globals, zendtop_globals)
     STD_PHP_INI_ENTRY("zendtop.redact_sql", "0", PHP_INI_SYSTEM, OnUpdateBool, ini_redact_sql, zend_zendtop_globals, zendtop_globals)
+    STD_PHP_INI_ENTRY("zendtop.sample_interval_ms", "0", PHP_INI_SYSTEM, OnUpdateLongGEZero, ini_sample_interval_ms, zend_zendtop_globals, zendtop_globals)
+    STD_PHP_INI_ENTRY("zendtop.sample_only", "0", PHP_INI_SYSTEM, OnUpdateBool, ini_sample_only, zend_zendtop_globals, zendtop_globals)
+    STD_PHP_INI_ENTRY("zendtop.explain", "0", PHP_INI_SYSTEM, OnUpdateBool, ini_explain, zend_zendtop_globals, zendtop_globals)
 PHP_INI_END()
 
 static bool zt_consttime_eq(const char *a, size_t a_len, const char *b, size_t b_len) {
@@ -5951,19 +6937,26 @@ static PHP_MINIT_FUNCTION(zendtop) {
     zt_qpc_scale = 1000000000.0 / (double)zt_qpc_freq.QuadPart;
 #endif
     REGISTER_INI_ENTRIES();
-    zend_observer_fcall_register(zendtop_fcall_init);
-    zend_observer_fiber_switch_register(zendtop_fiber_switch);
-    zend_observer_fiber_destroy_register(zendtop_fiber_destroy);
+    if (!ZTG(ini_sample_only)) {
+        zend_observer_fcall_register(zendtop_fcall_init);
+        zend_observer_fiber_switch_register(zendtop_fiber_switch);
+        zend_observer_fiber_destroy_register(zendtop_fiber_destroy);
+    }
     orig_gc_collect_cycles = gc_collect_cycles;
     gc_collect_cycles = zt_gc_collect_cycles;
     orig_zend_compile_file = zend_compile_file;
     zend_compile_file = zt_compile_file;
+    orig_zend_interrupt_function = zend_interrupt_function;
+    zend_interrupt_function = zt_interrupt_function;
     return SUCCESS;
 }
 
 static PHP_MSHUTDOWN_FUNCTION(zendtop) {
     (void)type;
     (void)module_number;
+    if (zend_interrupt_function == zt_interrupt_function) {
+        zend_interrupt_function = orig_zend_interrupt_function;
+    }
     if (gc_collect_cycles == zt_gc_collect_cycles) {
         gc_collect_cycles = orig_gc_collect_cycles;
     }
@@ -5999,6 +6992,57 @@ static PHP_RINIT_FUNCTION(zendtop) {
     ZTG(redis_cap) = 0;
     ZTG(total_redis_ns) = 0;
     ZTG(redis_dropped) = 0;
+    ZTG(worker_start_mem) = 0;
+    ZTG(worker_start_gc_roots) = 0;
+    ZTG(worker_start_gc_runs) = 0;
+    ZTG(worker_start_objs) = NULL;
+    ZTG(worker_start_obj_count) = 0;
+    ZTG(worker_start_obj_live) = 0;
+    ZTG(worker_start_obj_truncated) = false;
+    ZTG(sample_only) = ZTG(ini_sample_only);
+    if (!ZTG(sample_only) && !has_ini_scope) {
+        const char *env_so = getenv("ZENDTOP_SAMPLE_ONLY");
+        if (env_so && strcmp(env_so, "1") == 0) {
+            ZTG(sample_only) = true;
+        }
+    }
+    ZTG(sample_interval_ms) = 0;
+    ZTG(in_sampler) = false;
+    ZTG(sampler) = NULL;
+    ZTG(sampler_last_ns) = 0;
+    ZTG(sampler_total_samples) = 0;
+    ZTG(sampler_dropped) = 0;
+    ZTG(line_samples) = NULL;
+    ZTG(line_sample_count) = 0;
+    ZTG(line_sample_ht) = NULL;
+    ZTG(explain_enabled) = false;
+    ZTG(in_explain) = false;
+    ZTG(explain_ns) = 0;
+    ZTG(explain_cpu_ns) = 0;
+    ZTG(sql_plans) = NULL;
+    ZTG(sql_plan_count) = 0;
+    ZTG(sql_plan_cap) = 0;
+    ZTG(pending_explains) = NULL;
+    ZTG(pending_explain_count) = 0;
+    ZTG(pending_explain_cap) = 0;
+    ZTG(stmt_conns) = NULL;
+    ZTG(stmt_conn_count) = 0;
+    ZTG(stmt_conn_cap) = 0;
+    ZTG(stmt_conn_cursor) = 0;
+    ZTG(stmt_binds) = NULL;
+    ZTG(stmt_bind_count) = 0;
+    ZTG(stmt_bind_cap) = 0;
+    ZTG(stmt_bind_cursor) = 0;
+    {
+        bool exp = ZTG(ini_explain);
+        if (!exp && !has_ini_scope) {
+            const char *env_exp = getenv("ZENDTOP_EXPLAIN");
+            if (env_exp && strcmp(env_exp, "1") == 0) {
+                exp = true;
+            }
+        }
+        ZTG(explain_enabled) = exp && !ZTG(sample_only);
+    }
     bool worker_mode = ZTG(ini_worker);
     if (!worker_mode && !has_ini_scope) {
         const char *env_worker = getenv("ZENDTOP_WORKER");
@@ -6071,6 +7115,14 @@ static PHP_RSHUTDOWN_FUNCTION(zendtop) {
     ZTG(dtor_calls) = NULL;
     ZTG(dtor_cur_count) = 0;
     ZTG(dtor_cur_used) = 0;
+    zt_free_obj_snap(&ZTG(worker_start_objs), &ZTG(worker_start_obj_count));
+    zt_sampler_stop();
+    zt_free_line_samples();
+    zt_explain_free_plans();
+    zt_explain_free_pending();
+    zt_explain_free_request_maps();
+    ZTG(explain_enabled) = false;
+    ZTG(in_explain) = false;
     zt_free_extra_internals();
     ZTG(worker_armed) = false;
     ZTG(observe_all_internals) = false;

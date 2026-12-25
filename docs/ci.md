@@ -1,8 +1,23 @@
 # CI/CD performance gates
 
-`zendtop check` exits `0` when every budget passes, `1` when a profile breaks a budget, regresses against a baseline, or lacks required capture data (dropped events or sampled worker memory), and `2` on invalid flags, missing rules, or an empty/unreadable profile. It works on GitHub Actions, GitLab CI, Gitea Actions, Jenkins and self-hosted runners.
+`zendtop check` tests a profile against limits you choose. To block a merge when a limit fails, make the job a required check in your repository.
 
-SQL query count, suspected N+1 count, and outgoing HTTP call count are repeatable on fixed test inputs. Peak Zend heap memory can vary across PHP versions, loaded extensions, and runner environments; worker mode (`zendtop.worker=1`) samples peak memory at call boundaries, so `--max-mem` and `--max-mem-delta` fail on sampled worker captures instead of passing on incomplete data. Prefer query/HTTP counts over tight wall-time caps on noisy shared VMs.
+For example, run a checkout test with a budget of 30 queries. Here are the first lines of a failed check on the orders demo.
+
+```text
+zendtop check [FAIL] - demo_slow.php
+  [FAIL] SQL N+1            2                            (limit 0)
+  [FAIL] SQL queries        607                          (limit <= 30)
+  [PASS] Peak memory        8.02 MB                      (limit <= 64.00 MB)
+```
+
+| Exit status | Meaning |
+| --- | --- |
+| `0` | Every rule passed. |
+| `1` | A rule failed or the capture lacked data needed to check it. |
+| `2` | Check the command, rules, configuration and input files. |
+
+Use fixed inputs. Query and HTTP counts are usually more repeatable than timings on a shared runner. Worker mode samples peak memory at call boundaries, so `--max-mem` and `--max-mem-delta` fail on sampled worker profiles.
 
 ## Budgets and flags
 
@@ -22,6 +37,7 @@ zendtop check main.ztp pr.ztp --no-new-n1 --max-sql-delta=0 --max-http-delta=0 -
 Available flags:
 
 - `--no-n1`: fail if the profile has any suspected SQL N+1 pattern (5+ parameterized or varying queries from one callsite within one process; bound values on prepared statements are not inspected)
+- `--no-full-scans`: fail if any captured SQL query plan shows an actionable full table scan or subquery scan (fails as `incomplete` if the profile has `SELECT` queries without plan data or ran with `--sample-only` / `--no-explain`)
 - `--no-http-loops`: fail if the profile has any repeated outgoing HTTP loop (3+ calls from one callsite within one process)
 - `--max-sql=N`, `--max-http=N`: hard query / HTTP call caps (fail as `incomplete` if call nodes were dropped)
 - `--max-mem=64M`, `--max-wall=200ms`: hard peak memory (`B`, `K`, `M`, `G`) or wall-time (`ns`, `us`, `ms`, `s`) caps
@@ -33,7 +49,7 @@ Passing two profile files requires at least one baseline flag, and you can combi
 
 ## Zero-flag config (`zendtop.json`)
 
-Run `zendtop check pr.ztp`, pick your checks and press F, then Enter to save them. Pass two profiles to save comparison rules. `"check"`, `"compare"`, and multi-project `"apps"` watch folders can share one `zendtop.json` in the project root.
+Run `zendtop check pr.ztp`, pick your checks and press F, then Enter to save them. Pass two profiles to save comparison rules. `"check"`, `"compare"`, and `"apps"` (for multi-project `zendtop watch`) live in `zendtop.json` in the project root.
 
 ![Interactive zendtop check saving zendtop.json and inline launcher menu](../demo/screen-7-check.png)
 
@@ -41,6 +57,7 @@ Run `zendtop check pr.ztp`, pick your checks and press F, then Enter to save the
 {
   "check": {
     "no_n1": true,
+    "no_full_scans": true,
     "no_http_loops": true,
     "max_sql": 30,
     "max_mem": "64M"
@@ -76,7 +93,7 @@ jobs:
   perf:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: shivammathur/setup-php@v2
         with:
           php-version: '8.4'
@@ -84,7 +101,7 @@ jobs:
       - run: composer install --no-interaction --no-progress
       - run: vendor/bin/zendtop run -o pr.ztp --html=flamegraph.html vendor/bin/phpunit tests/Feature/OrdersTest.php
       - run: vendor/bin/zendtop check pr.ztp --markdown >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: zendtop-flamegraph
@@ -121,7 +138,7 @@ jobs:
   perf:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: composer install --no-interaction --no-progress
       - run: vendor/bin/zendtop run -o pr.ztp vendor/bin/phpunit tests/Feature/OrdersTest.php
       - run: vendor/bin/zendtop check pr.ztp

@@ -33,16 +33,25 @@ final class WatchApp
     public ?Profile $baselineProfile = null;
     public ?string $appFilter = null;
     public ?string $flashMessage = null;
+    public ?string $webUiUrl = null;
+
+    /** @var (callable(): ?string)|null */
+    private $onWebAction;
 
     private readonly string $targetLabel;
 
-    /** @param string|array<int|string, string> $watchDir */
+    /**
+     * @param string|array<int|string, string> $watchDir
+     * @param (callable(): ?string)|null $onWebAction
+     */
     public function __construct(
         private readonly TerminalDriver $driver,
         string|array $watchDir,
         private readonly string $modeTitle,
         string $targetLabel,
         private readonly string $emptyHint,
+        ?callable $onWebAction = null,
+        ?string $webUiUrl = null,
     ) {
         if (\is_string($watchDir)) {
             $this->watchDirs = [['dir' => $watchDir, 'app' => '']];
@@ -57,6 +66,8 @@ final class WatchApp
             $this->watchDirs = $dirs;
         }
         $this->targetLabel = Format::sanitizeText($targetLabel);
+        $this->onWebAction = $onWebAction;
+        $this->webUiUrl = $webUiUrl;
     }
 
     public function run(): void
@@ -309,6 +320,20 @@ final class WatchApp
             } elseif (isset($visible[$this->cursor])) {
                 return 'diff';
             }
+        } elseif ('w' === $key) {
+            if (null !== $this->onWebAction) {
+                try {
+                    $url = ($this->onWebAction)();
+                    if (\is_string($url) && '' !== $url) {
+                        $this->webUiUrl = $url;
+                        $this->flashMessage = 'Web UI: '.$url.' (read-only loopback)';
+                    }
+                } catch (\Throwable $e) {
+                    $this->flashMessage = 'Web UI error: '.$e->getMessage();
+                }
+            } elseif (null !== $this->webUiUrl) {
+                $this->flashMessage = 'Web UI: '.$this->webUiUrl;
+            }
         } elseif ('c' === $key) {
             $this->profiles = [];
             $this->seqByPath = [];
@@ -401,7 +426,13 @@ final class WatchApp
 
         $count = \count($this->profiles);
         $leftLen = Ansi::visibleLen($left);
-        $right = Ansi::style(Theme::MUTED, $bg).sprintf('%d captured · PHP %s ', $count, PHP_VERSION);
+        $webPart = null !== $this->webUiUrl
+            ? 'web :'.(parse_url($this->webUiUrl, \PHP_URL_PORT) ?: '').' · '
+            : '';
+        $right = Ansi::style(Theme::MUTED, $bg).sprintf('%s%d captured · PHP %s ', $webPart, $count, PHP_VERSION);
+        if ($leftLen + Ansi::visibleLen($right) + 1 > $cols) {
+            $right = Ansi::style(Theme::MUTED, $bg).sprintf('%s%d reqs ', $webPart, $count);
+        }
         if ($leftLen + Ansi::visibleLen($right) + 1 > $cols) {
             $right = Ansi::style(Theme::MUTED, $bg).sprintf('%d reqs ', $count);
         }
@@ -571,6 +602,8 @@ final class WatchApp
                     $issueCell = Ansi::style(Theme::RED, $rowBg, true).Ansi::pad(sprintf(($p->httpLoops > 0 || $p->redisLoops > 0) ? 'Loop(%d)' : 'N+1(%d)', $loops), $issW);
                 } elseif ($p->txHttpCount > 0) {
                     $issueCell = Ansi::style(Theme::RED, $rowBg, true).Ansi::pad('TX('.$p->txHttpCount.')', $issW);
+                } elseif ($p->sqlPlanIssues > 0) {
+                    $issueCell = Ansi::style(Theme::AMBER, $rowBg, true).Ansi::pad('Plan('.$p->sqlPlanIssues.')', $issW);
                 } elseif ($p->hasSessionFinding) {
                     $issueCell = Ansi::style(Theme::AMBER, $rowBg, true).Ansi::pad('SESS', $issW);
                 } elseif ($p->gcNs >= 5_000_000) {
@@ -663,6 +696,9 @@ final class WatchApp
         ];
         if ([] !== $this->distinctApps()) {
             $items[] = ['a', null !== $this->appFilter ? 'app: '.$this->appFilter : 'app'];
+        }
+        if (null !== $this->onWebAction || null !== $this->webUiUrl) {
+            $items[] = ['w', 'web'];
         }
         $items[] = ['c', 'clear'];
         $items[] = ['q', 'quit'];

@@ -19,5 +19,11 @@
         <testsuite name="Tui">
             <directory>tests/Tui</directory>
         </testsuite>
+        <testsuite name="Web">
+            <directory>tests/Web</directory>
+        </testsuite>
+        <testsuite name="Traps">
+            <directory>tests/Traps</directory>
+        </testsuite>
     </testsuites>
 </phpunit>

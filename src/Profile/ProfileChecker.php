@@ -15,6 +15,7 @@ final class ProfileChecker
      * @param array{
      *     no_n1?: bool,
      *     no_http_loops?: bool,
+     *     no_full_scans?: bool,
      *     max_sql?: int,
      *     max_http?: int,
      *     max_mem_bytes?: int,
@@ -64,6 +65,18 @@ final class ProfileChecker
                     $side,
                 );
             }
+            if ($profile->sampleOnly && (
+                !empty($rules['no_n1']) || !empty($rules['no_new_n1'])
+                || !empty($rules['no_http_loops']) || !empty($rules['no_new_http_loops'])
+                || !empty($rules['no_full_scans'])
+                || isset($rules['max_sql']) || isset($rules['max_sql_delta'])
+                || isset($rules['max_http']) || isset($rules['max_http_delta'])
+            )) {
+                $notes[] = sprintf(
+                    'Sample-only capture on %s profile does not trace SQL, HTTP, or Redis calls; run without --sample-only for I/O checks.',
+                    $side,
+                );
+            }
         }
 
         foreach (['no_n1' => 'no_new_n1', 'no_http_loops' => 'no_new_http_loops'] as $absolute => $delta) {
@@ -102,17 +115,46 @@ final class ProfileChecker
             }
         }
 
-        // A dropped node can skip the driver hook entirely, even if no event drops were counted.
-        $missingNodes = $target->nodesDropped > 0;
+        // A dropped node or sample-only mode skips driver hooks, even if no event drops were counted.
+        $missingIo = $target->nodesDropped > 0 || $target->sampleOnly;
         $targetSql = $target->totalSql + $target->sqlDropped;
         $targetHttp = $target->totalHttp + $target->httpDropped;
+
+        if (!empty($rules['no_full_scans'])) {
+            $scanGroups = [];
+            $hasExplainableSelect = false;
+            foreach ($target->sqlGroups() as $g) {
+                if (1 === preg_match('/^\s*(?:SELECT|WITH)\b/i', $g->normalizedSql)) {
+                    $hasExplainableSelect = true;
+                }
+                if ($g->hasActionablePlan() && null !== $g->plan && ($g->plan->hasFullScan() || $g->plan->hasSubqueryProblem())) {
+                    $scanGroups[] = $g;
+                }
+            }
+            $scanPartial = $missingIo || ($hasExplainableSelect && [] === $target->sqlPlans);
+            $checks[] = [
+                'name' => 'SQL full scans',
+                'passed' => !$scanPartial && [] === $scanGroups,
+                'actual' => $scanPartial ? 'incomplete' : (0 === \count($scanGroups) ? '0' : (string) \count($scanGroups)),
+                'limit' => '0',
+            ];
+            foreach (\array_slice($scanGroups, 0, 5) as $g) {
+                $offenders[] = sprintf(
+                    '[%s] %s at %s: %s',
+                    $g->plan?->primaryBadge() ?? 'SCAN',
+                    $g->plan?->headline() ?? 'full table scan',
+                    $g->tableLocation(),
+                    Format::truncate($g->normalizedSql, 80),
+                );
+            }
+        }
 
         if (isset($rules['max_sql'])) {
             $ok = $targetSql <= $rules['max_sql'];
             $checks[] = [
                 'name' => 'SQL queries',
-                'passed' => !$missingNodes && $ok,
-                'actual' => $missingNodes ? 'incomplete' : Format::count($targetSql),
+                'passed' => !$missingIo && $ok,
+                'actual' => $missingIo ? 'incomplete' : Format::count($targetSql),
                 'limit' => '<= '.Format::count($rules['max_sql']),
             ];
         }
@@ -121,8 +163,8 @@ final class ProfileChecker
             $ok = $targetHttp <= $rules['max_http'];
             $checks[] = [
                 'name' => 'HTTP calls',
-                'passed' => !$missingNodes && $ok,
-                'actual' => $missingNodes ? 'incomplete' : Format::count($targetHttp),
+                'passed' => !$missingIo && $ok,
+                'actual' => $missingIo ? 'incomplete' : Format::count($targetHttp),
                 'limit' => '<= '.Format::count($rules['max_http']),
             ];
         }
@@ -172,7 +214,7 @@ final class ProfileChecker
                     $rules['max_sql_delta'],
                     static fn (int $v): string => Format::count($v),
                     static fn (int $d): string => ($d > 0 ? '+' : '').Format::count($d),
-                    $missingNodes || $baseline->nodesDropped > 0,
+                    $missingIo || $baseline->nodesDropped > 0 || $baseline->sampleOnly,
                 );
             }
 
@@ -184,7 +226,7 @@ final class ProfileChecker
                     $rules['max_http_delta'],
                     static fn (int $v): string => Format::count($v),
                     static fn (int $d): string => ($d > 0 ? '+' : '').Format::count($d),
-                    $missingNodes || $baseline->nodesDropped > 0,
+                    $missingIo || $baseline->nodesDropped > 0 || $baseline->sampleOnly,
                 );
             }
 
@@ -310,12 +352,19 @@ final class ProfileChecker
     public static function parseNonNegativeInt(string $raw): ?int
     {
         $raw = trim($raw);
-        if (1 !== preg_match('/^\d+$/', $raw)) {
+        if (1 !== preg_match('/^\d+$/D', $raw)) {
             return null;
         }
-        $val = filter_var($raw, \FILTER_VALIDATE_INT);
+        $trimmed = ltrim($raw, '0');
+        if ('' === $trimmed) {
+            return 0;
+        }
+        $max = (string) \PHP_INT_MAX;
+        if (\strlen($trimmed) > \strlen($max) || (\strlen($trimmed) === \strlen($max) && strcmp($trimmed, $max) > 0)) {
+            return null;
+        }
 
-        return false !== $val && $val >= 0 ? $val : null;
+        return (int) $trimmed;
     }
 
     public static function parseBytes(string $raw): ?int
@@ -440,7 +489,8 @@ final class ProfileChecker
     {
         $events = $sql ? $p->sqlEvents : $p->httpEvents;
 
-        return $p->nodesDropped > 0
+        return $p->sampleOnly
+            || $p->nodesDropped > 0
             || ($sql ? $p->sqlDropped : $p->httpDropped) > 0
             || ($sql ? $p->totalSql : $p->totalHttp) !== \count($events)
             || ($p->processes > 1 && \in_array(null, array_column($events, 'process'), true));

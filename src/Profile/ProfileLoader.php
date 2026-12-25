@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace ZendTop\Profile;
 
 use ZendTop\Format;
+use ZendTop\Sql\SqlPlan;
+use ZendTop\Sql\SqlPlanAnalyzer;
 
 final class ProfileLoader
 {
@@ -136,7 +138,22 @@ final class ProfileLoader
                 nodeId: isset($s['node']) ? (int) $s['node'] : -1,
                 process: isset($s['process']) ? (int) $s['process'] : ($processes > 1 ? null : 0),
                 dtorCall: isset($s['dtor_call']) ? max(0, (int) $s['dtor_call']) : 0,
+                planId: isset($s['plan']) && \is_int($s['plan']) && $s['plan'] >= 0 ? $s['plan'] : null,
             );
+        }
+
+        /** @var array<int, SqlPlan> $sqlPlans */
+        $sqlPlans = [];
+        if (\is_array($data['sql_plans'] ?? null)) {
+            foreach ($data['sql_plans'] as $idx => $rawPlan) {
+                if (!\is_int($idx) || !\is_array($rawPlan)) {
+                    continue;
+                }
+                $parsed = SqlPlanAnalyzer::parse($rawPlan);
+                if (null !== $parsed) {
+                    $sqlPlans[$idx] = $parsed;
+                }
+            }
         }
 
         $httpEvents = [];
@@ -184,7 +201,7 @@ final class ProfileLoader
                 $mode = 'direct';
             }
             $redisEvents[] = new RedisEvent(
-                cmd: $sanitize((string) ($r['cmd'] ?? 'RAW')),
+                cmd: self::redisCommand($r['cmd'] ?? '', 'RAW'),
                 mode: $mode,
                 cmds: max(0, (int) ($r['cmds'] ?? 1)),
                 keys: max(0, (int) ($r['keys'] ?? 0)),
@@ -194,7 +211,7 @@ final class ProfileLoader
                 file: $sanitize((string) ($r['file'] ?? '')),
                 line: (int) ($r['line'] ?? 0),
                 startNs: isset($r['start_ns']) ? (int) $r['start_ns'] : null,
-                ops: $sanitize((string) ($r['ops'] ?? '')),
+                ops: self::redisCommand($r['ops'] ?? '', ''),
                 discarded: (bool) ($r['discarded'] ?? false),
                 failed: (bool) ($r['failed'] ?? false),
                 txDriver: $sanitize((string) ($r['tx_driver'] ?? '')),
@@ -234,6 +251,132 @@ final class ProfileLoader
                     );
                 }
             }
+        }
+
+        $workerStartMem = null;
+        $workerEndMem = null;
+        $workerRetained = null;
+        $workerGcRootsDelta = null;
+        $workerLiveObjectsDelta = null;
+        $workerObjectsTruncated = false;
+        $workerGrownClasses = [];
+        $workerPid = null;
+        $workerLiveObjectsStart = null;
+        $workerLiveObjectsEnd = null;
+        $workerGcRunsStart = null;
+        $workerGcRunsEnd = null;
+        $workerStartGcRoots = null;
+        $workerEndGcRoots = null;
+        /** @var array<string, int> $workerTopClasses */
+        $workerTopClasses = [];
+        if (\is_array($meta['worker_memory'] ?? null)) {
+            $wm = $meta['worker_memory'];
+            if (isset($wm['pid']) && \is_int($wm['pid']) && $wm['pid'] > 0) {
+                $workerPid = $wm['pid'];
+            }
+            if (isset($wm['start_bytes']) && \is_int($wm['start_bytes'])) {
+                $workerStartMem = max(0, $wm['start_bytes']);
+            }
+            if (isset($wm['end_bytes']) && \is_int($wm['end_bytes'])) {
+                $workerEndMem = max(0, $wm['end_bytes']);
+            }
+            if (isset($wm['retained_bytes']) && \is_int($wm['retained_bytes'])) {
+                $workerRetained = $wm['retained_bytes'];
+            }
+            if (isset($wm['gc_roots_delta']) && \is_int($wm['gc_roots_delta'])) {
+                $workerGcRootsDelta = $wm['gc_roots_delta'];
+            }
+            if (isset($wm['start_gc_roots']) && \is_int($wm['start_gc_roots'])) {
+                $workerStartGcRoots = max(0, $wm['start_gc_roots']);
+            }
+            if (isset($wm['end_gc_roots']) && \is_int($wm['end_gc_roots'])) {
+                $workerEndGcRoots = max(0, $wm['end_gc_roots']);
+            }
+            if (isset($wm['live_objects_start']) && \is_int($wm['live_objects_start'])) {
+                $workerLiveObjectsStart = max(0, $wm['live_objects_start']);
+            }
+            if (isset($wm['live_objects_end']) && \is_int($wm['live_objects_end'])) {
+                $workerLiveObjectsEnd = max(0, $wm['live_objects_end']);
+            }
+            if (isset($wm['live_objects_delta']) && \is_int($wm['live_objects_delta'])) {
+                $workerLiveObjectsDelta = $wm['live_objects_delta'];
+            }
+            if (isset($wm['gc_runs_start']) && \is_int($wm['gc_runs_start'])) {
+                $workerGcRunsStart = max(0, $wm['gc_runs_start']);
+            }
+            if (isset($wm['gc_runs_end']) && \is_int($wm['gc_runs_end'])) {
+                $workerGcRunsEnd = max(0, $wm['gc_runs_end']);
+            }
+            $workerObjectsTruncated = (bool) ($wm['objects_truncated'] ?? false);
+            if (\is_array($wm['grown_classes'] ?? null)) {
+                foreach (\array_slice($wm['grown_classes'], 0, 16) as $gc) {
+                    if (!\is_array($gc) || !\is_string($gc['class'] ?? null)) {
+                        continue;
+                    }
+                    $delta = (int) ($gc['delta'] ?? 0);
+                    $live = (int) ($gc['live'] ?? 0);
+                    if ($delta <= 0) {
+                        continue;
+                    }
+                    $cleanCls = Format::cleanFuncName(Format::sanitizeText($gc['class']));
+                    $workerGrownClasses[] = [
+                        'class' => $cleanCls,
+                        'delta' => $delta,
+                        'live' => max(0, $live),
+                    ];
+                    $workerTopClasses[$cleanCls] = max($workerTopClasses[$cleanCls] ?? 0, max(0, $live));
+                }
+            }
+            if (\is_array($wm['top_classes'] ?? null)) {
+                foreach (\array_slice($wm['top_classes'], 0, 16) as $tc) {
+                    if (!\is_array($tc) || !\is_string($tc['class'] ?? null)) {
+                        continue;
+                    }
+                    $live = (int) ($tc['live'] ?? 0);
+                    if ($live <= 0) {
+                        continue;
+                    }
+                    $cleanCls = Format::cleanFuncName(Format::sanitizeText($tc['class']));
+                    $workerTopClasses[$cleanCls] = max($workerTopClasses[$cleanCls] ?? 0, $live);
+                }
+            }
+        }
+
+        $sampleIntervalMs = 0;
+        $sampleOnly = false;
+        $sampleCount = 0;
+        $sampleDropped = 0;
+        if (\is_array($meta['sampling'] ?? null)) {
+            $sm = $meta['sampling'];
+            $sampleIntervalMs = max(0, (int) ($sm['interval_ms'] ?? 0));
+            $sampleOnly = (bool) ($sm['sample_only'] ?? false);
+            $sampleCount = max(0, (int) ($sm['samples'] ?? 0));
+            $sampleDropped = max(0, (int) ($sm['dropped'] ?? 0));
+        }
+
+        /** @var list<array{file: string, line: int, func: string, samples: int, ns: int}> $lineSamples */
+        $lineSamples = [];
+        if (\is_array($data['line_samples'] ?? null)) {
+            foreach (\array_slice($data['line_samples'], 0, 256) as $ls) {
+                if (!\is_array($ls)) {
+                    continue;
+                }
+                $lFile = Format::sanitizeText((string) ($ls['file'] ?? ''));
+                $lLine = max(0, (int) ($ls['line'] ?? 0));
+                $lSamples = max(0, (int) ($ls['samples'] ?? 0));
+                $lNs = max(0, (int) ($ls['ns'] ?? 0));
+                if ('' === $lFile || $lSamples <= 0) {
+                    continue;
+                }
+                $lineSamples[] = [
+                    'file' => $lFile,
+                    'line' => $lLine,
+                    'func' => Format::cleanFuncName(Format::sanitizeText((string) ($ls['func'] ?? '{main}'))),
+                    'samples' => $lSamples,
+                    'ns' => $lNs,
+                ];
+            }
+            usort($lineSamples, static fn (array $a, array $b): int => ($b['ns'] <=> $a['ns']) ?: ($b['samples'] <=> $a['samples']) ?: ($a['line'] <=> $b['line']));
         }
 
         $extraInternals = [];
@@ -302,13 +445,45 @@ final class ProfileLoader
             redisDropped: (int) ($meta['redis_dropped'] ?? 0),
             redisEvents: $redisEvents,
             redisTracked: $redisTracked,
+            workerStartMemBytes: $workerStartMem,
+            workerEndMemBytes: $workerEndMem,
+            workerRetainedBytes: $workerRetained,
+            workerGcRootsDelta: $workerGcRootsDelta,
+            workerLiveObjectsDelta: $workerLiveObjectsDelta,
+            workerObjectsTruncated: $workerObjectsTruncated,
+            workerGrownClasses: $workerGrownClasses,
+            workerPid: $workerPid,
+            workerLiveObjectsStart: $workerLiveObjectsStart,
+            workerLiveObjectsEnd: $workerLiveObjectsEnd,
+            workerGcRunsStart: $workerGcRunsStart,
+            workerGcRunsEnd: $workerGcRunsEnd,
+            workerTopClasses: $workerTopClasses,
+            workerStartGcRoots: $workerStartGcRoots,
+            workerEndGcRoots: $workerEndGcRoots,
+            sampleIntervalMs: $sampleIntervalMs,
+            sampleOnly: $sampleOnly,
+            sampleCount: $sampleCount,
+            sampleDropped: $sampleDropped,
+            lineSamples: $lineSamples,
+            sqlPlans: $sqlPlans,
         );
+    }
+
+    // Only the command token is recorded by the extension, never its arguments.
+    private static function redisCommand(mixed $value, string $fallback): string
+    {
+        return \is_string($value) && preg_match('/^[A-Za-z0-9_-]{1,27}\z/', $value) ? $value : $fallback;
     }
 
     private static function requestPath(string $uri): string
     {
         // Older captures included the full request URI.
-        return trim(Format::sanitizeText(substr($uri, 0, strcspn($uri, '?#'))));
+        $path = trim(Format::sanitizeText(substr($uri, 0, strcspn($uri, '?#'))));
+        if (preg_match('~^(?:https?:)?//~i', $path)) {
+            return parse_url($path, \PHP_URL_PATH) ?: '/';
+        }
+
+        return $path;
     }
 
     /**
@@ -361,6 +536,17 @@ final class ProfileLoader
         $allPdoTx = true;
         $allSqlRedacted = true;
         $anySampledMem = false;
+        $sampleIntervalMs = 0;
+        $allSampleOnly = true;
+        $anySampled = false;
+        $sampleCount = 0;
+        $sampleDropped = 0;
+        /** @var array<string, array{file: string, line: int, func: string, samples: int, ns: int}> $mergedLineSamples */
+        $mergedLineSamples = [];
+        /** @var list<array<string, mixed>> $mergedSqlPlans */
+        $mergedSqlPlans = [];
+        /** @var array<string, int> $planKeyToId */
+        $planKeyToId = [];
 
         foreach ($paths as $path) {
             if (!is_file($path) || !is_readable($path)) {
@@ -423,6 +609,46 @@ final class ProfileLoader
             $compileCount += (int) ($meta['compile_count'] ?? 0);
             $compileNs += (int) ($meta['compile_ns'] ?? 0);
             $nodesDropped += (int) ($meta['nodes_dropped'] ?? 0);
+            if (\is_array($meta['sampling'] ?? null)) {
+                $sm = $meta['sampling'];
+                $iv = max(0, (int) ($sm['interval_ms'] ?? 0));
+                if ($iv > 0) {
+                    $anySampled = true;
+                    $sampleIntervalMs = 0 === $sampleIntervalMs ? $iv : min($sampleIntervalMs, $iv);
+                    $allSampleOnly = $allSampleOnly && !empty($sm['sample_only']);
+                }
+                $sampleCount += max(0, (int) ($sm['samples'] ?? 0));
+                $sampleDropped += max(0, (int) ($sm['dropped'] ?? 0));
+            } else {
+                $allSampleOnly = false;
+            }
+            if (\is_array($data['line_samples'] ?? null)) {
+                foreach ($data['line_samples'] as $ls) {
+                    if (!\is_array($ls)) {
+                        continue;
+                    }
+                    $lf = (string) ($ls['file'] ?? '');
+                    $ll = max(0, (int) ($ls['line'] ?? 0));
+                    $lfn = (string) ($ls['func'] ?? '{main}');
+                    $lsamp = max(0, (int) ($ls['samples'] ?? 0));
+                    $lns = max(0, (int) ($ls['ns'] ?? 0));
+                    if ('' === $lf || $lsamp <= 0) {
+                        continue;
+                    }
+                    $lkey = $lf."\0".$ll."\0".$lfn;
+                    if (!isset($mergedLineSamples[$lkey])) {
+                        $mergedLineSamples[$lkey] = [
+                            'file' => $lf,
+                            'line' => $ll,
+                            'func' => $lfn,
+                            'samples' => 0,
+                            'ns' => 0,
+                        ];
+                    }
+                    $mergedLineSamples[$lkey]['samples'] += $lsamp;
+                    $mergedLineSamples[$lkey]['ns'] += $lns;
+                }
+            }
 
             /** @var array<int, int> $localToGlobalFunc */
             $localToGlobalFunc = [];
@@ -502,7 +728,25 @@ final class ProfileLoader
                     'incl_net_alloc' => (int) ($n['incl_net_alloc'] ?? 0),
                 ];
             }
-            $eventBatches[] = [$start, $sql, $http, $redis, $batchProcBase, $batchSize, $localToGlobalNode];
+            /** @var array<int, int> $localToGlobalPlan */
+            $localToGlobalPlan = [];
+            if (\is_array($data['sql_plans'] ?? null)) {
+                foreach ($data['sql_plans'] as $pidx => $rawPlan) {
+                    if (!\is_int($pidx) || !\is_array($rawPlan)) {
+                        continue;
+                    }
+                    $pkey = json_encode($rawPlan, \JSON_INVALID_UTF8_SUBSTITUTE);
+                    if (!\is_string($pkey)) {
+                        continue;
+                    }
+                    if (!isset($planKeyToId[$pkey])) {
+                        $planKeyToId[$pkey] = \count($mergedSqlPlans);
+                        $mergedSqlPlans[] = $rawPlan;
+                    }
+                    $localToGlobalPlan[$pidx] = $planKeyToId[$pkey];
+                }
+            }
+            $eventBatches[] = [$start, $sql, $http, $redis, $batchProcBase, $batchSize, $localToGlobalNode, $localToGlobalPlan];
         }
 
         if (0 === $procCount) {
@@ -513,7 +757,7 @@ final class ProfileLoader
         $mergedSql = [];
         $mergedHttp = [];
         $mergedRedis = [];
-        foreach ($eventBatches as [$start, $sql, $http, $redis, $base, $batchSize, $nodeMap]) {
+        foreach ($eventBatches as [$start, $sql, $http, $redis, $base, $batchSize, $nodeMap, $planMap]) {
             $offset = null === $start ? 0 : $start - $firstStart;
             foreach ($sql as $event) {
                 if ($procCount > 1) {
@@ -528,6 +772,14 @@ final class ProfileLoader
                         $event['node'] = $mapped;
                     } else {
                         unset($event['node']);
+                    }
+                }
+                if (isset($event['plan'])) {
+                    $mappedPlan = $planMap[(int) $event['plan']] ?? null;
+                    if (null !== $mappedPlan) {
+                        $event['plan'] = $mappedPlan;
+                    } else {
+                        unset($event['plan']);
                     }
                 }
                 if ($offset && isset($event['start_ns'])) {
@@ -648,6 +900,14 @@ final class ProfileLoader
             $outMeta['redis_dropped'] = $redisDropped;
             $outMeta['total_redis_ns'] = $totalRedisNs;
         }
+        if ($anySampled || $sampleCount > 0 || [] !== $mergedLineSamples) {
+            $outMeta['sampling'] = [
+                'interval_ms' => $sampleIntervalMs,
+                'sample_only' => $anySampled && $allSampleOnly,
+                'samples' => $sampleCount,
+                'dropped' => $sampleDropped,
+            ];
+        }
         if (!empty($primaryMeta['http_method'])) {
             $outMeta['http_method'] = (string) $primaryMeta['http_method'];
             $outMeta['http_uri'] = self::requestPath((string) ($primaryMeta['http_uri'] ?? ''));
@@ -664,6 +924,14 @@ final class ProfileLoader
         ];
         if ($allRedisTracked || [] !== $mergedRedis) {
             $payload['redis'] = $mergedRedis;
+        }
+        if ([] !== $mergedSqlPlans) {
+            $payload['sql_plans'] = $mergedSqlPlans;
+        }
+        if ([] !== $mergedLineSamples) {
+            $lineList = array_values($mergedLineSamples);
+            usort($lineList, static fn (array $a, array $b): int => ($b['ns'] <=> $a['ns']) ?: ($b['samples'] <=> $a['samples']) ?: ($a['line'] <=> $b['line']));
+            $payload['line_samples'] = \array_slice($lineList, 0, 128);
         }
 
         $json = json_encode($payload, \JSON_THROW_ON_ERROR | \JSON_INVALID_UTF8_SUBSTITUTE);

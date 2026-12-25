@@ -2,16 +2,36 @@
 
 All notable changes to `zendtop` are documented in this file.
 
-## [Unreleased]
+## [0.4.0] - 2026-12-25
 
-### Capture, workers, and multi-project watch
+Adds automatic read-only SQL `EXPLAIN` query plan analysis, signal-free line sampling and `--sample-only` mode, empirical `O(N^2)` scaling analysis, GC-proven worker memory leak detection, an optional local browser UI, native `phpredis` capture, and multi-project watch.
+
+### Automatic SQL EXPLAIN and CI plan gates
+
+- Added automatic read-only database `EXPLAIN` query plan analysis for SQLite (`EXPLAIN QUERY PLAN`), MySQL (`EXPLAIN FORMAT=JSON`), and PostgreSQL (`EXPLAIN (FORMAT JSON)`) to catch correlated subqueries (`[SUBQ]`), unindexed full table scans (`[SCAN]`), temporary automatic indexes, and filesorts (`[SORT]`) even when a query only runs once on small local data.
+- Enabled `EXPLAIN` by default on CLI `zendtop run`, `serve`, and `scale` (pass `--no-explain` or `ZENDTOP_EXPLAIN=0` to disable), while keeping `zendtop.explain=0` (`PHP_INI_SYSTEM`) by default in `php.ini` so production PHP-FPM stays passive unless explicitly opted in. Only read-only `SELECT`/`WITH` statements are explained, literals are scrubbed before writing, open transactions and unbuffered cursors are deferred safely, and `EXPLAIN` overhead is subtracted from profile wall time.
+- Added `--no-full-scans` to `zendtop check` (and `"no_full_scans": true` in `zendtop.json`) and surfaced query plan findings and plan diffs across CLI `--summary`, TUI, local Web UI, HTML exports, and Markdown diffs.
+
+### Line-level sampling, scaling, and worker leak proof
+
+- Added a signal-free `vm_interrupt` background sampler (`--lines`, `--sample-ms=N`, `zendtop.sample_interval_ms`) and low-overhead production `--sample-only` mode (`zendtop.sample_only=1`) that skips `zend_observer` registration completely, supports OPcache JIT, ZTS, `pcntl`, and Windows high-resolution waitable timers, and renders exact hot `file:line` hits in `--summary` and the HTML/Web UI **Lines** tab.
+- Added `zendtop scale` (`zendtop scale 10=a.ztp 50=b.ztp 200=c.ztp [--json] [--no-quadratic] [--max-sql-order=constant|linear]`) to classify empirical SQL, HTTP, Redis, call count, and memory growth across input sizes (`O(1)`, `O(N)`, `O(N^2)`, `> O(N^2)`).
+- Added C-level `EG(objects_store)` worker heap and object retention tracking (`[RET ]`) and `zendtop leaks <dir-or-files...> [--json] [--fail-on-leak]` to prove or rule out long-lived worker memory leaks across jobs and GC cycles.
+
+### Optional local Web UI and HTML report
+
+- Added optional loopback browser UI (`zendtop serve --web[=PORT]`, `zendtop watch --web[=PORT]`, or press `w` in the TUI) backed by a hardened `127.0.0.1`-only `WebUiServer` with `Host`/`Origin` validation, bounded capture lists, and immutable pinned baseline snapshots.
+- Upgraded the shared HTML report and local Web UI with a full-width Requests table, real tabs (**Findings**, **Flamegraph**, **I/O**, **Classes**, **Lines**, **Waterfall**, **Comparison**), verified cross-tab caller jumps from SQL/plan findings directly to PHP frames, all-node search and jump on large profiles, expandable database `EXPLAIN` plans, and **Classes & Scopes** grouping by full class name with self time and signed net memory.
+
+### Capture, workers, and distribution
 
 - Added native `phpredis` (`Redis` and `RedisCluster`) capture for direct commands, multi-key operations (`MGET`, `MSET`, `DEL`, `UNLINK`, `EXISTS`), `pipeline()`, `multi(Redis::PIPELINE)`, `multi()`/`exec()`, `discard()`, failed batches, first-class callables, and `rawCommand()`, recording only command names, mode, command/key counts, client time, and PHP callsites (never raw keys, values, or credentials).
 - Added cross-capture worker destructor attribution (`zendtop.worker=1`) linking SQL and Redis calls executed inside `__destruct()` back to an earlier observed constructor capture with zero PHP heap overhead, stripped on multi-process merge and withheld on partial captures.
 - Extended transaction-overlap (`[TX]`) tracking to `mysqli` (`begin_transaction`, `commit`, `rollback`, `autocommit`, `close`, and single-statement SQL) and `ext-pgsql` (single-statement SQL, preserving open transactions across `ROLLBACK TO SAVEPOINT`), added `pg_send_prepare`, and added PHP HTTP/HTTPS stream hooks (`fopen`, `readfile`, `file`, `copy`, `get_headers`) stripping URL credentials and query strings.
-- Added optional `"apps"` configuration in `zendtop.json` for zero-flag multi-project `zendtop watch`, `name=dir` CLI targets, per-app counts, and interactive checkbox selection, plus immutable pinned Watch baseline snapshots, preserved `zendtop run` picker flags, and Composer `bin`/test runner discovery.
-- Tightened non-interactive and piped `--summary` output to a compact list of wall/CPU time, peak memory, counts, top findings, and top hotspots with `file:line` (omitting healthy `[ OK ]` rows while keeping partial-capture warnings, exit codes, and `Profile:` paths when saved).
-- Skipped native TTY re-exec and extension setup when printing subcommand `-h`/`--help` usage.
+- Added optional `"apps"` configuration in `zendtop.json` for zero-flag multi-project `zendtop watch`, `name=dir` CLI targets, per-app counts, interactive checkbox selection, immutable pinned Watch baselines, preserved `zendtop run` picker flags, and Composer `bin`/test runner discovery.
+- Tightened non-interactive and piped `--summary` output to a compact list of wall/CPU time, peak memory, counts, top findings, and top hotspots with `file:line`, added app-caller attribution, sped up SQL normalization, skipped native TTY re-exec on `-h`/`--help`, and trimmed Composer release archives via `.gitattributes` (~90% smaller while preserving `llms.txt` and `skills/zendtop/SKILL.md`).
+
+[Full diff](https://github.com/prateekbhujel/zendtop/compare/v0.3.0...v0.4.0)
 
 ## [0.3.0] - 2026-12-22
 

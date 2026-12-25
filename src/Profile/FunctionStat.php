@@ -38,6 +38,19 @@ final readonly class FunctionStat
             || str_contains($this->file, '\\wp-includes\\');
     }
 
+    /**
+     * Determine whether this function lives in generated framework cache directories.
+     */
+    public function isFrameworkCache(): bool
+    {
+        return str_contains($this->file, '/var/cache/')
+            || str_contains($this->file, '\\var\\cache\\')
+            || str_contains($this->file, '/bootstrap/cache/')
+            || str_contains($this->file, '\\bootstrap\\cache\\')
+            || str_contains($this->file, '/storage/framework/views/')
+            || str_contains($this->file, '\\storage\\framework\\views\\');
+    }
+
     public function isEngineSynthetic(): bool
     {
         return '{gc}' === $this->name || '{compile}' === $this->name;

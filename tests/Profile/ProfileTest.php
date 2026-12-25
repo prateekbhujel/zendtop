@@ -109,7 +109,7 @@ final class ProfileTest extends TestCase
     {
         $sql = [];
         for ($i = 250; $i >= 1; --$i) {
-            $sql[] = ['sql' => "SELECT 'sample'", 'start_ns' => $i, 'ns' => 1];
+            $sql[] = ['sql' => "SELECT 'secret_sql_val'", 'start_ns' => $i, 'ns' => 1];
         }
         $p = ProfileLoader::fromJson(json_encode([
             'version' => 1, 'sql' => $sql,
@@ -122,7 +122,7 @@ final class ProfileTest extends TestCase
         $this->assertSame(range(0, 249), array_column($data['timeline'], 'startNs'));
         $this->assertSame('http', $data['timeline'][0]['kind']);
         $this->assertSame('SELECT ?', $data['timeline'][1]['label']);
-        $this->assertStringNotContainsString('sample', $html);
+        $this->assertStringNotContainsString('secret_sql_val', $html);
     }
 
     public function testMergingRebasesEventsAndKeepsProcessTimeSeparateFromElapsedTime(): void

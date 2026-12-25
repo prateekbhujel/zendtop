@@ -22,11 +22,6 @@ final class Ansi
         self::$trueColor = $enabled;
     }
 
-    public static function isTrueColor(): bool
-    {
-        return self::$trueColor;
-    }
-
     /**
      * Maps an RGB triple to its closest xterm 256-color palette index (16-255)
      * for terminals without 24-bit TrueColor support (e.g. macOS Terminal.app).
@@ -103,15 +98,6 @@ final class Ansi
     public static function bgRgb(array $rgb): string
     {
         return self::bg($rgb[0], $rgb[1], $rgb[2]);
-    }
-
-    public static function fgBg(int $fr, int $fg, int $fb, int $br, int $bg, int $bb): string
-    {
-        if (!self::$trueColor) {
-            return "\e[38;5;".self::rgbTo256($fr, $fg, $fb).';48;5;'.self::rgbTo256($br, $bg, $bb).'m';
-        }
-
-        return "\e[38;2;{$fr};{$fg};{$fb};48;2;{$br};{$bg};{$bb}m";
     }
 
     /**

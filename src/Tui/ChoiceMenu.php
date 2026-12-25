@@ -648,23 +648,6 @@ final class ChoiceMenu
         return implode("\r\n", $lines);
     }
 
-    /**
-     * Plain fallback line prompt when not using raw inline rendering.
-     */
-    public static function promptLine(string $prompt, string $default = ''): ?string
-    {
-        $suffix = '' !== $default ? " [{$default}]" : '';
-        fwrite(\STDOUT, "{$prompt}{$suffix}: ");
-        fflush(\STDOUT);
-        $line = fgets(\STDIN);
-        if (false === $line) {
-            return null;
-        }
-        $trimmed = trim($line, " \t\r\n");
-
-        return '' === $trimmed ? $default : $trimmed;
-    }
-
     private static function topBorder(string $question, string $badge, int $boxW): string
     {
         $q = Format::truncate(Format::sanitizeText($question), max(1, $boxW - 5));

@@ -23,11 +23,6 @@ final readonly class FunctionDiff
         return $this->afterSelfNs - $this->beforeSelfNs;
     }
 
-    public function inclDeltaNs(): int
-    {
-        return $this->afterInclNs - $this->beforeInclNs;
-    }
-
     public function allocDelta(): int
     {
         return $this->afterAlloc - $this->beforeAlloc;

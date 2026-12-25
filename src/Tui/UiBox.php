@@ -83,20 +83,4 @@ final class UiBox
 
         return $out;
     }
-
-    /**
-     * Pads or truncates $lines to exact $height rows of exact $width columns.
-     *
-     * @param list<string> $lines
-     * @return list<string>
-     */
-    public static function padRows(array $lines, int $width, int $height): array
-    {
-        $out = [];
-        for ($i = 0; $i < $height; $i++) {
-            $out[] = Ansi::fitAnsi($lines[$i] ?? '', $width, Theme::BG);
-        }
-
-        return $out;
-    }
 }

@@ -220,6 +220,7 @@ final class ConfigLoader
             switch ($key) {
                 case 'no_n1':
                 case 'no_http_loops':
+                case 'no_full_scans':
                     if (!\is_bool($val)) {
                         throw new \RuntimeException("Invalid {$section}.{$key} in {$path}: expected boolean.");
                     }

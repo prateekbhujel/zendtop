@@ -19,6 +19,7 @@ final readonly class SqlEvent
         public int $nodeId = -1,
         public ?int $process = 0,
         public int $dtorCall = 0,
+        public ?int $planId = null,
     ) {}
 
     public function shortCallsite(): string

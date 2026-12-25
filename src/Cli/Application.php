@@ -7,14 +7,9 @@ namespace ZendTop\Cli;
 use ZendTop\Export\HtmlFlamegraphExporter;
 use ZendTop\Export\MarkdownDiffExporter;
 use ZendTop\Format;
-use ZendTop\Profile\Diagnostic;
-use ZendTop\Profile\HttpGroup;
 use ZendTop\Profile\Profile;
-use ZendTop\Profile\ProfileChecker;
 use ZendTop\Profile\ProfileDiff;
 use ZendTop\Profile\ProfileLoader;
-use ZendTop\Profile\RedisGroup;
-use ZendTop\Profile\SqlGroup;
 use ZendTop\Terminal\NativeTerminalDriver;
 use ZendTop\Terminal\PosixTerminalDriver;
 use ZendTop\Terminal\TerminalDriver;
@@ -25,16 +20,19 @@ use ZendTop\Tui\AppState;
 use ZendTop\Tui\ChoiceMenu;
 use ZendTop\Tui\ChoiceOption;
 use ZendTop\Tui\WatchApp;
+use ZendTop\Web\WebUiProcess;
 
-final class Application
+class Application
 {
-    public const VERSION = '0.3.0';
+    public const VERSION = '0.4.0';
 
     // An explicit CLI capture should also work with a worker's php.ini.
-    private const CAPTURE_SETTINGS = ['zendtop.worker=0', 'zendtop.sample_rate=1', 'zendtop.min_wall_ms=0'];
+    protected const CAPTURE_SETTINGS = ['zendtop.worker=0', 'zendtop.sample_rate=1', 'zendtop.min_wall_ms=0'];
+
+    protected ?ExtensionManager $extensions = null;
 
     public function __construct(
-        private readonly string $rootDir,
+        protected readonly string $rootDir,
     ) {}
 
     /** @param list<string> $argv */
@@ -69,7 +67,7 @@ final class Application
     }
 
     /** @param list<string> $args */
-    private function dispatch(string $cmd, array $args, bool $hasCmd): int
+    protected function dispatch(string $cmd, array $args, bool $hasCmd): int
     {
         return match ($cmd) {
             '' => $this->isInteractiveTty() ? $this->cmdInteractiveHome() : $this->cmdHelp(false),
@@ -78,6 +76,8 @@ final class Application
             'watch' => $this->cmdWatch($args),
             'view' => $this->cmdView($args),
             'diff' => $this->cmdDiff($args),
+            'scale' => $this->cmdScale($args),
+            'leaks' => LeaksCommand::run($args),
             'check' => $this->cmdCheck($args),
             'html' => $this->cmdHtml($args),
             'bench' => $this->cmdBench($args),
@@ -90,7 +90,7 @@ final class Application
     }
 
     /** @param list<string> $args */
-    private function cmdUnknown(string $cmd, array $args = []): int
+    protected function cmdUnknown(string $cmd, array $args = []): int
     {
         $suggestion = self::suggestCommand($cmd);
         if (null !== $suggestion && $this->isInteractiveTty()) {
@@ -127,7 +127,7 @@ final class Application
         if ('' === $needle || str_starts_with($needle, '-')) {
             return null;
         }
-        $commands = ['run', 'serve', 'watch', 'view', 'diff', 'check', 'html', 'bench', 'build', 'doctor', 'version', 'help'];
+        $commands = ['run', 'serve', 'watch', 'view', 'diff', 'scale', 'leaks', 'check', 'html', 'bench', 'build', 'doctor', 'version', 'help'];
         $best = null;
         $bestDist = 3;
         foreach ($commands as $cand) {
@@ -151,13 +151,16 @@ final class Application
     }
 
     /** @param list<string> $args */
-    private function cmdRun(array $args): int
+    protected function cmdRun(array $args): int
     {
         $outPath = null;
         $htmlPath = null;
         $summaryOnly = false;
         $allInternals = false;
         $extraInternals = [];
+        $sampleMs = 0;
+        $sampleOnly = false;
+        $noExplain = false;
         $initialTab = null;
         $initialTabRaw = null;
         $cmdTokens = [];
@@ -174,7 +177,7 @@ final class Application
                 continue;
             }
             if ('-h' === $a || '--help' === $a) {
-                fwrite(\STDOUT, "Usage: zendtop run [-o saved.ztp] [--summary] [--html=flame.html] [--tab=overview|flame|sql] [--internals=fn*] [--all-internals] [--] <script.php | php ...>\n");
+                fwrite(\STDOUT, "Usage: zendtop run [-o saved.ztp] [--summary] [--html=flame.html] [--tab=overview|flame|sql] [--lines] [--sample-ms=N] [--sample-only] [--no-explain] [--internals=fn*] [--all-internals] [--] <script.php | php ...>\n");
 
                 return 0;
             }
@@ -200,6 +203,27 @@ final class Application
             }
             if ('--all-internals' === $a) {
                 $allInternals = true;
+                continue;
+            }
+            if ('--lines' === $a) {
+                $sampleMs = $sampleMs > 0 ? $sampleMs : 2;
+                continue;
+            }
+            if ('--sample-only' === $a) {
+                $sampleOnly = true;
+                $sampleMs = $sampleMs > 0 ? $sampleMs : 2;
+                continue;
+            }
+            if ('--no-explain' === $a) {
+                $noExplain = true;
+                continue;
+            }
+            if ('--sample-ms' === $a) {
+                $sampleMs = max(1, min(1000, (int) ($args[++$i] ?? 2)));
+                continue;
+            }
+            if (str_starts_with($a, '--sample-ms=')) {
+                $sampleMs = max(1, min(1000, (int) substr($a, 12)));
                 continue;
             }
             if ('--internals' === $a) {
@@ -253,6 +277,15 @@ final class Application
             if (null !== $initialTabRaw) {
                 $preserved[] = '--tab='.$initialTabRaw;
             }
+            if ($sampleMs > 0) {
+                $preserved[] = '--sample-ms='.$sampleMs;
+            }
+            if ($sampleOnly) {
+                $preserved[] = '--sample-only';
+            }
+            if ($noExplain) {
+                $preserved[] = '--no-explain';
+            }
 
             return $this->cmdRun([...$preserved, ...$picked]);
         }
@@ -288,6 +321,8 @@ final class Application
             $tempFile = true;
         }
 
+        $enableExplain = !$sampleOnly && !$noExplain && '0' !== trim((string) getenv('ZENDTOP_EXPLAIN'));
+
         // Write a temporary scan-dir INI so BOTH the parent command AND spawned PHP child
         // processes (e.g. `php artisan test` -> `vendor/bin/phpunit`) inherit zendtop cleanly.
         $iniLines = [];
@@ -297,12 +332,19 @@ final class Application
         $iniLines[] = 'zendtop.output=""';
         $iniLines[] = self::iniSetting('zendtop.output_dir', $runDir);
         $iniLines[] = 'zendtop.trigger=""';
+        $iniLines[] = 'zendtop.explain='.($enableExplain ? '1' : '0');
         array_push($iniLines, ...self::CAPTURE_SETTINGS);
         if ($allInternals) {
             $iniLines[] = 'zendtop.all_internals=1';
         }
         if ('' !== $internalsSpec) {
             $iniLines[] = self::iniSetting('zendtop.internals', $internalsSpec);
+        }
+        if ($sampleMs > 0) {
+            $iniLines[] = 'zendtop.sample_interval_ms='.$sampleMs;
+        }
+        if ($sampleOnly) {
+            $iniLines[] = 'zendtop.sample_only=1';
         }
         $ini = implode("\n", $iniLines)."\n";
         if (\strlen($ini) !== @file_put_contents($iniDir.\DIRECTORY_SEPARATOR.'99-zendtop.ini', $ini)) {
@@ -312,10 +354,19 @@ final class Application
             return 1;
         }
 
-        $execCmd = $this->buildRunCommand($cmdTokens, $usesNoIni ? $extPath : null, $usesNoIni ? $runDir : null, $usesNoIni && $allInternals, $usesNoIni ? $internalsSpec : '');
+        $execCmd = $this->buildRunCommand(
+            $cmdTokens,
+            $usesNoIni ? $extPath : null,
+            $usesNoIni ? $runDir : null,
+            $usesNoIni && $allInternals,
+            $usesNoIni ? $internalsSpec : '',
+            $usesNoIni ? $sampleMs : 0,
+            $usesNoIni && $sampleOnly,
+            $usesNoIni ? $enableExplain : null,
+        );
 
         $env = getenv();
-        unset($env['ZENDTOP_OUT'], $env['ZENDTOP_TRIGGER'], $env['ZENDTOP_INTERNALS'], $env['ZENDTOP_ALL_INTERNALS']);
+        unset($env['ZENDTOP_OUT'], $env['ZENDTOP_TRIGGER'], $env['ZENDTOP_INTERNALS'], $env['ZENDTOP_ALL_INTERNALS'], $env['ZENDTOP_SAMPLE_MS'], $env['ZENDTOP_SAMPLE_ONLY'], $env['ZENDTOP_EXPLAIN']);
         $env['ZENDTOP_OUT_DIR'] = $runDir;
         $existingScan = $env['PHP_INI_SCAN_DIR'] ?? null;
         if (\is_string($existingScan) && '' !== $existingScan) {
@@ -329,6 +380,15 @@ final class Application
         }
         if ('' !== $internalsSpec) {
             $env['ZENDTOP_INTERNALS'] = self::sanitizeIniValue($internalsSpec);
+        }
+        if ($sampleMs > 0) {
+            $env['ZENDTOP_SAMPLE_MS'] = (string) $sampleMs;
+        }
+        if ($sampleOnly) {
+            $env['ZENDTOP_SAMPLE_ONLY'] = '1';
+        }
+        if ($enableExplain) {
+            $env['ZENDTOP_EXPLAIN'] = '1';
         }
 
         try {
@@ -392,7 +452,7 @@ final class Application
     }
 
     /** @param list<string> $args */
-    private function cmdServe(array $args): int
+    protected function cmdServe(array $args): int
     {
         $host = '127.0.0.1';
         $port = 8000;
@@ -400,11 +460,17 @@ final class Application
         $router = null;
         $allInternals = false;
         $extraInternals = [];
+        $sampleMs = 0;
+        $sampleOnly = false;
+        $noExplain = false;
+        $webEnabled = false;
+        $webPort = 0;
+        $webStrictPort = false;
 
         for ($i = 0, $n = \count($args); $i < $n; $i++) {
             $a = $args[$i];
             if ('-h' === $a || '--help' === $a) {
-                fwrite(\STDOUT, "Usage: zendtop serve [--host=127.0.0.1] [--port=8000] [--docroot=public] [--internals=fn*] [--all-internals] [router.php]\n");
+                fwrite(\STDOUT, "Usage: zendtop serve [--host=127.0.0.1] [--port=8000] [--docroot=public] [--web[=PORT]] [--lines] [--sample-ms=2] [--sample-only] [--no-explain] [--internals=fn*] [--all-internals] [router.php]\n");
 
                 return 0;
             }
@@ -420,8 +486,31 @@ final class Application
                 $docroot = $args[++$i] ?? null;
             } elseif (str_starts_with($a, '--docroot=')) {
                 $docroot = substr($a, 10);
+            } elseif ('--web' === $a) {
+                $webEnabled = true;
+            } elseif (str_starts_with($a, '--web=')) {
+                $parsedPort = self::parseWebPort(substr($a, 6));
+                if (null === $parsedPort) {
+                    fwrite(\STDERR, "Invalid --web port. Expected an integer between 1 and 65535.\n");
+
+                    return 2;
+                }
+                $webEnabled = true;
+                $webPort = $parsedPort;
+                $webStrictPort = true;
             } elseif ('--all-internals' === $a) {
                 $allInternals = true;
+            } elseif ('--lines' === $a) {
+                $sampleMs = $sampleMs > 0 ? $sampleMs : 2;
+            } elseif ('--sample-only' === $a) {
+                $sampleOnly = true;
+                $sampleMs = $sampleMs > 0 ? $sampleMs : 2;
+            } elseif ('--no-explain' === $a) {
+                $noExplain = true;
+            } elseif ('--sample-ms' === $a) {
+                $sampleMs = max(1, min(1000, (int) ($args[++$i] ?? 2)));
+            } elseif (str_starts_with($a, '--sample-ms=')) {
+                $sampleMs = max(1, min(1000, (int) substr($a, 12)));
             } elseif ('--internals' === $a) {
                 $val = $args[++$i] ?? '';
                 if ('' !== $val) {
@@ -437,6 +526,12 @@ final class Application
             }
         }
         $internalsSpec = implode(',', $extraInternals);
+
+        if ($webStrictPort && $webPort === $port) {
+            fwrite(\STDERR, "The --web port ({$webPort}) must differ from the app server port ({$port}).\n");
+
+            return 2;
+        }
 
         $cwd = getcwd() ?: '.';
         if (null === $docroot) {
@@ -476,6 +571,8 @@ final class Application
             $router = $tempRouter;
         }
 
+        $enableExplain = !$sampleOnly && !$noExplain && '0' !== trim((string) getenv('ZENDTOP_EXPLAIN'));
+
         $serverCmd = [PHP_BINARY];
         if (null !== $extPath) {
             $serverCmd[] = '-d';
@@ -487,6 +584,8 @@ final class Application
         $serverCmd[] = self::iniSetting('zendtop.output_dir', $watchDir);
         $serverCmd[] = '-d';
         $serverCmd[] = 'zendtop.trigger=';
+        $serverCmd[] = '-d';
+        $serverCmd[] = 'zendtop.explain='.($enableExplain ? '1' : '0');
         foreach (self::CAPTURE_SETTINGS as $setting) {
             $serverCmd[] = '-d';
             $serverCmd[] = $setting;
@@ -499,6 +598,14 @@ final class Application
             $serverCmd[] = '-d';
             $serverCmd[] = self::iniSetting('zendtop.internals', $internalsSpec);
         }
+        if ($sampleMs > 0) {
+            $serverCmd[] = '-d';
+            $serverCmd[] = 'zendtop.sample_interval_ms='.$sampleMs;
+        }
+        if ($sampleOnly) {
+            $serverCmd[] = '-d';
+            $serverCmd[] = 'zendtop.sample_only=1';
+        }
         $serverCmd[] = '-S';
         $serverCmd[] = "{$host}:{$port}";
         $serverCmd[] = '-t';
@@ -508,13 +615,22 @@ final class Application
         }
 
         $env = getenv();
-        unset($env['ZENDTOP_OUT'], $env['ZENDTOP_TRIGGER'], $env['ZENDTOP_INTERNALS'], $env['ZENDTOP_ALL_INTERNALS']);
+        unset($env['ZENDTOP_OUT'], $env['ZENDTOP_TRIGGER'], $env['ZENDTOP_INTERNALS'], $env['ZENDTOP_ALL_INTERNALS'], $env['ZENDTOP_SAMPLE_MS'], $env['ZENDTOP_SAMPLE_ONLY'], $env['ZENDTOP_EXPLAIN']);
         $env['ZENDTOP_OUT_DIR'] = $watchDir;
         if ($allInternals) {
             $env['ZENDTOP_ALL_INTERNALS'] = '1';
         }
         if ('' !== $internalsSpec) {
             $env['ZENDTOP_INTERNALS'] = self::sanitizeIniValue($internalsSpec);
+        }
+        if ($sampleMs > 0) {
+            $env['ZENDTOP_SAMPLE_MS'] = (string) $sampleMs;
+        }
+        if ($sampleOnly) {
+            $env['ZENDTOP_SAMPLE_ONLY'] = '1';
+        }
+        if ($enableExplain) {
+            $env['ZENDTOP_EXPLAIN'] = '1';
         }
 
         $nullDev = 'Windows' === \PHP_OS_FAMILY ? 'NUL' : '/dev/null';
@@ -533,6 +649,7 @@ final class Application
             return 1;
         }
 
+        $webUi = null;
         $stopped = false;
         $signalsInstalled = false;
         if (\function_exists('pcntl_signal') && \function_exists('pcntl_async_signals')) {
@@ -569,13 +686,52 @@ final class Application
             }
 
             $url = "http://{$host}:{$port}";
+            $appLinkUrl = ('0.0.0.0' === $host || '::' === $host || '[::]' === $host) ? "http://127.0.0.1:{$port}" : $url;
+            $defaultWebPort = $webStrictPort ? $webPort : ($port < 65535 ? $port + 1 : 0);
+            $startWebUi = function (bool $openBrowser = false) use (&$webUi, $watchDir, $url, $appLinkUrl, $defaultWebPort, $webStrictPort): string {
+                if (null === $webUi || !$webUi->isRunning()) {
+                    $webUi = WebUiProcess::start(
+                        $this->rootDir,
+                        $watchDir,
+                        'serve',
+                        $url,
+                        $appLinkUrl,
+                        $defaultWebPort,
+                        $webStrictPort,
+                    );
+                }
+                if ($openBrowser) {
+                    self::openBrowserUrl($webUi->url());
+                }
+
+                return $webUi->url();
+            };
+
+            if ($webEnabled) {
+                try {
+                    $startWebUi(false);
+                } catch (\Throwable $e) {
+                    fwrite(\STDERR, 'Failed to start local web UI: '.$e->getMessage()."\n");
+
+                    return 1;
+                }
+            }
+
             if (!stream_isatty(\STDOUT) || !stream_isatty(\STDIN)) {
                 fwrite(\STDOUT, "zendtop serve listening at {$url} (docroot: {$docroot}, dir: {$watchDir})\n");
+                if (null !== $webUi) {
+                    fwrite(\STDOUT, "zendtop web UI listening at {$webUi->url()}\n");
+                }
                 fflush(\STDOUT);
                 if (!$bound && !$stopped) {
                     fwrite(\STDERR, "Warning: timed out waiting for PHP to confirm startup at {$url}.\n");
                 }
                 while (!$stopped && proc_get_status($proc)['running']) {
+                    if (null !== $webUi && !$webUi->isRunning()) {
+                        fwrite(\STDERR, "zendtop local web UI exited unexpectedly.\n");
+
+                        return 1;
+                    }
                     usleep(100_000);
                 }
 
@@ -589,9 +745,18 @@ final class Application
             }
 
             $hint = "Open {$url} (docroot: {$docroot})\n"
+                .(null !== $webUi ? "Web UI: {$webUi->url()} (read-only loopback)\n" : "Press w to open the optional local browser view.\n")
                 ."Requests stream here live. Press Enter to inspect.";
 
-            $watch = new WatchApp($this->createDriver(), $watchDir, 'serve', $url, $hint);
+            $watch = new WatchApp(
+                $this->createDriver(),
+                $watchDir,
+                'serve',
+                $url,
+                $hint,
+                static fn (): string => $startWebUi(true),
+                $webUi?->url(),
+            );
             $watch->run();
 
             return 0;
@@ -599,6 +764,9 @@ final class Application
             if ($signalsInstalled) {
                 pcntl_signal(\SIGINT, \SIG_DFL);
                 pcntl_signal(\SIGTERM, \SIG_DFL);
+            }
+            if (null !== $webUi) {
+                $webUi->stop();
             }
             if (\is_resource($proc)) {
                 $st = proc_get_status($proc);
@@ -662,14 +830,31 @@ final class Application
     }
 
     /** @param list<string> $args */
-    private function cmdWatch(array $args): int
+    protected function cmdWatch(array $args): int
     {
+        $webEnabled = false;
+        $webPort = 0;
+        $webStrictPort = false;
+
         foreach ($args as $a) {
             if ('-h' === $a || '--help' === $a) {
-                fwrite(\STDOUT, "Usage: zendtop watch [dir|app|name=dir ...]\n");
+                fwrite(\STDOUT, "Usage: zendtop watch [--web[=PORT]] [dir|app|name=dir ...]\n");
                 fwrite(\STDOUT, "When no arguments are given, loads \"apps\" from zendtop.json if present.\n");
 
                 return 0;
+            }
+            if ('--web' === $a) {
+                $webEnabled = true;
+            } elseif (str_starts_with($a, '--web=')) {
+                $parsedPort = self::parseWebPort(substr($a, 6));
+                if (null === $parsedPort) {
+                    fwrite(\STDERR, "Invalid --web port. Expected an integer between 1 and 65535.\n");
+
+                    return 2;
+                }
+                $webEnabled = true;
+                $webPort = $parsedPort;
+                $webStrictPort = true;
             }
         }
 
@@ -707,40 +892,144 @@ final class Application
             $targetLabel = \count($targets).' dirs';
         }
 
-        if (!stream_isatty(\STDOUT) || !stream_isatty(\STDIN)) {
-            fwrite(\STDOUT, 'Watching '.implode(', ', $displayParts)." (interactive TTY required for TUI).\n");
+        $webUi = null;
+        $defaultWebPort = $webStrictPort ? $webPort : 8001;
+        $startWebUi = function (bool $openBrowser = false) use (&$webUi, $targets, $targetLabel, $defaultWebPort, $webStrictPort): string {
+            if (null === $webUi || !$webUi->isRunning()) {
+                $webUi = WebUiProcess::start(
+                    $this->rootDir,
+                    $targets,
+                    'watch',
+                    $targetLabel,
+                    null,
+                    $defaultWebPort,
+                    $webStrictPort,
+                );
+            }
+            if ($openBrowser) {
+                self::openBrowserUrl($webUi->url());
+            }
+
+            return $webUi->url();
+        };
+
+        $stopped = false;
+        $signalsInstalled = false;
+        if ($webEnabled && (!stream_isatty(\STDOUT) || !stream_isatty(\STDIN))
+            && \function_exists('pcntl_signal') && \function_exists('pcntl_async_signals')
+        ) {
+            pcntl_async_signals(true);
+            $onSignal = static function () use (&$stopped): void {
+                $stopped = true;
+            };
+            pcntl_signal(\SIGINT, $onSignal);
+            pcntl_signal(\SIGTERM, $onSignal);
+            $signalsInstalled = true;
+        }
+
+        try {
+            if ($webEnabled) {
+                try {
+                    $startWebUi(false);
+                } catch (\Throwable $e) {
+                    fwrite(\STDERR, 'Failed to start local web UI: '.$e->getMessage()."\n");
+
+                    return 1;
+                }
+            }
+
+            if (!stream_isatty(\STDOUT) || !stream_isatty(\STDIN)) {
+                if (null !== $webUi) {
+                    fwrite(\STDOUT, "zendtop web UI listening at {$webUi->url()} (watching ".implode(', ', $displayParts).")\n");
+                    fflush(\STDOUT);
+                    while (!$stopped && $webUi->isRunning()) {
+                        usleep(100_000);
+                    }
+
+                    return $stopped ? 0 : 1;
+                }
+
+                fwrite(\STDOUT, 'Watching '.implode(', ', $displayParts)." (interactive TTY required for TUI).\n");
+
+                return 0;
+            }
+
+            $iniLines = [];
+            $shown = 0;
+            foreach ($targets as $key => $dir) {
+                if ($shown >= 4) {
+                    break;
+                }
+                $appTag = \is_string($key) ? "  zendtop.app={$key}" : '';
+                $iniLines[] = "  zendtop.output_dir={$dir}{$appTag}";
+                $shown++;
+            }
+            if (\count($targets) > 4) {
+                $iniLines[] = '  ... (+'.(\count($targets) - 4).' more)';
+            }
+            $hint = 'Watching '.implode(', ', $displayParts)."\n\n"
+                .(null !== $webUi ? "Web UI: {$webUi->url()} (read-only loopback)\n\n" : "Press w to open the optional local browser view.\n\n")
+                ."In php.ini:\n"
+                .implode("\n", $iniLines)."\n"
+                ."  zendtop.trigger=<secret>   (required on prod)\n\n"
+                ."Trigger one request:\n"
+                .'  curl -H "X-ZendTop: <secret>" https://your-app.com/slow-page';
+
+            $watch = new WatchApp(
+                $this->createDriver(),
+                $targets,
+                'watch',
+                $targetLabel,
+                $hint,
+                static fn (): string => $startWebUi(true),
+                $webUi?->url(),
+            );
+            $watch->run();
 
             return 0;
-        }
-
-        $iniLines = [];
-        $shown = 0;
-        foreach ($targets as $key => $dir) {
-            if ($shown >= 4) {
-                break;
+        } finally {
+            if ($signalsInstalled) {
+                pcntl_signal(\SIGINT, \SIG_DFL);
+                pcntl_signal(\SIGTERM, \SIG_DFL);
             }
-            $appTag = \is_string($key) ? "  zendtop.app={$key}" : '';
-            $iniLines[] = "  zendtop.output_dir={$dir}{$appTag}";
-            $shown++;
+            if (null !== $webUi) {
+                $webUi->stop();
+            }
         }
-        if (\count($targets) > 4) {
-            $iniLines[] = '  ... (+'.(\count($targets) - 4).' more)';
+    }
+
+    protected static function parseWebPort(string $raw): ?int
+    {
+        if (!ctype_digit($raw)) {
+            return null;
         }
-        $hint = 'Watching '.implode(', ', $displayParts)."\n\n"
-            ."In php.ini:\n"
-            .implode("\n", $iniLines)."\n"
-            ."  zendtop.trigger=<secret>   (required on prod)\n\n"
-            ."Trigger one request:\n"
-            .'  curl -H "X-ZendTop: <secret>" https://your-app.com/slow-page';
+        $port = (int) $raw;
 
-        $watch = new WatchApp($this->createDriver(), $targets, 'watch', $targetLabel, $hint);
-        $watch->run();
+        return ($port >= 1 && $port <= 65535) ? $port : null;
+    }
 
-        return 0;
+    protected static function openBrowserUrl(string $url): void
+    {
+        if ('1' === trim((string) getenv('ZENDTOP_NO_BROWSER'))) {
+            return;
+        }
+        if (1 !== preg_match('/^http:\/\/127\.0\.0\.1:\d{1,5}$/', $url)) {
+            return;
+        }
+        $cmd = match (\PHP_OS_FAMILY) {
+            'Darwin' => ['open', $url],
+            'Windows' => ['cmd', '/C', 'start', '', $url],
+            default => ['sh', '-c', 'command -v xdg-open >/dev/null 2>&1 && (xdg-open "$1" >/dev/null 2>&1 &)', '_', $url],
+        };
+        $nullDev = 'Windows' === \PHP_OS_FAMILY ? 'NUL' : '/dev/null';
+        $p = @proc_open($cmd, [0 => ['file', $nullDev, 'r'], 1 => ['file', $nullDev, 'w'], 2 => ['file', $nullDev, 'w']], $pipes);
+        if (\is_resource($p)) {
+            @proc_close($p);
+        }
     }
 
     /** @param list<string> $args */
-    private function cmdView(array $args): int
+    protected function cmdView(array $args): int
     {
         $path = null;
         $summaryOnly = false;
@@ -788,7 +1077,7 @@ final class Application
     }
 
     /** @param list<string> $args */
-    private function cmdDiff(array $args): int
+    protected function cmdDiff(array $args): int
     {
         $markdown = false;
         $files = [];
@@ -843,288 +1132,13 @@ final class Application
     }
 
     /** @param list<string> $args */
-    private function cmdCheck(array $args): int
+    protected function cmdCheck(array $args): int
     {
-        $files = [];
-        $markdown = false;
-        $rules = [];
-        $usesBaselineRule = false;
-
-        $usage = <<<'TEXT'
-Usage:
-  zendtop check pr.ztp --no-n1 --max-sql=30 --max-mem=64M
-  zendtop check main.ztp pr.ztp --no-new-n1 --max-sql-delta=0
-  zendtop check main.ztp pr.ztp --no-new-http-loops --markdown
-
-Single-profile budgets:
-  --no-n1, --no-http-loops
-  --max-sql=N, --max-http=N, --max-mem=64M, --max-wall=200ms
-
-Baseline comparison (requires two profile files):
-  --no-new-n1, --no-new-http-loops
-  --max-sql-delta=0|10%, --max-http-delta=0|10%
-  --max-mem-delta=5M|10%, --max-wall-delta=50ms|20%
-
-Output:
-  --markdown, --md
-
-TEXT;
-
-        $nextValue = static function (array $args, int &$i, string $flag): ?string {
-            if (str_contains($args[$i], '=')) {
-                return substr($args[$i], strpos($args[$i], '=') + 1);
-            }
-            if (isset($args[$i + 1])) {
-                return $args[++$i];
-            }
-            fwrite(\STDERR, "Missing value for {$flag}.\n");
-
-            return null;
-        };
-
-        $afterSeparator = false;
-        for ($i = 0, $n = \count($args); $i < $n; $i++) {
-            $a = $args[$i];
-            if ($afterSeparator) {
-                $files[] = $a;
-                continue;
-            }
-            if ('--' === $a) {
-                $afterSeparator = true;
-                continue;
-            }
-            if ('-h' === $a || '--help' === $a) {
-                fwrite(\STDOUT, $usage);
-
-                return 0;
-            }
-            if ('--markdown' === $a || '--md' === $a) {
-                $markdown = true;
-                continue;
-            }
-            if ('--no-n1' === $a) {
-                $rules['no_n1'] = true;
-                continue;
-            }
-            if ('--no-http-loops' === $a) {
-                $rules['no_http_loops'] = true;
-                continue;
-            }
-            if ('--no-new-n1' === $a) {
-                $rules['no_new_n1'] = true;
-                $usesBaselineRule = true;
-                continue;
-            }
-            if ('--no-new-http-loops' === $a) {
-                $rules['no_new_http_loops'] = true;
-                $usesBaselineRule = true;
-                continue;
-            }
-
-            $flag = str_contains($a, '=') ? substr($a, 0, strpos($a, '=')) : $a;
-            if ('--max-sql' === $flag || '--max-http' === $flag) {
-                $raw = $nextValue($args, $i, $flag);
-                if (null === $raw) {
-                    return 2;
-                }
-                $val = ProfileChecker::parseNonNegativeInt($raw);
-                if (null === $val) {
-                    fwrite(\STDERR, "Invalid integer for {$flag}: {$raw}\n");
-
-                    return 2;
-                }
-                $rules['--max-sql' === $flag ? 'max_sql' : 'max_http'] = $val;
-                continue;
-            }
-            if ('--max-mem' === $flag) {
-                $raw = $nextValue($args, $i, $flag);
-                if (null === $raw) {
-                    return 2;
-                }
-                $val = ProfileChecker::parseBytes($raw);
-                if (null === $val) {
-                    fwrite(\STDERR, "Invalid memory size for {$flag}: {$raw} (example: 64M, 512K)\n");
-
-                    return 2;
-                }
-                $rules['max_mem_bytes'] = $val;
-                continue;
-            }
-            if ('--max-wall' === $flag) {
-                $raw = $nextValue($args, $i, $flag);
-                if (null === $raw) {
-                    return 2;
-                }
-                $val = ProfileChecker::parseDurationNs($raw);
-                if (null === $val) {
-                    fwrite(\STDERR, "Invalid duration for {$flag}: {$raw} (example: 200ms, 1.5s)\n");
-
-                    return 2;
-                }
-                $rules['max_wall_ns'] = $val;
-                continue;
-            }
-            if ('--max-sql-delta' === $flag || '--max-http-delta' === $flag) {
-                $raw = $nextValue($args, $i, $flag);
-                if (null === $raw) {
-                    return 2;
-                }
-                $val = ProfileChecker::parseDelta($raw, ProfileChecker::parseNonNegativeInt(...));
-                if (null === $val) {
-                    fwrite(\STDERR, "Invalid delta for {$flag}: {$raw} (example: 0, 2, 10%)\n");
-
-                    return 2;
-                }
-                $rules['--max-sql-delta' === $flag ? 'max_sql_delta' : 'max_http_delta'] = $val;
-                $usesBaselineRule = true;
-                continue;
-            }
-            if ('--max-mem-delta' === $flag) {
-                $raw = $nextValue($args, $i, $flag);
-                if (null === $raw) {
-                    return 2;
-                }
-                $val = ProfileChecker::parseDelta($raw, ProfileChecker::parseBytes(...));
-                if (null === $val) {
-                    fwrite(\STDERR, "Invalid delta for {$flag}: {$raw} (example: 5M, 10%)\n");
-
-                    return 2;
-                }
-                $rules['max_mem_delta'] = $val;
-                $usesBaselineRule = true;
-                continue;
-            }
-            if ('--max-wall-delta' === $flag) {
-                $raw = $nextValue($args, $i, $flag);
-                if (null === $raw) {
-                    return 2;
-                }
-                $val = ProfileChecker::parseDelta($raw, ProfileChecker::parseDurationNs(...));
-                if (null === $val) {
-                    fwrite(\STDERR, "Invalid delta for {$flag}: {$raw} (example: 50ms, 20%)\n");
-
-                    return 2;
-                }
-                $rules['max_wall_delta'] = $val;
-                $usesBaselineRule = true;
-                continue;
-            }
-            if (str_starts_with($a, '-')) {
-                fwrite(\STDERR, "Unknown option: {$a}\n{$usage}");
-
-                return 2;
-            }
-            $files[] = $a;
-        }
-
-        if (0 === \count($files) && [] === $rules && $this->isInteractiveTty()) {
-            $modeMenu = new ChoiceMenu(
-                'Check profile',
-                'Choose check mode',
-                [
-                    new ChoiceOption('A', 'Check one profile', 'Catch SQL N+1, HTTP loops, or budget limits', 'single'),
-                    new ChoiceOption('B', 'Compare two profiles', 'Catch regressions between before.ztp and after.ztp', 'compare'),
-                ],
-            );
-            $modeChoice = $modeMenu->pick($this->createDriver());
-            if (null === $modeChoice) {
-                return 0;
-            }
-            if ('compare' === $modeChoice->value) {
-                $first = $this->pickInteractiveZtpFile('Check regression (1/2: pick baseline)');
-                if (null === $first) {
-                    return 0;
-                }
-                $second = $this->pickInteractiveZtpFile('Check regression (2/2: pick target)', $first);
-                if (null === $second) {
-                    return 0;
-                }
-                $files = [$first, $second];
-            } else {
-                $targetFile = $this->pickInteractiveZtpFile('Check profile');
-                if (null === $targetFile) {
-                    return 0;
-                }
-                $files = [$targetFile];
-            }
-        }
-
-        if (0 === \count($files) || \count($files) > 2) {
-            fwrite(\STDERR, $usage);
-
-            return 2;
-        }
-
-        $cliHint = null;
-        if ([] === $rules) {
-            try {
-                $fromConfig = ConfigLoader::loadRulesFromCwd(2 === \count($files));
-            } catch (\RuntimeException $e) {
-                fwrite(\STDERR, 'zendtop: '.$e->getMessage()."\n");
-
-                return 2;
-            }
-
-            if (null !== $fromConfig && [] !== $fromConfig) {
-                $rules = $fromConfig;
-                $usesBaselineRule = 2 === \count($files);
-            } elseif ($this->isInteractiveTty()) {
-                try {
-                    $picked = $this->pickInteractiveCheckPreset($files);
-                } catch (\RuntimeException $e) {
-                    fwrite(\STDERR, 'zendtop: '.$e->getMessage()."\n");
-
-                    return 2;
-                }
-                if (null === $picked) {
-                    return 0;
-                }
-                $rules = $picked['rules'];
-                $usesBaselineRule = 2 === \count($files);
-                if ($picked['markdown']) {
-                    $markdown = true;
-                }
-                $cliHint = $picked['hint'];
-            } else {
-                fwrite(\STDERR, "Specify at least one check flag (for example --no-n1 or --max-sql=30) or add zendtop.json.\n{$usage}");
-
-                return 2;
-            }
-        }
-        if ($usesBaselineRule && 2 !== \count($files)) {
-            fwrite(\STDERR, "Baseline delta checks require two profile files: zendtop check <before.ztp> <after.ztp> ...\n");
-
-            return 2;
-        }
-        if (2 === \count($files) && !$usesBaselineRule) {
-            fwrite(\STDERR, "Two profile files require a baseline rule (for example --no-new-n1 or --max-sql-delta=0). Run zendtop check separately for each file.\n");
-
-            return 2;
-        }
-
-        try {
-            $baseline = 2 === \count($files) ? ProfileLoader::loadFile($files[0]) : null;
-            $target = ProfileLoader::loadFile(2 === \count($files) ? $files[1] : $files[0]);
-            $result = ProfileChecker::evaluate($target, $rules, $baseline);
-        } catch (\RuntimeException $e) {
-            fwrite(\STDERR, 'zendtop: '.$e->getMessage()."\n");
-
-            return 2;
-        }
-
-        $output = $markdown
-            ? ProfileChecker::formatMarkdown($target, $result, $baseline)
-            : ProfileChecker::formatText($target, $result, $baseline);
-        fwrite(\STDOUT, $output);
-        if (null !== $cliHint && !$markdown) {
-            fwrite(\STDOUT, "\nCLI equivalent: {$cliHint}\n");
-        }
-
-        return $result['passed'] ? 0 : 1;
+        return CheckCommand::run($this, $args);
     }
 
     /** @param list<string> $args */
-    private function cmdHtml(array $args): int
+    protected function cmdHtml(array $args): int
     {
         $in = null;
         $out = null;
@@ -1154,7 +1168,7 @@ TEXT;
         return self::writeHtml(ProfileLoader::loadFile($in), $out) ? 0 : 1;
     }
 
-    private static function writeHtml(Profile $profile, string $out): bool
+    protected static function writeHtml(Profile $profile, string $out): bool
     {
         if (is_file($out) && realpath($out) === realpath($profile->sourcePath)) {
             fwrite(\STDERR, "Choose a different HTML path. {$out} is the profile.\n");
@@ -1173,7 +1187,13 @@ TEXT;
     }
 
     /** @param list<string> $args */
-    private function cmdBench(array $args): int
+    protected function cmdScale(array $args): int
+    {
+        return ScaleCommand::run($this, $args);
+    }
+
+    /** @param list<string> $args */
+    protected function cmdBench(array $args): int
     {
         $runs = 5;
         $cmdTokens = [];
@@ -1215,7 +1235,7 @@ TEXT;
             return 1;
         }
 
-        $profCmd = $this->injectPhpFlags($cmdTokens, $extPath);
+        $profCmd = $this->injectPhpFlags($cmdTokens, $extPath, false);
         $rawTimes = [];
         $idleTimes = [];
         $activeTimes = [];
@@ -1283,7 +1303,7 @@ TEXT;
         return 0;
     }
 
-    private function cmdBuild(): int
+    protected function cmdBuild(): int
     {
         $script = $this->rootDir.'/scripts/build-ext.sh';
         if (!is_file($script)) {
@@ -1297,7 +1317,7 @@ TEXT;
         return $code;
     }
 
-    private function cmdDoctor(): int
+    protected function cmdDoctor(): int
     {
         $preloaded = $this->isPreloadedGlobally();
         $override = trim((string) getenv('ZENDTOP_EXTENSION'));
@@ -1329,34 +1349,19 @@ TEXT;
         return $extValid ? 0 : 1;
     }
 
-    private function canLoadExtension(string $path): bool
+    protected function canLoadExtension(string $path): bool
     {
-        $nullDev = 'Windows' === \PHP_OS_FAMILY ? 'NUL' : '/dev/null';
-        $proc = @proc_open(
-            [PHP_BINARY, '-n', '-d', self::iniSetting('extension', $path), '-r', 'echo extension_loaded("zendtop") ? "OK" : "NO";'],
-            [0 => ['file', $nullDev, 'r'], 1 => ['pipe', 'w'], 2 => ['file', $nullDev, 'w']],
-            $pipes,
-            getcwd() ?: null,
-            getenv(),
-        );
-        if (!\is_resource($proc)) {
-            return false;
-        }
-        $out = trim((string) stream_get_contents($pipes[1]));
-        fclose($pipes[1]);
-        $code = proc_close($proc);
-
-        return 0 === $code && 'OK' === $out;
+        return $this->extensions()->canLoadExtension($path);
     }
 
-    private function cmdVersion(): int
+    protected function cmdVersion(): int
     {
         fwrite(\STDOUT, 'zendtop '.self::VERSION."\n");
 
         return 0;
     }
 
-    private function cmdHelp(bool $full): int
+    protected function cmdHelp(bool $full): int
     {
         $ver = self::VERSION;
         fwrite(\STDOUT, <<<TEXT
@@ -1378,17 +1383,21 @@ TEXT);
 
         fwrite(\STDOUT, <<<'TEXT'
   zendtop watch <dir>               Watch a profile directory
+  zendtop scale --sizes=10,50,200   Check O(1)/O(N)/O(N^2) growth across sizes
+  zendtop leaks <dir-or-files>      Prove or rule out worker memory leaks across GC runs
   zendtop check pr.ztp --no-n1      Fail CI on budgets or regressions
   zendtop bench -- php report.php   Measure overhead
   zendtop build                     Compile the extension
   zendtop doctor                    Check the installation
 
-  serve      --host=127.0.0.1  --port=8000  --docroot=public  [router.php]
-  serve/run  --internals=ob_*  --all-internals
+  serve      --host=127.0.0.1  --port=8000  --docroot=public  --web[=PORT]  [router.php]
+  serve/run  --lines  --sample-ms=2  --sample-only  --no-explain  --internals=ob_*  --all-internals
   run        -o saved.ztp  --html=report.html  -- php <command>
   run/view   --summary  --tab=overview|flame|sql
   diff       --markdown
-  check      [base.ztp] pr.ztp  --no-n1  --max-sql=30  --max-mem=64M  --markdown
+  scale      N1=a.ztp N2=b.ztp ... | --sizes=10,50,200 -- php script.php {n}
+  leaks      <dir | files...>  --json  --fail-on-leak  --fail-on-likely
+  check      [base.ztp] pr.ztp  --no-n1  --no-full-scans  --max-sql=30  --max-mem=64M  --markdown
   html       -o report.html
   bench      --runs=5
 
@@ -1400,239 +1409,15 @@ TEXT);
         return 0;
     }
 
+    /**
+     * Print a compact plain-text summary of a captured profile.
+     */
     public function printSummary(Profile $p, ?string $savedPath = null): void
     {
-        fwrite(\STDOUT, sprintf(
-            "zendtop summary - %s (PHP %s)\n",
-            $p->displayScript(),
-            $p->phpVersion,
-        ));
-        $parts = [
-            'Wall: '.Format::ns($p->wallNs),
-        ];
-        if ($p->cpuNs > 0) {
-            $parts[] = 'CPU: '.Format::ns($p->cpuNs);
-        }
-        $parts[] = 'Peak RAM: '.Format::bytes($p->peakMemBytes).('sampled' === $p->peakMemMode ? ' (sampled)' : '');
-        $parts[] = 'Calls: '.Format::count($p->totalCalls);
-        if ($p->totalSql > 0) {
-            $parts[] = sprintf('SQL: %d (%s)', $p->totalSql, Format::ns($p->totalSqlNs));
-        }
-        if ($p->nPlusOneCount() > 0) {
-            $parts[] = 'N+1: '.$p->nPlusOneCount();
-        }
-        if ($p->totalHttp > 0) {
-            $parts[] = sprintf('HTTP: %d (%s)', $p->totalHttp, Format::ns($p->httpWallNs()));
-        }
-        if ($p->totalRedis > 0) {
-            $parts[] = sprintf('Redis: %d (%s)', $p->totalRedis, Format::ns($p->totalRedisNs));
-        }
-        $txHttp = $p->transactionHttpEvents();
-        if ([] !== $txHttp) {
-            $parts[] = sprintf('TX HTTP: %d (%s)', \count($txHttp), Format::ns($p->transactionHttpWallNs()));
-        }
-        if ($p->sessionNs >= 10_000_000) {
-            $parts[] = 'Session: '.Format::ns($p->sessionNs);
-        }
-        if ($p->gcRuns > 0) {
-            $parts[] = sprintf('GC: %d (%s, %s collected)', $p->gcRuns, Format::ns($p->gcNs), Format::count($p->gcCollected));
-        }
-        if ($p->compileCount > 0) {
-            $parts[] = sprintf('Compile: %d (%s)', $p->compileCount, Format::ns($p->compileNs));
-        }
-        if ('' !== $p->app) {
-            $parts[] = 'App: '.$p->app;
-        }
-        if ($p->processes > 1) {
-            $parts[] = 'Procs: '.$p->processes;
-        }
-        fwrite(\STDOUT, '  '.implode(' | ', $parts)."\n");
-        if ($p->sqlDropped || $p->httpDropped || $p->redisDropped || $p->nodesDropped) {
-            $suffix = $p->nodesDropped ? " and {$p->nodesDropped} call nodes" : '';
-            if ($p->redisDropped > 0) {
-                fwrite(\STDOUT, "  Partial capture. Dropped {$p->sqlDropped} SQL, {$p->httpDropped} HTTP, and {$p->redisDropped} Redis events{$suffix}.\n");
-            } else {
-                fwrite(\STDOUT, "  Partial capture. Dropped {$p->sqlDropped} SQL and {$p->httpDropped} HTTP events{$suffix}.\n");
-            }
-        }
-
-        $internalsNote = match ($p->internalsMode) {
-            'all' => 'all',
-            'custom' => 'default + '.implode(', ', $p->extraInternals).' (untracked roll into caller)',
-            default => 'default (untracked roll into caller self time)',
-        };
-        fwrite(\STDOUT, "  Internals: {$internalsNote}\n");
-
-        $shownSql = 0;
-        foreach ($p->sqlGroups() as $g) {
-            $dtorNote = $p->sqlGroupDtorSummary($g);
-            if (SqlGroup::SEVERITY_OK === $g->severity && null === $dtorNote) {
-                continue;
-            }
-            if ($shownSql >= 5) {
-                break;
-            }
-            $shownSql++;
-            $tag = match ($g->severity) {
-                SqlGroup::SEVERITY_N_PLUS_ONE => $g->identicalRaw ? '[DUP!]' : '[N+1 ]',
-                SqlGroup::SEVERITY_SLOW => '[SLOW]',
-                SqlGroup::SEVERITY_DUP => '[DUP ]',
-                default => '[SQL ]',
-            };
-            $sqlLabel = ($g->async ? 'async ' : '').$g->normalizedSql;
-            if ('' !== $g->driver) {
-                $sqlLabel = '['.$g->driver.'] '.$sqlLabel;
-            }
-            fwrite(\STDOUT, sprintf(
-                "  %s %4dx %8s  %-24s  %s\n",
-                $tag,
-                $g->count,
-                Format::ns($g->totalNs),
-                Format::truncate($g->tableLocation(), 24),
-                Format::truncate($sqlLabel, 72),
-            ));
-            if (null !== $dtorNote) {
-                fwrite(\STDOUT, "         └─ {$dtorNote}\n");
-            }
-        }
-
-        $shownHttp = 0;
-        foreach ($p->httpGroups() as $hg) {
-            if (HttpGroup::SEVERITY_OK === $hg->severity) {
-                continue;
-            }
-            if ($shownHttp >= 3) {
-                break;
-            }
-            $shownHttp++;
-            $tag = HttpGroup::SEVERITY_N_PLUS_ONE === $hg->severity ? '[LOOP]' : '[SLOW]';
-            fwrite(\STDOUT, sprintf(
-                "  %s %4dx %8s  %-24s  %s\n",
-                $tag,
-                $hg->count,
-                Format::ns($hg->wallNs()),
-                Format::truncate($hg->tableLocation(), 24),
-                Format::truncate($hg->normalizedUrl, 72),
-            ));
-        }
-        foreach (\array_slice($p->httpChains(), 0, 2) as $chain) {
-            if ($chain->saveableNs() < 2_000_000) {
-                continue;
-            }
-            fwrite(\STDOUT, sprintf(
-                "  [SEQ ] %4dx %8s  %-24s  longest %s\n",
-                $chain->count,
-                Format::ns($chain->totalNs),
-                Format::truncate($chain->tableLocation(), 24),
-                Format::ns($chain->longestNs),
-            ));
-        }
-
-        $shownRedis = 0;
-        foreach ($p->redisGroups() as $rg) {
-            $dtorNote = $p->redisGroupDtorSummary($rg);
-            if (RedisGroup::SEVERITY_OK === $rg->severity && 'direct' === $rg->mode && null === $dtorNote) {
-                continue;
-            }
-            if ($shownRedis >= 4) {
-                break;
-            }
-            $shownRedis++;
-            $tag = match (true) {
-                RedisGroup::SEVERITY_LOOP === $rg->severity => '[LOOP]',
-                RedisGroup::SEVERITY_FAIL === $rg->severity => '[FAIL]',
-                RedisGroup::SEVERITY_SLOW === $rg->severity => '[SLOW]',
-                'pipeline' === $rg->mode => '[PIPE]',
-                'multi' === $rg->mode => '[MLTI]',
-                default => '[RDS ]',
-            };
-            fwrite(\STDOUT, sprintf(
-                "  %s %4dx %8s  %-24s  %s\n",
-                $tag,
-                $rg->count,
-                Format::ns($rg->totalNs),
-                Format::truncate($rg->tableLocation(), 24),
-                Format::truncate($rg->summaryLabel(), 72),
-            ));
-            if (null !== $dtorNote) {
-                fwrite(\STDOUT, "         └─ {$dtorNote}\n");
-            }
-        }
-
-        foreach ($p->diagnostics() as $diag) {
-            if (Diagnostic::KIND_TX_HTTP === $diag->kind) {
-                fwrite(\STDOUT, sprintf(
-                    "  [TX  ] %8s  %-24s  %s\n",
-                    $diag->impact,
-                    Format::truncate($diag->shortLocation(), 24),
-                    $diag->summary,
-                ));
-                break;
-            }
-        }
-        foreach ($p->diagnostics() as $diag) {
-            if (Diagnostic::KIND_SESSION === $diag->kind) {
-                fwrite(\STDOUT, sprintf(
-                    "  [SESS] %8s  %-24s  %s\n",
-                    $p->sessionMaxNs > 0 ? 'max '.Format::ns($p->sessionMaxNs) : 'total '.Format::ns($p->sessionNs),
-                    Format::truncate($diag->shortLocation(), 24),
-                    $diag->advice,
-                ));
-                break;
-            }
-        }
-
-        $sortedFuncs = $p->sortedFuncs('self_ns');
-        $hotFuncs = [];
-        foreach ($sortedFuncs as $f) {
-            if ($f->selfNs <= 0) {
-                continue;
-            }
-            if ($f->isEngineSynthetic()
-                || ($f->internal && (
-                    str_starts_with($f->name, 'PDO')
-                    || str_starts_with($f->name, 'mysqli')
-                    || str_starts_with($f->name, 'SQLite3')
-                    || str_starts_with($f->name, 'pg_')
-                    || str_starts_with($f->name, 'curl_')
-                    || str_starts_with($f->name, 'Redis::')
-                    || str_starts_with($f->name, 'RedisCluster::')
-                ))
-            ) {
-                continue;
-            }
-            $hotFuncs[] = $f;
-            if (\count($hotFuncs) >= 3) {
-                break;
-            }
-        }
-        if ([] === $hotFuncs) {
-            foreach (\array_slice($sortedFuncs, 0, 3) as $f) {
-                if ($f->selfNs > 0) {
-                    $hotFuncs[] = $f;
-                }
-            }
-        }
-        $totalTime = $p->totalMetric('time');
-        foreach ($hotFuncs as $f) {
-            fwrite(\STDOUT, sprintf(
-                "  [HOT ] %5s %8s  %-24s  %s (%sx, %s incl, %s)\n",
-                Format::pct($f->selfNs, $totalTime),
-                Format::ns($f->selfNs),
-                Format::truncate($f->shortLocation(), 24),
-                Format::shortName($f->name, 40),
-                Format::count($f->calls),
-                Format::ns($f->inclNs),
-                Format::bytes($f->inclAlloc),
-            ));
-        }
-
-        if (null !== $savedPath && '' !== $savedPath) {
-            fwrite(\STDOUT, "  Profile: {$savedPath}\n");
-        }
+        SummaryPrinter::print($p, $savedPath);
     }
 
-    private function createDriver(): TerminalDriver
+    public function createDriver(): TerminalDriver
     {
         if (NativeTerminalDriver::isAvailable()) {
             return new NativeTerminalDriver();
@@ -1647,12 +1432,12 @@ TEXT);
         return new PosixTerminalDriver();
     }
 
-    private function isPreloadedGlobally(): bool
+    public function isPreloadedGlobally(): bool
     {
         return \extension_loaded('zendtop') && '1' !== getenv('ZENDTOP_TUI_REEXEC');
     }
 
-    private function isInteractiveTty(): bool
+    public function isInteractiveTty(): bool
     {
         if ('1' === trim((string) getenv('ZENDTOP_NON_INTERACTIVE'))) {
             return false;
@@ -1662,7 +1447,7 @@ TEXT);
     }
 
     /** @param list<string> $args */
-    private function shouldReexecForNativeTty(string $cmd, array $args): bool
+    protected function shouldReexecForNativeTty(string $cmd, array $args): bool
     {
         if ('1' === trim((string) getenv('ZENDTOP_TUI_REEXEC')) || '1' === trim((string) getenv('ZENDTOP_NO_REEXEC'))) {
             return false;
@@ -1731,7 +1516,7 @@ TEXT);
     }
 
     /** @param list<string> $args */
-    private static function runArgsHaveCommand(array $args): bool
+    protected static function runArgsHaveCommand(array $args): bool
     {
         for ($i = 0, $n = \count($args); $i < $n; $i++) {
             $a = $args[$i];
@@ -1752,7 +1537,7 @@ TEXT);
         return false;
     }
 
-    private function cmdInteractiveHome(): int
+    protected function cmdInteractiveHome(): int
     {
         $cwd = getcwd() ?: '.';
         $docrootHint = is_dir($cwd.'/public') ? 'public/' : basename($cwd);
@@ -1795,7 +1580,7 @@ TEXT);
         };
     }
 
-    private function cmdInteractiveServe(): int
+    protected function cmdInteractiveServe(): int
     {
         $cwd = getcwd() ?: '.';
         $defaultDoc = is_dir($cwd.'/public') ? 'public' : '.';
@@ -1827,7 +1612,7 @@ TEXT);
         return $this->cmdServe(['--port='.$port, '--docroot='.$doc]);
     }
 
-    private function cmdInteractiveWatch(): int
+    protected function cmdInteractiveWatch(): int
     {
         $defaultDir = sys_get_temp_dir().\DIRECTORY_SEPARATOR.'zendtop-watch';
         try {
@@ -1913,7 +1698,7 @@ TEXT);
         return $this->cmdWatch([$dir]);
     }
 
-    private function promptInteractiveMultiProjectWatch(): int
+    protected function promptInteractiveMultiProjectWatch(): int
     {
         $raw = ChoiceMenu::text(
             $this->createDriver(),
@@ -1980,7 +1765,7 @@ TEXT);
     }
 
     /** @return list<string>|null */
-    private function pickInteractiveRunArgs(bool $askOutput = true): ?array
+    protected function pickInteractiveRunArgs(bool $askOutput = true): ?array
     {
         $cwd = getcwd() ?: '.';
         $scripts = self::discoverPhpScripts($cwd);
@@ -2054,7 +1839,7 @@ TEXT);
         return ['--', ...$cmdTokens];
     }
 
-    private function pickInteractiveZtpFile(string $title, ?string $exclude = null): ?string
+    public function pickInteractiveZtpFile(string $title, ?string $exclude = null): ?string
     {
         $cwd = getcwd() ?: '.';
         $files = self::discoverZtpFiles($cwd, $exclude);
@@ -2092,7 +1877,7 @@ TEXT);
      * @param list<string> $files
      * @return array{rules: array<string, mixed>, markdown: bool, hint: string}|null
      */
-    private function pickInteractiveCheckPreset(array $files): ?array
+    public function pickInteractiveCheckPreset(array $files): ?array
     {
         $isCompare = 2 === \count($files);
 
@@ -2107,6 +1892,7 @@ TEXT);
             ['C', 'Max 30 SQL queries', 'max_sql', 30],
             ['D', 'Max 64 MB peak memory', 'max_mem', '64M'],
             ['E', 'Max 200 ms wall time', 'max_wall', '200ms'],
+            ['G', 'Fail on SQL full table scans', 'no_full_scans', true],
         ];
         $options = [];
         foreach ($choices as [$letter, $label, $key, $value]) {
@@ -2122,7 +1908,7 @@ TEXT);
             implode(' -> ', $files),
             $isCompare ? 'Which regression gates should fail CI?' : 'Which checks should fail CI?',
             $options,
-            'Space or A-F toggle · ↑/↓ move · Enter run · Esc cancel',
+            'Space or A-G toggle · ↑/↓ move · Enter run · Esc cancel',
         );
         $picked = $menu->pickMany($this->createDriver(), [0, 1]);
         if (null === $picked) {
@@ -2224,7 +2010,7 @@ TEXT);
         return \array_slice($found, 0, $limit);
     }
 
-    private static function looksLikePhpScript(string $path): bool
+    protected static function looksLikePhpScript(string $path): bool
     {
         if (str_ends_with(strtolower($path), '.php')) {
             return true;
@@ -2332,189 +2118,27 @@ TEXT);
 
     public function resolveExtensionPath(): ?string
     {
-        $override = trim((string) getenv('ZENDTOP_EXTENSION'));
-        if ('' !== $override) {
-            if (is_file($override) && is_readable($override)) {
-                $head = @file_get_contents($override, false, null, 0, 4);
-                if (\is_string($head) && self::looksLikeSharedLibrary($head)) {
-                    return $override;
-                }
-            }
-
-            return null;
-        }
-
-        $extFile = 'Windows' === \PHP_OS_FAMILY ? 'php_zendtop.dll' : 'zendtop.so';
-        $candidates = [
-            $this->rootDir.'/ext/modules/'.$extFile,
-        ];
-
-        $cached = $this->cachedBinaryPath();
-        if (null !== $cached) {
-            $candidates[] = $cached;
-        }
-
-        foreach ($candidates as $c) {
-            if ('' !== $c && is_file($c) && is_readable($c)) {
-                $head = @file_get_contents($c, false, null, 0, 4);
-                if (\is_string($head) && self::looksLikeSharedLibrary($head)) {
-                    return $c;
-                }
-            }
-        }
-
-        return null;
+        return $this->extensions()->resolveExtensionPath();
     }
 
-    private function ensureExtensionPath(): ?string
+    public function ensureExtensionPath(): ?string
     {
-        $existing = $this->resolveExtensionPath();
-        if (null !== $existing || '' !== trim((string) getenv('ZENDTOP_EXTENSION'))) {
-            return $existing;
-        }
-
-        $downloaded = $this->downloadPrebuiltExtension();
-        if (null !== $downloaded) {
-            return $downloaded;
-        }
-
-        if ('Windows' !== \PHP_OS_FAMILY && 0 === $this->cmdBuild()) {
-            return $this->resolveExtensionPath();
-        }
-
-        return null;
-    }
-
-    private function cachedBinaryPath(): ?string
-    {
-        $asset = $this->prebuiltAssetName();
-        if (null === $asset) {
-            return null;
-        }
-        if ('Windows' === \PHP_OS_FAMILY) {
-            $base = getenv('LOCALAPPDATA') ?: getenv('USERPROFILE') ?: sys_get_temp_dir();
-
-            return rtrim($base, '\\/').\DIRECTORY_SEPARATOR.'zendtop'.\DIRECTORY_SEPARATOR.'v'.self::VERSION.'-'.$asset;
-        }
-        $home = getenv('HOME') ?: sys_get_temp_dir();
-
-        return rtrim($home, '/').'/.cache/zendtop/v'.self::VERSION.'-'.$asset;
-    }
-
-    private function prebuiltAssetName(): ?string
-    {
-        if ('Windows' === \PHP_OS_FAMILY) {
-            $arch = \PHP_INT_SIZE === 8 ? 'x64' : null;
-            if (null === $arch) {
-                return null;
-            }
-            $ts = \PHP_ZTS ? 'ts' : 'nts';
-
-            return sprintf('php_zendtop-php%d.%d-win-%s-%s.dll', \PHP_MAJOR_VERSION, \PHP_MINOR_VERSION, $arch, $ts);
-        }
-
-        if (\PHP_ZTS) {
-            return null;
-        }
-        $os = match (\PHP_OS_FAMILY) {
-            'Darwin' => 'darwin',
-            'Linux' => self::isMuslLinux() ? 'linux-musl' : 'linux',
-            default => null,
-        };
-        if (null === $os) {
-            return null;
-        }
-        $machine = strtolower(php_uname('m'));
-        $arch = match (true) {
-            str_contains($machine, 'arm64') || str_contains($machine, 'aarch64') => 'arm64',
-            str_contains($machine, 'x86_64') || str_contains($machine, 'amd64') => 'x86_64',
-            default => null,
-        };
-        if (null === $arch) {
-            return null;
-        }
-
-        return sprintf('zendtop-php%d.%d-%s-%s.so', \PHP_MAJOR_VERSION, \PHP_MINOR_VERSION, $os, $arch);
-    }
-
-    private static function isMuslLinux(): bool
-    {
-        if (is_file('/etc/alpine-release')) {
-            return true;
-        }
-
-        return [] !== (glob('/lib/ld-musl-*.so*') ?: []);
-    }
-
-    private function downloadPrebuiltExtension(): ?string
-    {
-        $asset = $this->prebuiltAssetName();
-        $dest = $this->cachedBinaryPath();
-        if (null === $asset || null === $dest) {
-            return null;
-        }
-
-        $dir = \dirname($dest);
-        if (!is_dir($dir) && !@mkdir($dir, 0755, true) && !is_dir($dir)) {
-            return null;
-        }
-
-        $baseUrl = sprintf('https://github.com/prateekbhujel/zendtop/releases/download/v%s', self::VERSION);
-        $url = $baseUrl.'/'.$asset;
-        fwrite(\STDERR, "Downloading prebuilt {$asset}...\n");
-
-        $bin = self::fetchUrl($url);
-        if (null === $bin || \strlen($bin) < 4096 || !self::looksLikeSharedLibrary($bin)) {
-            return null;
-        }
-
-        $sums = self::fetchUrl($baseUrl.'/SHA256SUMS.txt') ?? self::fetchUrl($baseUrl.'/SHA256SUMS');
-        if (null === $sums || !self::verifyAssetChecksum($bin, $sums, $asset)) {
-            fwrite(\STDERR, "Checksum verification failed for {$asset}; refusing to install unverified binary.\n");
-
-            return null;
-        }
-
-        $tmp = $dest.'.tmp.'.getmypid();
-        if (false === @file_put_contents($tmp, $bin)) {
-            return null;
-        }
-        @chmod($tmp, 0755);
-        if (!@rename($tmp, $dest)) {
-            @unlink($tmp);
-
-            return null;
-        }
-
-        return $dest;
+        return $this->extensions()->ensureExtensionPath();
     }
 
     public static function parseSha256Sums(string $content, string $asset): ?string
     {
-        foreach (preg_split('/\r?\n/', $content) ?: [] as $line) {
-            $line = trim($line);
-            if ('' === $line || str_starts_with($line, '#')) {
-                continue;
-            }
-            if (preg_match('/^([0-9a-fA-F]{64})\s+\*?(.+)$/', $line, $m)) {
-                $name = basename(trim($m[2]));
-                if ($name === $asset) {
-                    return strtolower($m[1]);
-                }
-            }
-        }
-
-        return null;
+        return ExtensionManager::parseSha256Sums($content, $asset);
     }
 
     public static function verifyAssetChecksum(string $bytes, string $sumsContent, string $asset): bool
     {
-        $expected = self::parseSha256Sums($sumsContent, $asset);
-        if (null === $expected) {
-            return false;
-        }
+        return ExtensionManager::verifyAssetChecksum($bytes, $sumsContent, $asset);
+    }
 
-        return hash_equals($expected, hash('sha256', $bytes));
+    protected function extensions(): ExtensionManager
+    {
+        return $this->extensions ??= new ExtensionManager($this->rootDir);
     }
 
     public static function buildServeRouterCode(string $docroot, string $indexFile): string
@@ -2589,7 +2213,7 @@ require \$indexReal;
 PHP;
     }
 
-    private static function saveProfileFile(string $src, string $dest): bool
+    protected static function saveProfileFile(string $src, string $dest): bool
     {
         if (@rename($src, $dest)) {
             return true;
@@ -2619,58 +2243,7 @@ PHP;
         return true;
     }
 
-    private static function fetchUrl(string $url): ?string
-    {
-        if (\filter_var(\ini_get('allow_url_fopen'), \FILTER_VALIDATE_BOOLEAN)) {
-            $ctx = stream_context_create([
-                'http' => [
-                    'timeout' => 20,
-                    'follow_location' => 1,
-                    'user_agent' => 'zendtop/'.self::VERSION,
-                ],
-            ]);
-            $bin = @file_get_contents($url, false, $ctx);
-            if (\is_string($bin) && '' !== $bin) {
-                return $bin;
-            }
-        }
-
-        // Fallback to curl CLI when allow_url_fopen is disabled or TLS streams fail
-        $proc = @proc_open(
-            ['curl', '-fsSL', '--max-time', '25', $url],
-            [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
-            $pipes,
-        );
-        if (!\is_resource($proc)) {
-            return null;
-        }
-        fclose($pipes[0]);
-        $out = stream_get_contents($pipes[1]);
-        fclose($pipes[1]);
-        fclose($pipes[2]);
-        $code = proc_close($proc);
-
-        return 0 === $code && \is_string($out) && '' !== $out ? $out : null;
-    }
-
-    private static function looksLikeSharedLibrary(string $bytes): bool
-    {
-        if ('MZ' === substr($bytes, 0, 2)) {
-            return true;
-        }
-        $magic = substr($bytes, 0, 4);
-
-        return "\x7fELF" === $magic
-            || "\xcf\xfa\xed\xfe" === $magic
-            || "\xfe\xed\xfa\xcf" === $magic
-            || "\xca\xfe\xba\xbe" === $magic;
-    }
-
-    /**
-     * @param list<string> $cmd
-     * @return list<string>
-     */
-    private function injectPhpFlags(array $cmd, ?string $extPath): array
+    public function injectPhpFlags(array $cmd, ?string $extPath, ?bool $explain = null): array
     {
         $flags = [];
         if (null !== $extPath) {
@@ -2683,6 +2256,10 @@ PHP;
         $flags[] = 'zendtop.output_dir=';
         $flags[] = '-d';
         $flags[] = 'zendtop.trigger=';
+        if (null !== $explain) {
+            $flags[] = '-d';
+            $flags[] = 'zendtop.explain='.($explain ? '1' : '0');
+        }
         foreach (self::CAPTURE_SETTINGS as $setting) {
             $flags[] = '-d';
             $flags[] = $setting;
@@ -2695,8 +2272,16 @@ PHP;
      * @param list<string> $cmd
      * @return list<string>
      */
-    private function buildRunCommand(array $cmd, ?string $extPath, ?string $outDir, bool $allInternals, string $internalsSpec = ''): array
-    {
+    protected function buildRunCommand(
+        array $cmd,
+        ?string $extPath,
+        ?string $outDir,
+        bool $allInternals,
+        string $internalsSpec = '',
+        int $sampleMs = 0,
+        bool $sampleOnly = false,
+        ?bool $explain = null,
+    ): array {
         $flags = [];
         if (null !== $extPath) {
             $flags[] = '-d';
@@ -2709,6 +2294,10 @@ PHP;
             $flags[] = self::iniSetting('zendtop.output_dir', $outDir);
             $flags[] = '-d';
             $flags[] = 'zendtop.trigger=';
+            if (null !== $explain) {
+                $flags[] = '-d';
+                $flags[] = 'zendtop.explain='.($explain ? '1' : '0');
+            }
             if ($allInternals) {
                 $flags[] = '-d';
                 $flags[] = 'zendtop.all_internals=1';
@@ -2716,6 +2305,14 @@ PHP;
             if ('' !== $internalsSpec) {
                 $flags[] = '-d';
                 $flags[] = self::iniSetting('zendtop.internals', $internalsSpec);
+            }
+            if ($sampleMs > 0) {
+                $flags[] = '-d';
+                $flags[] = 'zendtop.sample_interval_ms='.$sampleMs;
+            }
+            if ($sampleOnly) {
+                $flags[] = '-d';
+                $flags[] = 'zendtop.sample_only=1';
             }
         }
 
@@ -2727,7 +2324,7 @@ PHP;
         return $key.'="'.self::sanitizeIniValue($value).'"';
     }
 
-    private static function sanitizeIniValue(string $value): string
+    protected static function sanitizeIniValue(string $value): string
     {
         return str_replace(['"', "\r", "\n", "\0"], '', $value);
     }
@@ -2737,7 +2334,7 @@ PHP;
      * @param list<string> $flags
      * @return list<string>
      */
-    private static function prependPhpFlags(array $cmd, array $flags): array
+    protected static function prependPhpFlags(array $cmd, array $flags): array
     {
         $first = $cmd[0];
         $hasDir = str_contains($first, '/') || str_contains($first, '\\');
@@ -2753,7 +2350,7 @@ PHP;
     }
 
     /** @param list<string> $cmd */
-    private static function hasNoIniFlag(array $cmd): bool
+    public static function hasNoIniFlag(array $cmd): bool
     {
         $start = 0;
         $base = strtolower(basename($cmd[0] ?? ''));
@@ -2777,7 +2374,7 @@ PHP;
         return false;
     }
 
-    private static function removeDirRecursive(string $dir): void
+    protected static function removeDirRecursive(string $dir): void
     {
         if (!is_dir($dir)) {
             return;
@@ -2796,7 +2393,7 @@ PHP;
         @rmdir($dir);
     }
 
-    private function parseTab(string $name): int
+    protected function parseTab(string $name): int
     {
         return match (strtolower($name)) {
             'flame', 'flamegraph', '2' => AppState::TAB_FLAME,
@@ -2811,7 +2408,7 @@ PHP;
      * @param array<string, string> $env
      * @return array{0: int, 1: int}
      */
-    private function timeCommand(array $cmd, array $env): array
+    protected function timeCommand(array $cmd, array $env): array
     {
         $nullDev = 'Windows' === \PHP_OS_FAMILY ? 'NUL' : '/dev/null';
         $t0 = hrtime(true);
