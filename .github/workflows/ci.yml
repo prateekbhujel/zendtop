@@ -13,6 +13,10 @@ on:
   # Required checks must also run on documentation pull requests.
   pull_request:
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   unix:
     name: PHP ${{ matrix.php }} (${{ matrix.os }})
@@ -35,7 +39,7 @@ jobs:
             php: '8.4'
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Setup PHP
         uses: shivammathur/setup-php@v2
@@ -59,7 +63,7 @@ jobs:
         php: ['8.2', '8.3', '8.4', '8.5']
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Build and test inside Alpine (musl)
         run: |
@@ -86,7 +90,7 @@ jobs:
             ts: nts
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - id: setup-php-sdk
         uses: php/setup-php-sdk@v0.12

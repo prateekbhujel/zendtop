@@ -93,7 +93,7 @@ jobs:
   perf:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: shivammathur/setup-php@v2
         with:
           php-version: '8.4'
@@ -101,7 +101,7 @@ jobs:
       - run: composer install --no-interaction --no-progress
       - run: vendor/bin/zendtop run -o pr.ztp --html=flamegraph.html vendor/bin/phpunit tests/Feature/OrdersTest.php
       - run: vendor/bin/zendtop check pr.ztp --markdown >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: zendtop-flamegraph
@@ -138,7 +138,7 @@ jobs:
   perf:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: composer install --no-interaction --no-progress
       - run: vendor/bin/zendtop run -o pr.ztp vendor/bin/phpunit tests/Feature/OrdersTest.php
       - run: vendor/bin/zendtop check pr.ztp

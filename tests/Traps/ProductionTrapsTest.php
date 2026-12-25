@@ -1155,8 +1155,16 @@ PHP);
         $state = new \ZendTop\Tui\AppState($pBefore);
         $ovFrame = \ZendTop\Tui\Ansi::strip(\ZendTop\Tui\DashboardRenderer::renderFrame($state, 108, 30, true));
         $this->assertStringContainsString('SUBQ', $ovFrame);
+        $subqIndex = null;
+        foreach ($pBefore->sqlGroups() as $idx => $sg) {
+            if (null !== $sg->plan && $sg->plan->hasCorrelatedSubquery) {
+                $subqIndex = $idx;
+                break;
+            }
+        }
+        $this->assertNotNull($subqIndex, 'Expected correlated subquery group in SQL tab');
         $state->tab = \ZendTop\Tui\AppState::TAB_SQL;
-        $state->sqlCursor = 2; // Select the SUBQ row
+        $state->sqlCursor = $subqIndex;
         $sqlFrame = \ZendTop\Tui\Ansi::strip(\ZendTop\Tui\DashboardRenderer::renderFrame($state, 108, 30, true));
         $this->assertStringContainsString('Query Plan', $sqlFrame);
         $this->assertStringContainsString('CORRELATED SCALAR SUBQUERY', $sqlFrame);
