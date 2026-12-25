@@ -11,11 +11,11 @@ zendtop check [FAIL] - demo_slow.php
   [PASS] Peak memory        8.02 MB                      (limit <= 64.00 MB)
 ```
 
-| Exit status | Meaning |
+| Exit status | Meaning in CI/CD |
 | --- | --- |
-| `0` | Every rule passed. |
-| `1` | A rule failed or the capture lacked data needed to check it. |
-| `2` | Check the command, rules, configuration and input files. |
+| `0` | **Green build:** every rule passed. |
+| `1` | **Red build:** a rule failed (for example an N+1 loop or full table scan was found) or the capture lacked data needed to verify it. |
+| `2` | **Red build (config error):** invalid flag, missing rules, or unreadable profile file. |
 
 Use fixed inputs. Query and HTTP counts are usually more repeatable than timings on a shared runner. Worker mode samples peak memory at call boundaries, so `--max-mem` and `--max-mem-delta` fail on sampled worker profiles.
 
@@ -45,7 +45,14 @@ Available flags:
 - `--max-sql-delta=0|10%`, `--max-http-delta=0|10%`, `--max-mem-delta=5M|10%`, `--max-wall-delta=50ms|20%`: allowed growth vs baseline
 - `--markdown`: format output as Markdown for PR comments or job summaries
 
-Passing two profile files requires at least one baseline flag, and you can combine absolute budgets with baseline rules (for example `--no-n1 --max-sql-delta=0`). To check multiple profiles independently, run `zendtop check` on each file.
+Passing two profile files requires at least one baseline flag, and you can combine absolute budgets with baseline rules (for example `--no-n1 --no-full-scans --max-sql-delta=0`). To check multiple profiles independently, run `zendtop check` on each file.
+
+You can also gate scaling regressions and long-lived worker leaks in CI using the same exit-code contract (`0` pass, `1` fail):
+
+```sh
+zendtop scale 10=n10.ztp 50=n50.ztp 200=n200.ztp --no-quadratic --max-sql-order=constant
+zendtop leaks /tmp/worker-captures --fail-on-leak
+```
 
 ## Zero-flag config (`zendtop.json`)
 

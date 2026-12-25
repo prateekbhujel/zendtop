@@ -310,6 +310,7 @@ function renderLayout(string $title, string $activeNav, string $bodyHtml, string
         ['id' => 'workflows', 'label' => 'Workflows', 'href' => $baseUrl.'/workflows/'],
         ['id' => 'production', 'label' => 'Production', 'href' => $baseUrl.'/production/'],
         ['id' => 'ci', 'label' => 'CI/CD', 'href' => $baseUrl.'/ci/'],
+        ['id' => 'agents', 'label' => 'AI agents', 'href' => $baseUrl.'/agents/'],
     ];
 
     $navHtml = '';
@@ -318,43 +319,58 @@ function renderLayout(string $title, string $activeNav, string $bodyHtml, string
         $navHtml .= '<a href="'.$item['href'].'"'.$cls.'>'.escapeHtml($item['label']).'</a>';
     }
 
-    $pageTitle = 'home' === $activeNav ? 'zendtop - Terminal profiler for PHP' : $title.' - zendtop';
+    $pageTitle = 'home' === $activeNav ? 'zendtop - PHP profiler with automatic SQL EXPLAIN' : $title.' - zendtop';
 
     return <<<HTML
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-theme="dark">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{$pageTitle}</title>
 <link rel="icon" type="image/svg+xml" href="{$baseUrl}/demo/icon.svg">
-<meta name="description" content="PHP profiler built on zend_observer. Automatic SQL EXPLAIN, 1ms line sampling, O(N^2) scaling checks, worker memory leak detection, terminal and local web UI, and CI gates.">
+<meta name="description" content="PHP profiler that catches bad SQL plans, O(N^2) loops, and worker memory leaks before prod. Built on zend_observer.">
+<script>
+try {
+  var saved = localStorage.getItem('zt-docs-theme');
+  if (saved === 'light' || saved === 'dark') document.documentElement.setAttribute('data-theme', saved);
+} catch (e) {}
+</script>
 <style>
-:root {
-  --bg: #faf9f5;
-  --surface: #f7f7f5;
-  --border: #e5e5e2;
-  --text: #27272a;
-  --ink: #09090b;
-  --muted: #646468;
-  --accent: #a44918;
-  --code-bg: #f4f4f1;
+:root, html[data-theme="dark"] {
+  --bg: #0a0a0d;
+  --surface: #111116;
+  --surface-2: #17171f;
+  --border: #24242d;
+  --border-strong: #353543;
+  --text: #dbd8e2;
+  --ink: #f5f3f8;
+  --muted: #8a8796;
+  --accent: #e0243c;
+  --accent-hover: #ff4760;
+  --accent-soft: rgba(224, 36, 60, 0.13);
+  --accent-border: rgba(224, 36, 60, 0.42);
+  --code-bg: #15151c;
   --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
   --sans: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
 }
-@media (prefers-color-scheme: dark) {
-  :root {
-    --bg: #131315;
-    --surface: #1a1a1d;
-    --border: #333339;
-    --text: #e4e2dc;
-    --ink: #f5f3ed;
-    --muted: #a6a39b;
-    --accent: #e08e4a;
-    --code-bg: #222226;
-  }
+html[data-theme="light"] {
+  --bg: #fbfaf9;
+  --surface: #f4f2f0;
+  --surface-2: #ebe8e5;
+  --border: #e1ddda;
+  --border-strong: #cdc7c2;
+  --text: #27252b;
+  --ink: #100f13;
+  --muted: #65606c;
+  --accent: #c41a31;
+  --accent-hover: #9d1225;
+  --accent-soft: rgba(196, 26, 49, 0.08);
+  --accent-border: rgba(196, 26, 49, 0.34);
+  --code-bg: #efeae7;
 }
 * { box-sizing: border-box; }
+html { border-top: 2px solid var(--accent); }
 html, body {
   margin: 0;
   padding: 0;
@@ -365,25 +381,32 @@ html, body {
   line-height: 1.65;
   -webkit-font-smoothing: antialiased;
 }
-a { color: var(--accent); text-decoration: none; }
+a { color: var(--accent-hover); text-decoration: none; }
 a:hover { text-decoration: underline; }
 .shell {
-  max-width: 1080px;
+  max-width: 1100px;
   margin: 0 auto;
   display: grid;
-  grid-template-columns: 204px minmax(0, 1fr);
-  min-height: 100vh;
+  grid-template-columns: 218px minmax(0, 1fr);
+  min-height: calc(100vh - 2px);
 }
 .sidebar {
   border-right: 1px solid var(--border);
   padding: 28px 20px;
   position: sticky;
   top: 0;
-  height: 100vh;
+  height: calc(100vh - 2px);
   display: flex;
   flex-direction: column;
   justify-content: space-between;
   overflow-y: auto;
+}
+.brand-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 24px;
 }
 .brand {
   display: flex;
@@ -392,9 +415,10 @@ a:hover { text-decoration: underline; }
   font-family: var(--mono);
   font-weight: 700;
   font-size: 16px;
+  letter-spacing: -0.02em;
   color: var(--ink);
-  margin-bottom: 22px;
 }
+.brand-accent { color: var(--accent); }
 .brand-icon {
   width: 24px;
   height: 24px;
@@ -405,9 +429,14 @@ a:hover { text-decoration: underline; }
 }
 .brand:hover { text-decoration: none; }
 .ver {
-  font-size: 12px;
-  font-weight: 400;
-  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--accent-hover);
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-border);
+  border-radius: 4px;
+  padding: 1px 6px;
 }
 .nav {
   display: flex;
@@ -416,7 +445,7 @@ a:hover { text-decoration: underline; }
 }
 .nav a {
   display: block;
-  padding: 5px 0 5px 10px;
+  padding: 6px 0 6px 11px;
   border-left: 2px solid transparent;
   color: var(--muted);
   font-size: 14px;
@@ -429,6 +458,7 @@ a:hover { text-decoration: underline; }
   border-left-color: var(--accent);
   color: var(--ink);
   font-weight: 600;
+  background: linear-gradient(90deg, var(--accent-soft), transparent);
 }
 .side-meta {
   border-top: 1px solid var(--border);
@@ -436,7 +466,7 @@ a:hover { text-decoration: underline; }
   margin-top: 24px;
   display: flex;
   flex-direction: column;
-  gap: 5px;
+  gap: 6px;
   font-size: 13px;
 }
 .side-meta a {
@@ -444,28 +474,50 @@ a:hover { text-decoration: underline; }
   font-family: var(--mono);
   font-size: 12.5px;
 }
-.side-meta a:hover { color: var(--ink); }
+.side-meta a:hover { color: var(--ink); text-decoration: none; }
+.theme-btn {
+  margin-top: 8px;
+  align-self: flex-start;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 11.5px;
+  padding: 4px 9px;
+  cursor: pointer;
+}
+.theme-btn:hover { color: var(--ink); border-color: var(--accent-border); }
 main {
-  padding: 36px 40px 56px;
+  padding: 36px 44px 60px;
   min-width: 0;
   overflow-wrap: anywhere;
-  max-width: 860px;
+  max-width: 880px;
   width: 100%;
 }
+.kicker {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--accent-hover);
+  margin: 0 0 10px;
+}
 h1 {
-  font-size: 28px;
-  line-height: 1.25;
+  font-size: 30px;
+  line-height: 1.2;
   color: var(--ink);
   margin: 0 0 12px;
-  letter-spacing: -0.02em;
+  letter-spacing: -0.025em;
 }
 h2 {
   font-size: 19px;
   color: var(--ink);
-  margin: 34px 0 12px;
-  padding-bottom: 6px;
+  margin: 36px 0 12px;
+  padding-bottom: 7px;
   border-bottom: 1px solid var(--border);
-  letter-spacing: -0.01em;
+  letter-spacing: -0.015em;
 }
 h3 {
   font-size: 15.5px;
@@ -480,6 +532,16 @@ code {
   font-family: var(--mono);
   font-size: 13px;
   background: var(--code-bg);
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  padding: 1px 5px;
+  color: var(--ink);
+}
+kbd {
+  font-family: var(--mono);
+  font-size: 12px;
+  background: var(--surface-2);
+  border: 1px solid var(--border-strong);
   border-radius: 3px;
   padding: 1px 5px;
   color: var(--ink);
@@ -487,7 +549,8 @@ code {
 .code-wrap {
   margin: 10px 0 18px;
   border: 1px solid var(--border);
-  border-radius: 5px;
+  border-left: 2px solid var(--accent);
+  border-radius: 4px;
   background: var(--surface);
   overflow: hidden;
 }
@@ -495,7 +558,8 @@ code {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 4px 10px;
+  padding: 5px 12px;
+  background: var(--surface-2);
   border-bottom: 1px solid var(--border);
   font-family: var(--mono);
   font-size: 11.5px;
@@ -503,17 +567,18 @@ code {
 }
 .copy-btn {
   background: transparent;
-  border: none;
+  border: 1px solid transparent;
+  border-radius: 3px;
   color: var(--muted);
   font-family: var(--mono);
   font-size: 11.5px;
-  padding: 2px 4px;
+  padding: 2px 6px;
   cursor: pointer;
 }
-.copy-btn:hover { color: var(--ink); }
+.copy-btn:hover { color: var(--ink); border-color: var(--border-strong); }
 pre {
   margin: 0;
-  padding: 12px 14px;
+  padding: 13px 14px;
   overflow-x: auto;
   font-family: var(--mono);
   font-size: 13px;
@@ -521,23 +586,26 @@ pre {
 }
 pre code {
   background: none;
+  border: none;
   padding: 0;
   color: var(--ink);
 }
 blockquote {
   margin: 14px 0;
-  padding: 4px 0 4px 14px;
-  border-left: 2px solid var(--border);
+  padding: 8px 14px;
+  background: var(--surface);
+  border-left: 2px solid var(--accent);
+  border-radius: 0 4px 4px 0;
   color: var(--muted);
 }
 blockquote p:last-child { margin-bottom: 0; }
 .table-wrap { overflow-x: auto; margin: 14px 0 20px; }
 table { width: 100%; border-collapse: collapse; font-size: 14px; }
-th, td { border-bottom: 1px solid var(--border); padding: 8px 10px; }
-th { color: var(--ink); font-weight: 600; text-align: left; }
+th, td { border-bottom: 1px solid var(--border); padding: 9px 10px; vertical-align: top; }
+th { color: var(--ink); font-weight: 600; text-align: left; background: var(--surface); }
 dl { margin: 14px 0 18px; }
 dt { font-weight: 600; color: var(--ink); margin-top: 14px; }
-dd { margin: 4px 0 0 0; padding-left: 14px; border-left: 2px solid var(--border); color: var(--muted); }
+dd { margin: 4px 0 0 0; padding-left: 14px; border-left: 2px solid var(--accent); color: var(--muted); }
 img {
   max-width: 100%;
   height: auto;
@@ -549,8 +617,70 @@ img {
 .lead {
   font-size: 16px;
   color: var(--text);
-  margin-bottom: 16px;
+  margin-bottom: 18px;
 }
+.card-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  margin: 22px 0 26px;
+}
+.card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-top: 2px solid var(--accent);
+  border-radius: 4px;
+  padding: 14px 16px;
+}
+.card-tag {
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  color: var(--accent-hover);
+  text-transform: uppercase;
+  margin-bottom: 4px;
+}
+.card h3 {
+  margin: 0 0 5px;
+  font-size: 15px;
+  color: var(--ink);
+}
+.card p {
+  margin: 0;
+  font-size: 13.5px;
+  color: var(--muted);
+  line-height: 1.5;
+}
+.cta-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin: 16px 0 22px;
+}
+.cta-primary, .cta-secondary {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-family: var(--mono);
+  font-size: 13px;
+  font-weight: 600;
+  padding: 8px 14px;
+  border-radius: 4px;
+  text-decoration: none;
+}
+.cta-primary {
+  background: var(--accent);
+  color: #ffffff;
+  border: 1px solid var(--accent);
+}
+.cta-primary:hover { background: var(--accent-hover); border-color: var(--accent-hover); text-decoration: none; }
+.cta-secondary {
+  background: var(--surface);
+  color: var(--ink);
+  border: 1px solid var(--border-strong);
+}
+.cta-secondary:hover { border-color: var(--accent); color: var(--ink); text-decoration: none; }
 .tabs {
   display: flex;
   flex-wrap: wrap;
@@ -563,7 +693,7 @@ img {
   border: none;
   border-bottom: 2px solid transparent;
   margin-bottom: -1px;
-  padding: 6px 2px;
+  padding: 7px 2px;
   color: var(--muted);
   font-family: var(--mono);
   font-size: 13px;
@@ -578,11 +708,11 @@ img {
 .tab-panel { display: none; }
 .tab-panel.active { display: block; }
 figure { margin: 16px 0 24px; }
-figure img { width: 100%; margin: 0; }
-figcaption { margin-top: 8px; font-size: 14px; color: var(--muted); }
-.tab-btn:focus-visible, a:focus-visible, .copy-btn:focus-visible { outline: 2px solid var(--accent); }
+figure img { width: 100%; margin: 0; border-color: var(--border-strong); }
+figcaption { margin-top: 8px; font-size: 13.5px; color: var(--muted); }
+.tab-btn:focus-visible, a:focus-visible, .copy-btn:focus-visible, .theme-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .site-footer {
-  margin-top: 48px;
+  margin-top: 52px;
   padding-top: 16px;
   border-top: 1px solid var(--border);
   font-size: 13px;
@@ -594,20 +724,24 @@ figcaption { margin-top: 8px; font-size: 14px; color: var(--muted); }
 .site-footer a { color: var(--muted); }
 .site-footer a:hover { color: var(--ink); }
 @media (max-width: 780px) {
-  .shell { grid-template-columns: minmax(0, 1fr); }
+  .shell { grid-template-columns: minmax(0, 1fr); width: 100%; overflow-x: clip; }
   .sidebar {
     position: static;
     height: auto;
+    min-width: 0;
+    width: 100%;
     border-right: none;
     border-bottom: 1px solid var(--border);
     padding: 16px 18px;
   }
-  .brand { margin-bottom: 10px; }
+  .brand-row { margin-bottom: 10px; }
   .nav { flex-direction: row; flex-wrap: wrap; gap: 6px 14px; }
-  .nav a { border-left: none; padding: 3px 0; }
-  .nav a.active { border-left: none; color: var(--accent); }
-  .side-meta { display:none; }
-  main { padding: 24px 18px 40px; }
+  .nav a { border-left: none; padding: 3px 0; background: none; }
+  .nav a.active { border-left: none; color: var(--accent-hover); background: none; }
+  .side-meta { display: none; }
+  main { padding: 24px 18px 40px; max-width: 100%; }
+  h1 { font-size: 24px; }
+  .card-grid { grid-template-columns: minmax(0, 1fr); }
   .tabs { gap: 10px; }
   .tab-btn { font-size: 12px; }
   pre { white-space: pre-wrap; overflow-wrap: anywhere; }
@@ -618,14 +752,17 @@ figcaption { margin-top: 8px; font-size: 14px; color: var(--muted); }
 <div class="shell">
   <aside class="sidebar">
     <div>
-      <a class="brand" href="{$baseUrl}/"><img class="brand-icon" src="{$baseUrl}/demo/icon.svg" alt="" width="24" height="24"><span>zendtop</span> <span class="ver">v{$version}</span></a>
+      <div class="brand-row">
+        <a class="brand" href="{$baseUrl}/"><img class="brand-icon" src="{$baseUrl}/demo/icon.svg" alt="" width="24" height="24"><span>zend<span class="brand-accent">top</span></span></a>
+        <span class="ver">v{$version}</span>
+      </div>
       <nav class="nav">{$navHtml}</nav>
     </div>
     <div class="side-meta">
       <a href="https://github.com/prateekbhujel/zendtop" target="_blank" rel="noopener">GitHub</a>
       <a href="https://packagist.org/packages/prateekbhujel/zendtop" target="_blank" rel="noopener">Packagist</a>
       <a href="https://github.com/prateekbhujel/zendtop/releases" target="_blank" rel="noopener">Releases</a>
-
+      <button type="button" class="theme-btn" id="theme-toggle">Light mode</button>
     </div>
   </aside>
   <main>
@@ -640,6 +777,22 @@ figcaption { margin-top: 8px; font-size: 14px; color: var(--muted); }
   </main>
 </div>
 <script>
+(function() {
+  var btn = document.getElementById('theme-toggle');
+  if (!btn) return;
+  function sync() {
+    var cur = document.documentElement.getAttribute('data-theme') || 'dark';
+    btn.textContent = cur === 'dark' ? 'Light mode' : 'Dark mode';
+  }
+  sync();
+  btn.addEventListener('click', function() {
+    var cur = document.documentElement.getAttribute('data-theme') || 'dark';
+    var next = cur === 'dark' ? 'light' : 'dark';
+    document.documentElement.setAttribute('data-theme', next);
+    try { localStorage.setItem('zt-docs-theme', next); } catch (e) {}
+    sync();
+  });
+})();
 document.querySelectorAll('[data-copy]').forEach(function(btn) {
   btn.addEventListener('click', function() {
     var code = btn.closest('.code-wrap').querySelector('code');
@@ -725,22 +878,50 @@ foreach ($views as $label => [$file, $caption]) {
 }
 
 $homeHtml = <<<HTML
-<h1>PHP profiler for your terminal and browser</h1>
-<p class="lead">Automatic SQL EXPLAIN, 1ms line sampling, O(N^2) scaling checks, worker memory leak proof, and flamegraphs. No Xdebug. Requires PHP 8.2 or newer.</p>
+<p class="kicker">PHP 8.2 to 8.6 · zend_observer C extension · MIT</p>
+<h1>Catch bad SQL plans, O(N²) loops, and worker leaks before prod.</h1>
+<p class="lead">Fast on your laptop does not mean safe at 5 million rows. <code>zendtop</code> hooks PHP's native observer API with zero <code>php.ini</code> edits and opens in your terminal or local browser.</p>
 
 <div data-tabs id="install">
   <div class="tabs">{$installTabs}</div>
   {$installPanels}
 </div>
-<p>Open <a href="http://127.0.0.1:8000">127.0.0.1:8000</a> and inspect requests in the terminal or local browser viewer, or run bare <code>zendtop</code> for the interactive menu. <a href="{$baseUrl}/getting-started/">Setup guide</a></p>
+<p>Open <a href="http://127.0.0.1:8000">127.0.0.1:8000</a> to hit your app and inspect live profiles, or run bare <code>zendtop</code> for the interactive menu. <a href="{$baseUrl}/getting-started/">Getting started guide</a></p>
+
+<div class="card-grid">
+  <div class="card">
+    <div class="card-tag">SUBQ · SCAN · SORT</div>
+    <h3>Automatic SQL EXPLAIN</h3>
+    <p>Runs read-only <code>EXPLAIN</code> on SQLite, MySQL, and PostgreSQL queries by default to catch correlated subqueries and missing indexes locally and in CI (<code>--no-full-scans</code>).</p>
+  </div>
+  <div class="card">
+    <div class="card-tag">scale · leaks</div>
+    <h3>Scaling &amp; Worker Leak Proof</h3>
+    <p>Classify empirical <code>O(1)</code>, <code>O(N)</code>, and <code>O(N²)</code> growth across sizes with <code>zendtop scale</code>, and prove long-lived worker memory leaks across GC cycles with <code>zendtop leaks</code>.</p>
+  </div>
+  <div class="card">
+    <div class="card-tag">--lines · --sample-only</div>
+    <h3>1ms Line Sampling</h3>
+    <p>Pinpoint exact hot source lines inside large functions via signal-free <code>vm_interrupt</code> sampling, or run low-overhead production sampling compatible with OPcache JIT.</p>
+  </div>
+  <div class="card">
+    <div class="card-tag">TUI · Web UI · Agents</div>
+    <h3>Terminal, Browser, and CI</h3>
+    <p>Inspect flamegraphs, classes, and I/O waterfalls in the terminal or loopback browser UI, export offline HTML diffs, or feed compact ~280-token summaries to coding agents.</p>
+  </div>
+</div>
 
 <div data-tabs id="views">
   <div class="tabs">{$viewTabs}</div>
   {$viewPanels}
 </div>
-<p><a href="{$baseUrl}/demo/flamegraph.html">Open the interactive Laravel 13 report</a> · <a href="{$baseUrl}/demo/diff.html">Open before/after diff</a></p>
 
-<p id="commands"><a href="{$baseUrl}/workflows/">Workflows</a> · <a href="{$baseUrl}/production/">PHP-FPM</a> · <a href="{$baseUrl}/ci/">CI/CD</a> · <a href="https://github.com/prateekbhujel/zendtop">GitHub</a></p>
+<div class="cta-row">
+  <a class="cta-primary" href="{$baseUrl}/demo/flamegraph.html">Open interactive Laravel 13 report</a>
+  <a class="cta-secondary" href="{$baseUrl}/demo/diff.html">Open before/after diff</a>
+</div>
+
+<p id="commands"><a href="{$baseUrl}/workflows/">Workflows</a> · <a href="{$baseUrl}/production/">PHP-FPM &amp; workers</a> · <a href="{$baseUrl}/ci/">CI/CD gates</a> · <a href="{$baseUrl}/agents/">AI agents</a></p>
 HTML;
 
 writeOut($outDir.'/index.html', renderLayout('Overview', 'home', $homeHtml, $baseUrl, $version));

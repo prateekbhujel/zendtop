@@ -40,7 +40,7 @@ zendtop.redact_sql=1
 
 Reload PHP-FPM with `sudo systemctl reload php8.4-fpm`.
 
-**From v0.3.0**, the extension drops incoming query strings and fragments. Set `zendtop.redact_sql=1` to mask SQL literals and comments, including double-quoted text outside PostgreSQL. Older extensions can save raw SQL and query strings even with this setting. Review profiles before sharing. Identifiers, paths and labels can still contain private data.
+The extension automatically drops incoming query strings and fragments at capture time. Set `zendtop.redact_sql=1` to mask SQL literals and comments, including double-quoted text outside PostgreSQL (extensions older than v0.3.0 can save raw SQL and query strings even with this setting). Review profiles before sharing: identifiers, paths, and labels can still contain private data.
 
 ## 3. Record one request
 
@@ -72,7 +72,7 @@ zendtop.max_files=200
 
 `max_nodes` caps the call tree. `max_files` prunes old captures in the output directory. Give each app its own directory and press `a` in the watcher to filter by app.
 
-From v0.4.0, you can also save `"apps"` in `zendtop.json` or pass `name=dir` pairs so `zendtop watch` loads all projects automatically:
+You can also save `"apps"` in `zendtop.json` or pass `name=dir` pairs so `zendtop watch` loads all projects automatically:
 
 ```sh
 zendtop watch shop=/var/lib/zendtop/shop billing=/var/lib/zendtop/billing
@@ -93,7 +93,7 @@ When finished, remove the temporary configuration, reload PHP-FPM, and delete re
 
 For Docker, put `99-zendtop.ini` in `/usr/local/etc/php/conf.d/` and mount the output directory where the watcher can read it. Alpine uses musl builds.
 
-From v0.3.0, enable worker mode before boot to profile individual jobs in a long-lived process. Use this configuration in place of the PHP-FPM example. Worker mode ignores the HTTP trigger.
+Enable worker mode before boot to profile individual jobs in a long-lived process (Octane, RoadRunner, FrankenPHP, queue workers). Use this configuration in place of the PHP-FPM example. Worker mode ignores the HTTP trigger.
 
 ```ini
 extension=/usr/local/lib/zendtop.so
