@@ -764,7 +764,7 @@ static inline bool zt_is_hex_digit(unsigned char c) {
 }
 
 /* Strip SQL comments and replace string/hex/numeric literals with ? at capture time. */
-static char *zt_redact_sql(const char *src, size_t len, const char *driver, size_t *out_len) {
+static char *zt_redact_sql_ex(const char *src, size_t len, const char *driver, bool preserve_double_quotes, size_t *out_len) {
     bool pgsql = strcmp(driver, "pgsql") == 0;
     bool sqlite = strcmp(driver, "sqlite") == 0;
     char *dst = (char *)malloc(len + 1);
@@ -776,8 +776,9 @@ static char *zt_redact_sql(const char *src, size_t len, const char *driver, size
     size_t o = 0;
     while (i < len) {
         unsigned char c = (unsigned char)src[i];
-        /* MySQL and SQLite can interpret double quotes as strings. */
-        if ((pgsql && c == '"') || c == '`' || (sqlite && c == '[')) {
+        /* MySQL and SQLite can interpret double quotes as strings; callers can
+         * preserve them for internal query-shape hashing without changing redaction. */
+        if ((preserve_double_quotes && c == '"') || c == '`' || (sqlite && c == '[')) {
             char q = c == '[' ? ']' : (char)c;
             dst[o++] = src[i++];
             while (i < len) {
@@ -932,6 +933,10 @@ static char *zt_redact_sql(const char *src, size_t len, const char *driver, size
     dst[o] = '\0';
     *out_len = o;
     return dst;
+}
+
+static char *zt_redact_sql(const char *src, size_t len, const char *driver, size_t *out_len) {
+    return zt_redact_sql_ex(src, len, driver, strcmp(driver, "pgsql") == 0, out_len);
 }
 
 static char *zt_memdup_z(const char *src, size_t len) {

@@ -943,7 +943,10 @@ static char *zt_sanitize_explain_json(const char *src, size_t len, const char *d
 
 static uint64_t zt_explain_shape_hash(const char *driver, const char *sql, size_t len) {
     size_t red_len = 0;
-    char *red = zt_redact_sql(sql, len, driver, &red_len);
+    /* Preserve double-quoted identifiers on SQLite as well as PostgreSQL so two
+     * queries against different quoted tables/columns never share a cached plan. */
+    bool preserve_double_quotes = (strcmp(driver, "pgsql") == 0 || strcmp(driver, "sqlite") == 0);
+    char *red = zt_redact_sql_ex(sql, len, driver, preserve_double_quotes, &red_len);
     uint64_t h = 14695981039346656037ULL;
     h = zt_fnv1a_bytes(h, driver, strlen(driver));
     h = zt_fnv1a_bytes(h, "\0", 1);
