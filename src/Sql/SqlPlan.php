@@ -125,6 +125,16 @@ final readonly class SqlPlan
         return 'OK';
     }
 
+    public function severityRank(): int
+    {
+        return match ($this->primaryBadge()) {
+            'SUBQ' => 3,
+            'SCAN' => 2,
+            'SORT' => 1,
+            default => 0,
+        };
+    }
+
     public function headline(): string
     {
         $parts = [];

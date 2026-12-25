@@ -1373,4 +1373,104 @@ PHP);
             $this->assertLessThan(8192, $pj->workerRetainedBytes ?? 0);
         }
     }
+
+    public function testTrap12SqliteDoubleQuotedTablesAndColumnsKeepDistinctPlans(): void
+    {
+        $workDir = $this->tmpDir().'/trap12_sqlite_quotes';
+        mkdir($workDir, 0700, true);
+
+        // 1. Two double-quoted tables ("users" indexed, "posts" unindexed) must NEVER share a plan hash.
+        $twoTables = $workDir.'/two_tables.php';
+        file_put_contents($twoTables, <<<'PHP'
+<?php
+$pdo = new PDO('sqlite::memory:');
+$pdo->exec('CREATE TABLE "users" ("id" INTEGER PRIMARY KEY, "email" TEXT, "bio" TEXT)');
+$pdo->exec('CREATE INDEX "idx_users_email" ON "users" ("email")');
+$pdo->exec('CREATE TABLE "posts" ("id" INTEGER PRIMARY KEY, "title" TEXT)');
+$pdo->exec('INSERT INTO "users" ("email", "bio") VALUES (\'a@secret.test\', \'hello\')');
+$pdo->exec('INSERT INTO "posts" ("title") VALUES (\'first post\')');
+
+$s1 = $pdo->prepare('SELECT * FROM "users" WHERE "email" = ?');
+$s1->execute(['a@secret.test']);
+$s1->fetchAll();
+
+$s2 = $pdo->prepare('SELECT * FROM "posts" WHERE "title" = ?');
+$s2->execute(['first post']);
+$s2->fetchAll();
+
+// Bracket-quoted tables + trailing backslash literal must also stay distinct.
+$pdo->query("SELECT * FROM [users] WHERE [email] = 'C:\\'")->fetchAll();
+$pdo->query("SELECT * FROM [posts] WHERE [title] = 'C:\\'")->fetchAll();
+PHP);
+
+        $twoZtp = $workDir.'/two_tables.ztp';
+        [$rc1, $out1, $err1] = self::runShell([
+            PHP_BINARY, self::binPath(), 'run', '--summary', '-o', $twoZtp, '--', PHP_BINARY, $twoTables,
+        ]);
+        $this->assertSame(0, $rc1, $err1.$out1);
+
+        $p1 = ProfileLoader::loadFile($twoZtp);
+        $this->assertCount(4, $p1->sqlPlans, 'All four SQLite queries across quoted and bracketed tables must keep distinct plans');
+        $this->assertGreaterThanOrEqual(2, $p1->sqlFullScanCount());
+        $this->assertStringContainsString('[SCAN]', $out1);
+        $this->assertStringContainsString('full table scan on posts', $out1);
+
+        // Privacy invariant: zendtop.redact_sql=1 (PHP_INI_SYSTEM) must still mask SQLite literals and
+        // double-quoted tokens in saved SQL while EXPLAIN shape hashing keeps all four plans distinct.
+        $redZtp = $workDir.'/two_tables_redacted.ztp';
+        [$rcRed, , $errRed] = self::runShell([
+            PHP_BINARY,
+            '-d', 'extension="'.self::extPath().'"',
+            '-d', 'zendtop.output="'.$redZtp.'"',
+            '-d', 'zendtop.explain=1',
+            '-d', 'zendtop.redact_sql=1',
+            $twoTables,
+        ]);
+        $this->assertSame(0, $rcRed, $errRed);
+        $rawRed = (string) file_get_contents($redZtp);
+        $this->assertStringNotContainsString('a@secret.test', $rawRed);
+        $this->assertStringNotContainsString('first post', $rawRed);
+        $this->assertStringNotContainsString('"email"', $rawRed);
+        $this->assertCount(4, ProfileLoader::loadFile($redZtp)->sqlPlans);
+
+        [$chkRc1, $chkOut1] = self::runShell([PHP_BINARY, self::binPath(), 'check', $twoZtp, '--no-full-scans']);
+        $this->assertSame(1, $chkRc1, $chkOut1);
+        $this->assertStringContainsString('[FAIL] SQL full scans', $chkOut1);
+        $this->assertStringContainsString('posts', $chkOut1);
+
+        // 2. Same table, two double-quoted columns from the SAME helper function:
+        //    an earlier indexed lookup must NOT mask a later unindexed column scan in QueryNormalizer.
+        $sameTable = $workDir.'/same_table.php';
+        file_put_contents($sameTable, <<<'PHP'
+<?php
+$pdo = new PDO('sqlite::memory:');
+$pdo->exec('CREATE TABLE "users" ("id" INTEGER PRIMARY KEY, "email" TEXT, "bio" TEXT)');
+$pdo->exec('CREATE INDEX "idx_users_email" ON "users" ("email")');
+$pdo->exec('INSERT INTO "users" ("email", "bio") VALUES (\'a@test.local\', \'engineer\')');
+
+function findUserBy(PDO $pdo, string $col, string $val): array {
+    $st = $pdo->prepare('SELECT * FROM "users" WHERE "' . $col . '" = ?');
+    $st->execute([$val]);
+    return $st->fetchAll();
+}
+
+findUserBy($pdo, 'email', 'a@test.local');
+findUserBy($pdo, 'bio', 'engineer');
+PHP);
+
+        $sameZtp = $workDir.'/same_table.ztp';
+        [$rc2, $out2, $err2] = self::runShell([
+            PHP_BINARY, self::binPath(), 'run', '--summary', '-o', $sameZtp, '--', PHP_BINARY, $sameTable,
+        ]);
+        $this->assertSame(0, $rc2, $err2.$out2);
+
+        $p2 = ProfileLoader::loadFile($sameZtp);
+        $this->assertCount(2, $p2->sqlPlans, 'Different double-quoted columns on the same SQLite table must capture distinct plans');
+        $this->assertSame(1, $p2->sqlFullScanCount(), 'Higher-severity full scan plan must win over clean plan in shared SQL group');
+
+        [$chkRc2, $chkOut2] = self::runShell([PHP_BINARY, self::binPath(), 'check', $sameZtp, '--no-full-scans']);
+        $this->assertSame(1, $chkRc2, $chkOut2);
+        $this->assertStringContainsString('[FAIL] SQL full scans', $chkOut2);
+        $this->assertStringContainsString('users', $chkOut2);
+    }
 }

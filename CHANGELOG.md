@@ -2,6 +2,18 @@
 
 All notable changes to `zendtop` are documented in this file.
 
+## [0.4.1] - 2026-12-26
+
+Fixes a SQLite query plan deduplication bug where double-quoted table or column identifiers could collide and let `zendtop check --no-full-scans` pass an unindexed full table scan.
+
+### Fixes
+
+- Preserved double-quoted identifiers when computing internal SQLite `EXPLAIN` shape hashes in `ext/zt_explain.h` (`zt_redact_sql_ex()`), while keeping `[bracket]` identifiers, SQLite single-quote rules, and `zendtop.redact_sql=1` output redaction intact. Queries on different double-quoted SQLite tables or columns (Laravel's default SQLite grammar) now always receive separate execution plans.
+- Promoted higher-severity query plans (`SUBQ` > `SCAN` > `SORT` > clean) when multiple distinct queries from the same callsite normalize into one `SqlGroup` in `QueryNormalizer::analyze()`, preventing an earlier indexed lookup from masking a later unindexed scan on the same table.
+- Displayed both loop/TX and SQL plan warning badges together in the local Web UI Recent Requests list (`src/Web/assets/app.js`).
+
+[Full diff](https://github.com/prateekbhujel/zendtop/compare/v0.4.0...v0.4.1)
+
 ## [0.4.0] - 2026-12-25
 
 Adds automatic read-only SQL `EXPLAIN` query plan analysis, signal-free line sampling and `--sample-only` mode, empirical `O(N^2)` scaling analysis, GC-proven worker memory leak detection, an optional local browser UI, native `phpredis` capture, and multi-project watch.

@@ -147,10 +147,17 @@ class QueryNormalizer
                     'perProc' => [],
                     'nodeNs' => [],
                     'planId' => null,
+                    'planSample' => null,
                 ];
             }
-            if (null === $buckets[$key]['planId'] && null !== $ev->planId && isset($sqlPlans[$ev->planId])) {
-                $buckets[$key]['planId'] = $ev->planId;
+            if (null !== $ev->planId && isset($sqlPlans[$ev->planId])) {
+                $curPlanId = $buckets[$key]['planId'];
+                if (null === $curPlanId
+                    || $sqlPlans[$ev->planId]->severityRank() > $sqlPlans[$curPlanId]->severityRank()
+                ) {
+                    $buckets[$key]['planId'] = $ev->planId;
+                    $buckets[$key]['planSample'] = $rawCollapsed;
+                }
             }
 
             // A second worker can use a different constant at this same callsite.
@@ -190,7 +197,11 @@ class QueryNormalizer
             $identicalRaw = !$isControl && $maxPerProc >= 2 && $maxVarying < min($nPlusOneThreshold, $maxPerProc);
 
             $plan = null !== $b['planId'] ? ($sqlPlans[$b['planId']] ?? null) : null;
-            $actionablePlan = null !== $plan && $plan->isActionable($b['sample'], $b['count'], $b['maxNs']);
+            $planSample = $b['planSample'] ?? $b['sample'];
+            $actionablePlan = null !== $plan && $plan->isActionable($planSample, $b['count'], $b['maxNs']);
+            if ($actionablePlan && null !== $b['planSample']) {
+                $b['sample'] = $b['planSample'];
+            }
 
             if (!$isControl && $maxPerProc >= $nPlusOneThreshold) {
                 $severity = SqlGroup::SEVERITY_N_PLUS_ONE;

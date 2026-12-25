@@ -92,13 +92,15 @@
   }
 
   function issueBadge(r) {
+    const badges = [];
     const loops = (r.nPlusOneCount || 0) + (r.httpLoops || 0) + (r.redisLoops || 0);
     if (loops > 0) {
       const lbl = (r.httpLoops > 0 || r.redisLoops > 0) ? `${loops} loop${loops === 1 ? '' : 's'}` : `${loops} N+1`;
-      return `<span class="flag flag-n1">${lbl}</span>`;
+      badges.push(`<span class="flag flag-n1">${lbl}</span>`);
     }
-    if (r.txHttpCount > 0) return `<span class="flag flag-n1">TX(${r.txHttpCount})</span>`;
-    if (r.sqlPlanIssues > 0) return `<span class="flag flag-slow">${r.sqlPlanIssues} plan${r.sqlPlanIssues === 1 ? '' : 's'}</span>`;
+    if (r.txHttpCount > 0) badges.push(`<span class="flag flag-n1">TX(${r.txHttpCount})</span>`);
+    if (r.sqlPlanIssues > 0) badges.push(`<span class="flag flag-slow">${r.sqlPlanIssues} plan${r.sqlPlanIssues === 1 ? '' : 's'}</span>`);
+    if (badges.length) return badges.join(' ');
     if (r.hasSessionFinding) return `<span class="flag flag-slow">SESS</span>`;
     if (r.gcNs >= 5000000) return `<span class="flag flag-dup">GC</span>`;
     if (r.totalHttp > 0) return `<span class="flag flag-http">HTTP(${r.totalHttp})</span>`;

@@ -4,7 +4,7 @@
 extern zend_module_entry zendtop_module_entry;
 #define phpext_zendtop_ptr &zendtop_module_entry
 
-#define PHP_ZENDTOP_VERSION "0.4.0"
+#define PHP_ZENDTOP_VERSION "0.4.1"
 
 #ifdef ZTS
 #include "TSRM.h"
