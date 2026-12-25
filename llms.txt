@@ -11,6 +11,7 @@
 | Fetch the extension on first use | `zendtop run --summary -- php -r "echo PHP_VERSION, PHP_EOL;"` |
 | Check the installed `.so`/`.dll` path | `zendtop doctor` |
 | Profile a CLI script, Artisan, Symfony Console, queue job, or PHPUnit test | `zendtop run --summary -- php <script-or-test>` |
+| Pinpoint hot source lines inside large functions or run low-overhead production sampling (unreleased) | `zendtop run --lines --summary -- php <script>` or `zendtop run --sample-only [--sample-ms=2] --summary -- php <script>` |
 | Trace specific internal PHP functions without `--all-internals` overhead | `zendtop run --summary --internals=ob_start,ob_get_clean,preg_* -- php <script>` |
 | Save baseline before editing code | `zendtop run --summary -o /tmp/before.ztp -- <cmd>` |
 | Save after fix and compare results | `zendtop run --summary -o /tmp/after.ztp -- <cmd>` |

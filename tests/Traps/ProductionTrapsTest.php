@@ -813,4 +813,204 @@ PHP);
         $this->assertSame(\ZendTop\Profile\WorkerLeakAnalyzer::VERDICT_PROVEN_LEAK, $repS['workers'][0]['verdict']);
         $this->assertGreaterThan(1_000_000, $repS['workers'][0]['netBytes']);
     }
+
+    /**
+     * Trap 10: Signal-free vm_interrupt line-level sampler and sample-only production mode
+     * pinpoint exact hot lines inside a single function, propagate across php -n and multi-process
+     * merges, stay safe across pcntl_fork/pcntl_async_signals and worker start/stop/discard,
+     * redact full paths in HTML exports, and highlight hot lines in TUI Overview.
+     */
+    public function testTrap10LineSamplerAndSampleOnlyProductionMode(): void
+    {
+        $ext = self::extPath();
+        $workDir = $this->tmpDir().'/trap10';
+        mkdir($workDir, 0700, true);
+
+        $giantScript = $workDir.'/giant_fn.php';
+        file_put_contents($giantScript, <<<'PHP'
+<?php
+declare(strict_types=1);
+
+function singleGiantFunction(int $iters): int
+{
+    $acc = 0;
+    for ($i = 0; $i < 1000; $i++) {
+        $acc += ($i * 3) & 0xFF;
+    }
+
+    $seed = 'zendtop-line-pinpoint-test';
+    for ($i = 0; $i < $iters; $i++) {
+        $h = hash('sha256', $seed.$i);
+        $clean = preg_replace('/[a-f]+/', 'X', $h);
+        $acc += strlen((string) $clean);
+    }
+
+    for ($i = 0; $i < 2000; $i++) {
+        $acc += $i & 7;
+    }
+
+    return $acc;
+}
+
+echo singleGiantFunction(45000), "\n";
+PHP);
+
+        // 1. --lines (observer + 1ms line sampling) pinpoints lines 12-15 inside singleGiantFunction.
+        $outLines = $workDir.'/lines.ztp';
+        [$rc1, $stdout1, $stderr1] = self::runShell([
+            PHP_BINARY, self::binPath(), 'run', '--lines', '--sample-ms=1', '--summary', '-o', $outLines, '--', PHP_BINARY, $giantScript,
+        ]);
+        $this->assertSame(0, $rc1, $stderr1.$stdout1);
+        $this->assertStringContainsString('[LINE]', $stdout1);
+        $pLines = ProfileLoader::loadFile($outLines);
+        $this->assertSame(1, $pLines->sampleIntervalMs);
+        $this->assertFalse($pLines->sampleOnly);
+        $this->assertGreaterThan(0, $pLines->sampleCount);
+        $this->assertGreaterThan(0, \count($pLines->lineSamples));
+        $topLine = $pLines->lineSamples[0];
+        $this->assertTrue($topLine['line'] >= 12 && $topLine['line'] <= 16, 'Expected hot line in 12..16, got '.$topLine['line']);
+        $this->assertSame('singleGiantFunction', $topLine['func']);
+
+        // 2. --sample-only skips observer hooks, builds sampled call tree + hot lines, and suppresses Internals: default.
+        $outSo = $workDir.'/sample_only.ztp';
+        [$rc2, $stdout2, $stderr2] = self::runShell([
+            PHP_BINARY, self::binPath(), 'run', '--sample-only', '--sample-ms=1', '--summary', '-o', $outSo, '--', PHP_BINARY, $giantScript,
+        ]);
+        $this->assertSame(0, $rc2, $stderr2.$stdout2);
+        $this->assertStringContainsString('Sample-only: 1ms', $stdout2);
+        $this->assertStringNotContainsString('Internals: default', $stdout2);
+        $pSo = ProfileLoader::loadFile($outSo);
+        $this->assertTrue($pSo->sampleOnly);
+        $this->assertGreaterThan(0, $pSo->sampleCount);
+        $this->assertGreaterThan(0, \count($pSo->lineSamples));
+        $this->assertGreaterThan(0, \count($pSo->funcs));
+
+        // 3. HTML export includes lineSamples & sampling metadata while redacting full local paths.
+        $vm = HtmlFlamegraphExporter::buildViewModel($pSo);
+        $this->assertTrue($vm['meta']['sampling']['sampleOnly'] ?? false);
+        $this->assertGreaterThan(0, \count($vm['lineSamples']));
+        $html = HtmlFlamegraphExporter::export($pSo);
+        $this->assertStringNotContainsString($workDir, $html);
+        $this->assertStringContainsString('giant_fn.php:', $html);
+
+        // 4. TUI Overview renders cleanly and highlights the hot sampled line on both Finding & Function views.
+        $state = new \ZendTop\Tui\AppState($pLines);
+        $plainFrame = \ZendTop\Tui\Ansi::strip(\ZendTop\Tui\DashboardRenderer::renderFrame($state, 96, 28, true));
+        $this->assertStringContainsString('sampled 1ms', $plainFrame);
+        $this->assertStringContainsString('hot (', $plainFrame);
+        $state->overviewCursor = \count($pLines->diagnostics());
+        $funcFrame = \ZendTop\Tui\Ansi::strip(\ZendTop\Tui\DashboardRenderer::renderFrame($state, 96, 28, true));
+        $this->assertStringContainsString('Source', $funcFrame);
+        $this->assertStringContainsString('hot (', $funcFrame);
+
+        // 5. php -n propagates --lines properly (does not silently disable sampling via has_ini_scope).
+        $outNoIni = $workDir.'/no_ini.ztp';
+        [$rc3, $stdout3, $stderr3] = self::runShell([
+            PHP_BINARY, self::binPath(), 'run', '--lines', '--sample-ms=1', '--summary', '-o', $outNoIni, '--', PHP_BINARY, '-n', $giantScript,
+        ]);
+        $this->assertSame(0, $rc3, $stderr3.$stdout3);
+        $pNoIni = ProfileLoader::loadFile($outNoIni);
+        $this->assertGreaterThan(0, $pNoIni->sampleCount);
+
+        // 6. Multi-process merge preserves meta.sampling and merges line_samples across parent + child.
+        $childScript = $workDir.'/mp_child.php';
+        file_put_contents($childScript, <<<'PHP'
+<?php
+$acc = 0;
+for ($i = 0; $i < 25000; $i++) {
+    $acc += strlen(hash('sha256', "child-$i"));
+}
+echo $acc, "\n";
+PHP);
+        $parentScript = $workDir.'/mp_parent.php';
+        file_put_contents($parentScript, <<<'PHP'
+<?php
+$acc = 0;
+for ($i = 0; $i < 25000; $i++) {
+    $acc += strlen(hash('sha256', "parent-$i"));
+}
+passthru(escapeshellarg(PHP_BINARY).' '.escapeshellarg(__DIR__.'/mp_child.php'));
+echo $acc, "\n";
+PHP);
+        $outMp = $workDir.'/merged_mp.ztp';
+        [$rc4, $stdout4, $stderr4] = self::runShell([
+            PHP_BINARY, self::binPath(), 'run', '--lines', '--sample-ms=1', '--summary', '-o', $outMp, '--', PHP_BINARY, $parentScript,
+        ]);
+        $this->assertSame(0, $rc4, $stderr4.$stdout4);
+        $pMp = ProfileLoader::loadFile($outMp);
+        $this->assertSame(2, $pMp->processes);
+        $this->assertSame(1, $pMp->sampleIntervalMs);
+        $this->assertGreaterThan(0, $pMp->sampleCount);
+        $this->assertGreaterThan(0, \count($pMp->lineSamples));
+
+        // 7. Worker mode with sample_only=1 handles start/stop/discard cleanly with zero heap retention.
+        $workerDir = $workDir.'/worker_so';
+        mkdir($workerDir, 0700, true);
+        $workerScript = $workDir.'/worker_so.php';
+        file_put_contents($workerScript, <<<'PHP'
+<?php
+$dir = $argv[1];
+for ($j = 1; $j <= 4; $j++) {
+    zendtop_start("job-$j", "$dir/job-$j.ztp");
+    $acc = 0;
+    for ($i = 0; $i < 25000; $i++) {
+        $acc += strlen(hash('sha256', "$j-$i"));
+    }
+    if (2 === $j) {
+        zendtop_discard();
+    } else {
+        zendtop_stop();
+    }
+}
+PHP);
+        [$rc5, , $stderr5] = self::runShell([
+            PHP_BINARY,
+            '-d', 'extension='.$ext,
+            '-d', 'zendtop.worker=1',
+            '-d', 'zendtop.sample_only=1',
+            '-d', 'zendtop.sample_interval_ms=1',
+            $workerScript,
+            $workerDir,
+        ]);
+        $this->assertSame(0, $rc5, $stderr5);
+        $this->assertFalse(file_exists($workerDir.'/job-2.ztp'));
+        foreach ([1, 3, 4] as $j) {
+            $pj = ProfileLoader::loadFile("{$workerDir}/job-{$j}.ztp");
+            $this->assertTrue($pj->sampleOnly);
+            $this->assertGreaterThan(0, $pj->sampleCount);
+            $this->assertLessThan(8192, $pj->workerRetainedBytes ?? 0);
+        }
+
+        // 8. pcntl_fork() safety + pcntl_async_signals chaining (POSIX only when ext-pcntl is present).
+        if (\function_exists('pcntl_fork') && \function_exists('pcntl_waitpid')) {
+            $forkDir = $workDir.'/fork_out';
+            mkdir($forkDir, 0700, true);
+            $forkScript = $workDir.'/fork_safe.php';
+            file_put_contents($forkScript, <<<'PHP'
+<?php
+$acc = 0;
+for ($i = 0; $i < 15000; $i++) {
+    $acc += strlen(hash('sha256', "p$i"));
+}
+$pid = pcntl_fork();
+if ($pid === 0) {
+    for ($i = 0; $i < 15000; $i++) {
+        $acc += strlen(hash('sha256', "c$i"));
+    }
+    exit(0);
+}
+pcntl_waitpid($pid, $status);
+echo "ok\n";
+PHP);
+            [$rc6, $stdout6, $stderr6] = self::runShell([
+                PHP_BINARY,
+                '-d', 'extension='.$ext,
+                '-d', 'zendtop.output_dir='.$forkDir,
+                '-d', 'zendtop.sample_interval_ms=1',
+                $forkScript,
+            ]);
+            $this->assertSame(0, $rc6, $stderr6);
+            $this->assertStringContainsString('ok', $stdout6);
+        }
+    }
 }

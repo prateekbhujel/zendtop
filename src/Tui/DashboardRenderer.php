@@ -223,7 +223,11 @@ class DashboardRenderer
             $items[] = Ansi::style(Theme::MUTED, Theme::BG).'cmp '.Ansi::style(Theme::AMBER, Theme::BG).Format::ns($p->compileNs)
                 .Ansi::style(Theme::MUTED, Theme::BG).' ('.$p->compileCount.')';
         }
-        $items[] = Ansi::style(Theme::MUTED, Theme::BG).self::compactCount($p->totalCalls).' calls';
+        if ($p->sampleIntervalMs > 0) {
+            $items[] = Ansi::style(Theme::MUTED, Theme::BG).($p->sampleOnly ? 'sample-only ' : 'sampled ')
+                .Ansi::style(Theme::TEXT, Theme::BG).$p->sampleIntervalMs.'ms';
+        }
+        $items[] = Ansi::style(Theme::MUTED, Theme::BG).self::compactCount($p->sampleOnly ? $p->sampleCount : $p->totalCalls).($p->sampleOnly ? ' samples' : ' calls');
 
         $sep = Ansi::style(Theme::BORDER, Theme::BG).' · ';
         $sepLen = 3;
@@ -568,10 +572,21 @@ class DashboardRenderer
                 if (!$compactH) {
                     $rows[] = '';
                 }
-                $rows[] = UiBox::sectionHeader('Source', $width, $diag->shortLocation());
+                $diagSrcLine = $diag->line;
+                $diagSrcTitle = $diag->shortLocation();
+                if (Diagnostic::KIND_CPU === $diag->kind && '' !== $diag->file && [] !== $state->profile->lineSamples) {
+                    foreach ($state->profile->lineSamples as $ls) {
+                        if ($ls['file'] === $diag->file && $ls['func'] === $diag->title && $ls['line'] > 0) {
+                            $diagSrcLine = $ls['line'];
+                            $diagSrcTitle = basename(str_replace('\\', '/', $diag->file)).':'.$diagSrcLine.' · hot ('.$ls['samples'].'x)';
+                            break;
+                        }
+                    }
+                }
+                $rows[] = UiBox::sectionHeader('Source', $width, $diagSrcTitle);
                 $hotBg = Theme::RED === $badgeColor ? Theme::HOT_LINE_BG : Theme::HOT_LINE_AMBER_BG;
                 $srcRowsLimit = min($srcAvail - 1, $compactH ? 6 : 11);
-                $rows = array_merge($rows, self::renderSourceBlock($diag->file, $diag->line, $width, $srcRowsLimit, $hotBg));
+                $rows = array_merge($rows, self::renderSourceBlock($diag->file, $diagSrcLine, $width, $srcRowsLimit, $hotBg));
             }
 
             return array_merge($rows, $footerLines);
@@ -596,7 +611,8 @@ class DashboardRenderer
             $rows[] = Ansi::style($tagColor, Theme::BG, true).$tag
                 .Ansi::style(Theme::BORDER, Theme::BG).' · '
                 .Ansi::style(Theme::TEXT_BRIGHT, Theme::BG, true).$cleanName;
-            $rows[] = Ansi::style(Theme::MUTED, Theme::BG).Format::truncate($func->shortLocation().'  ·  '.Format::count($func->calls).' calls', $width);
+            $countUnit = $p->sampleOnly ? (1 === $func->calls ? ' sample' : ' samples') : ' calls';
+            $rows[] = Ansi::style(Theme::MUTED, Theme::BG).Format::truncate($func->shortLocation().'  ·  '.Format::count($func->calls).$countUnit, $width);
 
             if (!$compactH) {
                 $rows[] = '';
@@ -612,6 +628,15 @@ class DashboardRenderer
             $srcFile = $func->file;
             $srcLine = $func->line;
             $srcTitle = $func->shortLocation();
+            if (!$func->internal && '' !== $srcFile && [] !== $p->lineSamples) {
+                foreach ($p->lineSamples as $ls) {
+                    if ($ls['file'] === $srcFile && $ls['func'] === $func->name && $ls['line'] > 0) {
+                        $srcLine = $ls['line'];
+                        $srcTitle = basename(str_replace('\\', '/', $srcFile)).':'.$srcLine.' · hot ('.$ls['samples'].'x)';
+                        break;
+                    }
+                }
+            }
             if (($func->internal || '' === $srcFile) && null !== $node && $node->parentId >= 0) {
                 $parent = $p->nodes[$node->parentId] ?? null;
                 if (null !== $parent && '' !== $parent->func->file) {

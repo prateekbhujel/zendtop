@@ -325,6 +325,43 @@ final class ProfileLoader
             }
         }
 
+        $sampleIntervalMs = 0;
+        $sampleOnly = false;
+        $sampleCount = 0;
+        $sampleDropped = 0;
+        if (\is_array($meta['sampling'] ?? null)) {
+            $sm = $meta['sampling'];
+            $sampleIntervalMs = max(0, (int) ($sm['interval_ms'] ?? 0));
+            $sampleOnly = (bool) ($sm['sample_only'] ?? false);
+            $sampleCount = max(0, (int) ($sm['samples'] ?? 0));
+            $sampleDropped = max(0, (int) ($sm['dropped'] ?? 0));
+        }
+
+        /** @var list<array{file: string, line: int, func: string, samples: int, ns: int}> $lineSamples */
+        $lineSamples = [];
+        if (\is_array($data['line_samples'] ?? null)) {
+            foreach (\array_slice($data['line_samples'], 0, 256) as $ls) {
+                if (!\is_array($ls)) {
+                    continue;
+                }
+                $lFile = Format::sanitizeText((string) ($ls['file'] ?? ''));
+                $lLine = max(0, (int) ($ls['line'] ?? 0));
+                $lSamples = max(0, (int) ($ls['samples'] ?? 0));
+                $lNs = max(0, (int) ($ls['ns'] ?? 0));
+                if ('' === $lFile || $lSamples <= 0) {
+                    continue;
+                }
+                $lineSamples[] = [
+                    'file' => $lFile,
+                    'line' => $lLine,
+                    'func' => Format::cleanFuncName(Format::sanitizeText((string) ($ls['func'] ?? '{main}'))),
+                    'samples' => $lSamples,
+                    'ns' => $lNs,
+                ];
+            }
+            usort($lineSamples, static fn (array $a, array $b): int => ($b['ns'] <=> $a['ns']) ?: ($b['samples'] <=> $a['samples']) ?: ($a['line'] <=> $b['line']));
+        }
+
         $extraInternals = [];
         if (\is_array($meta['extra_internals'] ?? null)) {
             foreach ($meta['extra_internals'] as $pat) {
@@ -406,6 +443,11 @@ final class ProfileLoader
             workerTopClasses: $workerTopClasses,
             workerStartGcRoots: $workerStartGcRoots,
             workerEndGcRoots: $workerEndGcRoots,
+            sampleIntervalMs: $sampleIntervalMs,
+            sampleOnly: $sampleOnly,
+            sampleCount: $sampleCount,
+            sampleDropped: $sampleDropped,
+            lineSamples: $lineSamples,
         );
     }
 
@@ -476,6 +518,13 @@ final class ProfileLoader
         $allPdoTx = true;
         $allSqlRedacted = true;
         $anySampledMem = false;
+        $sampleIntervalMs = 0;
+        $allSampleOnly = true;
+        $anySampled = false;
+        $sampleCount = 0;
+        $sampleDropped = 0;
+        /** @var array<string, array{file: string, line: int, func: string, samples: int, ns: int}> $mergedLineSamples */
+        $mergedLineSamples = [];
 
         foreach ($paths as $path) {
             if (!is_file($path) || !is_readable($path)) {
@@ -538,6 +587,46 @@ final class ProfileLoader
             $compileCount += (int) ($meta['compile_count'] ?? 0);
             $compileNs += (int) ($meta['compile_ns'] ?? 0);
             $nodesDropped += (int) ($meta['nodes_dropped'] ?? 0);
+            if (\is_array($meta['sampling'] ?? null)) {
+                $sm = $meta['sampling'];
+                $iv = max(0, (int) ($sm['interval_ms'] ?? 0));
+                if ($iv > 0) {
+                    $anySampled = true;
+                    $sampleIntervalMs = 0 === $sampleIntervalMs ? $iv : min($sampleIntervalMs, $iv);
+                    $allSampleOnly = $allSampleOnly && !empty($sm['sample_only']);
+                }
+                $sampleCount += max(0, (int) ($sm['samples'] ?? 0));
+                $sampleDropped += max(0, (int) ($sm['dropped'] ?? 0));
+            } else {
+                $allSampleOnly = false;
+            }
+            if (\is_array($data['line_samples'] ?? null)) {
+                foreach ($data['line_samples'] as $ls) {
+                    if (!\is_array($ls)) {
+                        continue;
+                    }
+                    $lf = (string) ($ls['file'] ?? '');
+                    $ll = max(0, (int) ($ls['line'] ?? 0));
+                    $lfn = (string) ($ls['func'] ?? '{main}');
+                    $lsamp = max(0, (int) ($ls['samples'] ?? 0));
+                    $lns = max(0, (int) ($ls['ns'] ?? 0));
+                    if ('' === $lf || $lsamp <= 0) {
+                        continue;
+                    }
+                    $lkey = $lf."\0".$ll."\0".$lfn;
+                    if (!isset($mergedLineSamples[$lkey])) {
+                        $mergedLineSamples[$lkey] = [
+                            'file' => $lf,
+                            'line' => $ll,
+                            'func' => $lfn,
+                            'samples' => 0,
+                            'ns' => 0,
+                        ];
+                    }
+                    $mergedLineSamples[$lkey]['samples'] += $lsamp;
+                    $mergedLineSamples[$lkey]['ns'] += $lns;
+                }
+            }
 
             /** @var array<int, int> $localToGlobalFunc */
             $localToGlobalFunc = [];
@@ -763,6 +852,14 @@ final class ProfileLoader
             $outMeta['redis_dropped'] = $redisDropped;
             $outMeta['total_redis_ns'] = $totalRedisNs;
         }
+        if ($anySampled || $sampleCount > 0 || [] !== $mergedLineSamples) {
+            $outMeta['sampling'] = [
+                'interval_ms' => $sampleIntervalMs,
+                'sample_only' => $anySampled && $allSampleOnly,
+                'samples' => $sampleCount,
+                'dropped' => $sampleDropped,
+            ];
+        }
         if (!empty($primaryMeta['http_method'])) {
             $outMeta['http_method'] = (string) $primaryMeta['http_method'];
             $outMeta['http_uri'] = self::requestPath((string) ($primaryMeta['http_uri'] ?? ''));
@@ -779,6 +876,11 @@ final class ProfileLoader
         ];
         if ($allRedisTracked || [] !== $mergedRedis) {
             $payload['redis'] = $mergedRedis;
+        }
+        if ([] !== $mergedLineSamples) {
+            $lineList = array_values($mergedLineSamples);
+            usort($lineList, static fn (array $a, array $b): int => ($b['ns'] <=> $a['ns']) ?: ($b['samples'] <=> $a['samples']) ?: ($a['line'] <=> $b['line']));
+            $payload['line_samples'] = \array_slice($lineList, 0, 128);
         }
 
         $json = json_encode($payload, \JSON_THROW_ON_ERROR | \JSON_INVALID_UTF8_SUBSTITUTE);

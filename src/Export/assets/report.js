@@ -97,6 +97,7 @@ window.ZendTopReport = (function () {
       + `<div class="zt-tab-panel zt-diag-wrap" data-tab="findings" role="tabpanel" hidden></div>`
       + `<div class="zt-tab-panel zt-io-wrap" data-tab="io" role="tabpanel" hidden></div>`
       + `<div class="zt-tab-panel zt-classes-wrap" data-tab="classes" role="tabpanel" hidden></div>`
+      + `<div class="zt-tab-panel zt-lines-wrap" data-tab="lines" role="tabpanel" hidden></div>`
       + `<div class="zt-tab-panel zt-waterfall-wrap" data-tab="waterfall" role="tabpanel" hidden></div>`;
 
     const tabButtons = Array.from(container.querySelectorAll('.nav-pill'));
@@ -169,6 +170,7 @@ window.ZendTopReport = (function () {
     const diagEl = container.querySelector('.zt-diag-wrap');
     const ioEl = container.querySelector('.zt-io-wrap');
     const classesEl = container.querySelector('.zt-classes-wrap');
+    const linesEl = container.querySelector('.zt-lines-wrap');
     const wfEl = container.querySelector('.zt-waterfall-wrap');
     let classSort = opts.classSort || 'selfNs';
     let showAllClasses = false;
@@ -947,12 +949,39 @@ window.ZendTopReport = (function () {
     };
     window.addEventListener('resize', onResize);
 
+    function renderLineSamples() {
+      const lines = data.lineSamples || [];
+      if (!lines.length) {
+        linesEl.innerHTML = '';
+        return;
+      }
+      const totalNs = Math.max(1, lines.reduce((s, l) => s + Math.max(0, l.ns), 0));
+      const sm = m.sampling || {};
+      const metaLabel = sm.intervalMs
+        ? `${sm.sampleOnly ? 'Sample-only' : 'Line sampling'} · ${sm.intervalMs}ms · ${sm.samples || 0} samples`
+        : `${lines.length} hot lines`;
+      const rows = lines.map(l => {
+        const pct = ((Math.max(0, l.ns) / totalNs) * 100).toFixed(1) + '%';
+        return `<tr>`
+          + `<td class="num">${esc(pct)}</td>`
+          + `<td class="num">${esc(fmtNs(l.ns))}</td>`
+          + `<td class="num">${l.samples}</td>`
+          + `<td class="loc">${esc(l.loc)}</td>`
+          + `<td class="stmt">${esc(l.func)}</td>`
+          + `</tr>`;
+      }).join('');
+      linesEl.innerHTML =
+        `<div class="section-title"><span>Hot Lines (${lines.length})</span><span class="sec-meta">${esc(metaLabel)}</span></div>`
+        + `<table class="io-table"><thead><tr><th class="num">Share</th><th class="num">Est. Time</th><th class="num">Samples</th><th>Location</th><th>Function</th></tr></thead><tbody>${rows}</tbody></table>`;
+    }
+
     renderDiff();
     renderAnatomy();
     renderFindings();
     renderDiagnosticsTab();
     renderIoTables();
     renderClasses();
+    renderLineSamples();
     renderWaterfall();
     setActiveTab(activeTab, false, false);
 
@@ -1005,9 +1034,12 @@ window.ZendTopReport = (function () {
       if (wm.truncated) subParts.push('truncated');
       workerHtml = `<div class="kpi-card${alertCls}"><span class="kpi-label">Worker heap</span><span class="kpi-val">${esc(fmtSignedB(wm.retainedBytes))}</span><span class="kpi-sub">${esc(subParts.join(' · '))}</span></div>`;
     }
+    const peakSub = (m.sampling && m.sampling.sampleOnly)
+      ? `${(m.sampling.samples || 0).toLocaleString("en-US")} samples (${m.sampling.intervalMs}ms)`
+      : `${(m.calls || 0).toLocaleString("en-US")} calls`;
     return `<div class="kpi-grid">`
       + `<div class="kpi-card"><span class="kpi-label">Wall time</span><span class="kpi-val">${esc(fmtNs(m.wallNs || 0))}</span><span class="kpi-sub">${(m.cpuNs || 0) > 0 ? 'CPU ' + esc(fmtNs(m.cpuNs)) : 'Elapsed request'}</span></div>`
-      + `<div class="kpi-card"><span class="kpi-label">Peak memory</span><span class="kpi-val">${esc(fmtB(m.peakMem || 0))}${m.peakMemNote ? esc(m.peakMemNote) : ''}</span><span class="kpi-sub">${(m.calls || 0).toLocaleString("en-US")} calls</span></div>`
+      + `<div class="kpi-card"><span class="kpi-label">Peak memory</span><span class="kpi-val">${esc(fmtB(m.peakMem || 0))}${m.peakMemNote ? esc(m.peakMemNote) : ''}</span><span class="kpi-sub">${esc(peakSub)}</span></div>`
       + `<div class="kpi-card"><span class="kpi-label">I/O</span><span class="kpi-val">${esc(ioMain)}</span><span class="kpi-sub">${ioTime > 0 ? esc(fmtNs(ioTime)) + ' total I/O' : 'No recorded I/O'}</span></div>`
       + `<div class="kpi-card${findingCls}"><span class="kpi-label">I/O warnings</span><span class="kpi-val">${esc(findingVal)}</span><span class="kpi-sub">${esc(findingSub)}</span></div>`
       + workerHtml
@@ -1022,6 +1054,7 @@ window.ZendTopReport = (function () {
     const ioCount = (data.sql || []).length + (data.http || []).length + (data.redis || []).length;
     if (ioCount > 0) pills.push({ tab: 'io', label: 'I/O', count: ioCount });
     if ((data.classes || []).length > 0) pills.push({ tab: 'classes', label: 'Classes', count: data.classes.length });
+    if ((data.lineSamples || []).length > 0) pills.push({ tab: 'lines', label: 'Lines', count: data.lineSamples.length });
     if ((data.timeline || []).length > 0) pills.push({ tab: 'waterfall', label: 'Waterfall', count: data.meta.timelineTotal });
     return `<nav class="section-nav" role="tablist" aria-label="Report sections">`
       + pills.map((p, i) => `<button type="button" role="tab" class="nav-pill" data-tab="${p.tab}" aria-selected="${i === 0 ? 'true' : 'false'}" tabindex="${i === 0 ? '0' : '-1'}">${esc(p.label)}${p.count ? `<span class="nav-count">${p.count}</span>` : ''}</button>`).join('')
@@ -1029,8 +1062,12 @@ window.ZendTopReport = (function () {
   }
 
   function buildHeaderHtml(m) {
+    const sampleBadge = m.sampling && m.sampling.intervalMs
+      ? `<span class="php-ver">${esc((m.sampling.sampleOnly ? 'sample-only ' : 'sampled ') + m.sampling.intervalMs + 'ms')}</span>`
+      : '';
     return `<header class="zt-header"><div class="brand-row"><span class="script">${esc(m.script || '')}</span>`
       + (m.app ? `<span class="php-ver">${esc(m.app)}</span>` : '')
+      + sampleBadge
       + `<span class="php-ver">PHP ${esc(m.php || '')}</span></div></header>`;
   }
 

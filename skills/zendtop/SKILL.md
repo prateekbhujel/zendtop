@@ -30,6 +30,7 @@ On a fresh install, run `$ZT run --summary -- php -r "echo PHP_VERSION, PHP_EOL;
 | Situation | What to run |
 | :--- | :--- |
 | Slow PHP script, cron, Artisan command, Symfony Console, queue worker, or PHPUnit/Pest test | `$ZT run --summary -o /tmp/zt-before.ztp -- <php command>` |
+| Pinpoint hot source lines inside large functions or profile with minimal overhead (unreleased) | `$ZT run --lines --summary -- <php command>` or `$ZT run --sample-only --sample-ms=2 --summary -- <php command>` |
 | Isolate specific internal PHP calls (for example `ob_start`/`ob_get_clean` or `preg_*`) | `$ZT run --summary --internals=ob_*,preg_match -- <php command>` |
 | Local HTTP route (agent non-interactive shell) | Start `php -S` with `ZENDTOP_OUT_DIR`, hit route with `curl`, inspect with `$ZT view --summary` (see Section 4) |
 | User wants to browse their own web app interactively | Tell the user to run `zendtop serve` (or `zendtop serve --web` for the optional loopback browser view) in their terminal |

@@ -42,8 +42,9 @@ class Profile
      * @param list<HttpEvent>          $httpEvents
      * @param array<int, WorkerDtorCall> $workerDtorCalls
      * @param list<RedisEvent>         $redisEvents
-     * @param list<array{class: string, delta: int, live: int}> $workerGrownClasses
-     * @param array<string, int>                                $workerTopClasses
+     * @param list<array{class: string, delta: int, live: int}>                     $workerGrownClasses
+     * @param array<string, int>                                                    $workerTopClasses
+     * @param list<array{file: string, line: int, func: string, samples: int, ns: int}> $lineSamples
      */
     public function __construct(
         public readonly string $sourcePath,
@@ -116,6 +117,11 @@ class Profile
         public readonly array $workerTopClasses = [],
         public readonly ?int $workerStartGcRoots = null,
         public readonly ?int $workerEndGcRoots = null,
+        public readonly int $sampleIntervalMs = 0,
+        public readonly bool $sampleOnly = false,
+        public readonly int $sampleCount = 0,
+        public readonly int $sampleDropped = 0,
+        public readonly array $lineSamples = [],
     ) {}
 
     public function hasSessionFinding(): bool

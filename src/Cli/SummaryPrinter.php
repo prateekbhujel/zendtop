@@ -30,7 +30,9 @@ class SummaryPrinter
             $parts[] = 'CPU: '.Format::ns($p->cpuNs);
         }
         $parts[] = 'Peak RAM: '.Format::bytes($p->peakMemBytes).('sampled' === $p->peakMemMode ? ' (sampled)' : '');
-        $parts[] = 'Calls: '.Format::count($p->totalCalls);
+        if (!$p->sampleOnly) {
+            $parts[] = 'Calls: '.Format::count($p->totalCalls);
+        }
         if ($p->totalSql > 0) {
             $parts[] = sprintf('SQL: %d (%s)', $p->totalSql, Format::ns($p->totalSqlNs));
         }
@@ -56,6 +58,14 @@ class SummaryPrinter
         if ($p->compileCount > 0) {
             $parts[] = sprintf('Compile: %d (%s)', $p->compileCount, Format::ns($p->compileNs));
         }
+        if ($p->sampleIntervalMs > 0) {
+            $parts[] = sprintf(
+                '%s: %dms (%s samples)',
+                $p->sampleOnly ? 'Sample-only' : 'Line sampling',
+                $p->sampleIntervalMs,
+                Format::count($p->sampleCount),
+            );
+        }
         if ('' !== $p->app) {
             $parts[] = 'App: '.$p->app;
         }
@@ -72,12 +82,14 @@ class SummaryPrinter
             }
         }
 
-        $internalsNote = match ($p->internalsMode) {
-            'all' => 'all',
-            'custom' => 'default + '.implode(', ', $p->extraInternals).' (untracked roll into caller)',
-            default => 'default (untracked roll into caller self time)',
-        };
-        fwrite(\STDOUT, "  Internals: {$internalsNote}\n");
+        if (!$p->sampleOnly) {
+            $internalsNote = match ($p->internalsMode) {
+                'all' => 'all',
+                'custom' => 'default + '.implode(', ', $p->extraInternals).' (untracked roll into caller)',
+                default => 'default (untracked roll into caller self time)',
+            };
+            fwrite(\STDOUT, "  Internals: {$internalsNote}\n");
+        }
 
         $shownSql = 0;
         foreach ($p->sqlGroups() as $g) {
@@ -216,7 +228,7 @@ class SummaryPrinter
                 continue;
             }
             if ($f->isEngineSynthetic()
-                || ($f->internal && (
+                || (!$p->sampleOnly && $f->internal && (
                     str_starts_with($f->name, 'PDO')
                     || str_starts_with($f->name, 'mysqli')
                     || str_starts_with($f->name, 'SQLite3')
@@ -242,16 +254,45 @@ class SummaryPrinter
         }
         $totalTime = $p->totalMetric('time');
         foreach ($hotFuncs as $f) {
-            fwrite(\STDOUT, sprintf(
-                "  [HOT ] %5s %8s  %-24s  %s (%sx, %s incl, %s)\n",
-                Format::pct($f->selfNs, $totalTime),
-                Format::ns($f->selfNs),
-                Format::truncate($f->shortLocation(), 24),
-                Format::shortName($f->name, 40),
-                Format::count($f->calls),
-                Format::ns($f->inclNs),
-                Format::bytes($f->inclAlloc),
-            ));
+            if ($p->sampleOnly) {
+                fwrite(\STDOUT, sprintf(
+                    "  [HOT ] %5s %8s  %-24s  %s (%s %s, %s incl)\n",
+                    Format::pct($f->selfNs, $totalTime),
+                    Format::ns($f->selfNs),
+                    Format::truncate($f->shortLocation(), 24),
+                    Format::shortName($f->name, 40),
+                    Format::count($f->calls),
+                    1 === $f->calls ? 'sample' : 'samples',
+                    Format::ns($f->inclNs),
+                ));
+            } else {
+                fwrite(\STDOUT, sprintf(
+                    "  [HOT ] %5s %8s  %-24s  %s (%sx, %s incl, %s)\n",
+                    Format::pct($f->selfNs, $totalTime),
+                    Format::ns($f->selfNs),
+                    Format::truncate($f->shortLocation(), 24),
+                    Format::shortName($f->name, 40),
+                    Format::count($f->calls),
+                    Format::ns($f->inclNs),
+                    Format::bytes($f->inclAlloc),
+                ));
+            }
+        }
+
+        if ([] !== $p->lineSamples) {
+            $lineTotalNs = max(1, array_sum(array_column($p->lineSamples, 'ns')));
+            foreach (\array_slice($p->lineSamples, 0, 5) as $ls) {
+                $loc = basename(str_replace('\\', '/', $ls['file'])).($ls['line'] > 0 ? ':'.$ls['line'] : '');
+                fwrite(\STDOUT, sprintf(
+                    "  [LINE] %5s %8s  %-24s  %s (%d %s)\n",
+                    Format::pct($ls['ns'], $lineTotalNs),
+                    Format::ns($ls['ns']),
+                    Format::truncate($loc, 24),
+                    Format::shortName($ls['func'], 40),
+                    $ls['samples'],
+                    1 === $ls['samples'] ? 'sample' : 'samples',
+                ));
+            }
         }
 
         if (null !== $savedPath && '' !== $savedPath) {

@@ -78,6 +78,15 @@ zendtop.max_files=200
 zendtop watch shop=/var/lib/zendtop/shop billing=/var/lib/zendtop/billing
 ```
 
+> **Unreleased on `main` (after v0.3.0):** For continuous low-overhead production CPU and line-level profiling without per-call observer hooks, enable sample-only mode in `99-zendtop.ini`:
+
+```ini
+zendtop.sample_only=1
+zendtop.sample_interval_ms=2
+```
+
+When `zendtop.sample_only=1` is set in `php.ini`, zendtop skips `zend_observer` registration completely and uses a signal-free background ticker with PHP's `vm_interrupt` hook (compatible with OPcache JIT, ZTS, and `pcntl`). It records call stacks and exact hot `file:line` locations with minimal overhead, without capturing per-call SQL/HTTP/Redis events or exact call counts. Setting `zendtop.sample_interval_ms=2` without `sample_only` adds line-level sampling on top of full tracing.
+
 When finished, remove the temporary configuration, reload PHP-FPM, and delete remaining profiles.
 
 ## Containers and long-lived workers

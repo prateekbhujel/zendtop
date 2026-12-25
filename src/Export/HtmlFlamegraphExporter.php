@@ -299,6 +299,24 @@ class HtmlFlamegraphExporter
             ];
         }
 
+        $lineSamples = [];
+        foreach (\array_slice($profile->lineSamples, 0, 128) as $ls) {
+            $lineSamples[] = [
+                'loc' => self::location($ls['file'], $ls['line'], ''),
+                'line' => $ls['line'],
+                'func' => Format::cleanFuncName($ls['func']),
+                'samples' => $ls['samples'],
+                'ns' => $ls['ns'],
+            ];
+        }
+
+        $samplingMeta = $profile->sampleIntervalMs > 0 ? [
+            'intervalMs' => $profile->sampleIntervalMs,
+            'sampleOnly' => $profile->sampleOnly,
+            'samples' => $profile->sampleCount,
+            'dropped' => $profile->sampleDropped,
+        ] : null;
+
         return [
             'meta' => [
                 'script' => $profile->reportScript(),
@@ -336,9 +354,11 @@ class HtmlFlamegraphExporter
                 'nodesDropped' => $profile->nodesDropped,
                 'timelineTotal' => \count($events),
                 'workerMemory' => $workerMemory,
+                'sampling' => $samplingMeta,
             ],
             'nodes' => $nodes,
             'classes' => self::buildClasses($profile),
+            'lineSamples' => $lineSamples,
             'diagnostics' => $diagnostics,
             'sql' => $sqlGroups,
             'http' => $httpGroups,
@@ -536,13 +556,14 @@ class HtmlFlamegraphExporter
   <div class="brand-row">
     <span class="brand">zendtop</span>
     <span class="script">{{SCRIPT}}</span>
+{{SAMPLE_BADGE}}
     <span class="php-ver">PHP {{PHP_VER}}</span>
   </div>
   <noscript><div class="stats">
     <span>wall <b>{{WALL}}</b></span>
 {{CPU_STAT}}
     <span>peak <b>{{PEAK}}</b></span>
-    <span>calls <b>{{CALLS}}</b></span>
+    <span>{{CALLS_LABEL}} <b>{{CALLS}}</b></span>
 {{SQL_STAT}}
 {{HTTP_STAT}}
 {{REDIS_STAT}}
@@ -575,11 +596,15 @@ HTML;
             '{{SHARED_CSS}}' => $sharedCss,
             '{{SHARED_JS}}' => $sharedJs,
             '{{SCRIPT}}' => htmlspecialchars($profile->reportScript(), \ENT_QUOTES, 'UTF-8'),
+            '{{SAMPLE_BADGE}}' => $profile->sampleIntervalMs > 0
+                ? '    <span class="php-ver">'.htmlspecialchars(($profile->sampleOnly ? 'sample-only ' : 'sampled ').$profile->sampleIntervalMs.'ms', \ENT_QUOTES, 'UTF-8').'</span>'
+                : '',
             '{{PHP_VER}}' => htmlspecialchars($profile->phpVersion, \ENT_QUOTES, 'UTF-8'),
             '{{WALL}}' => htmlspecialchars(Format::ns($profile->wallNs), \ENT_QUOTES, 'UTF-8'),
             '{{CPU_STAT}}' => $profile->cpuNs > 0 ? '<span>cpu <b>'.htmlspecialchars(Format::ns($profile->cpuNs), \ENT_QUOTES, 'UTF-8').'</b></span>' : '',
             '{{PEAK}}' => htmlspecialchars(Format::bytes($profile->peakMemBytes), \ENT_QUOTES, 'UTF-8'),
-            '{{CALLS}}' => htmlspecialchars(Format::count($profile->totalCalls), \ENT_QUOTES, 'UTF-8'),
+            '{{CALLS_LABEL}}' => $profile->sampleOnly ? 'samples' : 'calls',
+            '{{CALLS}}' => htmlspecialchars(Format::count($profile->sampleOnly ? $profile->sampleCount : $profile->totalCalls), \ENT_QUOTES, 'UTF-8'),
             '{{SQL_STAT}}' => $profile->totalSql > 0 ? '<span>sql <b>'.$profile->totalSql.'</b> ('.htmlspecialchars(Format::ns($profile->totalSqlNs), \ENT_QUOTES, 'UTF-8').')</span>' : '',
             '{{HTTP_STAT}}' => $profile->totalHttp > 0 ? '<span>http <b>'.$profile->totalHttp.'</b> ('.htmlspecialchars(Format::ns($profile->httpWallNs()), \ENT_QUOTES, 'UTF-8').')</span>' : '',
             '{{REDIS_STAT}}' => $profile->totalRedis > 0 ? '<span>redis <b>'.$profile->totalRedis.'</b> ('.htmlspecialchars(Format::ns($profile->totalRedisNs), \ENT_QUOTES, 'UTF-8').')</span>' : '',

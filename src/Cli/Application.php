@@ -158,6 +158,8 @@ class Application
         $summaryOnly = false;
         $allInternals = false;
         $extraInternals = [];
+        $sampleMs = 0;
+        $sampleOnly = false;
         $initialTab = null;
         $initialTabRaw = null;
         $cmdTokens = [];
@@ -174,7 +176,7 @@ class Application
                 continue;
             }
             if ('-h' === $a || '--help' === $a) {
-                fwrite(\STDOUT, "Usage: zendtop run [-o saved.ztp] [--summary] [--html=flame.html] [--tab=overview|flame|sql] [--internals=fn*] [--all-internals] [--] <script.php | php ...>\n");
+                fwrite(\STDOUT, "Usage: zendtop run [-o saved.ztp] [--summary] [--html=flame.html] [--tab=overview|flame|sql] [--lines] [--sample-ms=N] [--sample-only] [--internals=fn*] [--all-internals] [--] <script.php | php ...>\n");
 
                 return 0;
             }
@@ -200,6 +202,23 @@ class Application
             }
             if ('--all-internals' === $a) {
                 $allInternals = true;
+                continue;
+            }
+            if ('--lines' === $a) {
+                $sampleMs = $sampleMs > 0 ? $sampleMs : 2;
+                continue;
+            }
+            if ('--sample-only' === $a) {
+                $sampleOnly = true;
+                $sampleMs = $sampleMs > 0 ? $sampleMs : 2;
+                continue;
+            }
+            if ('--sample-ms' === $a) {
+                $sampleMs = max(1, min(1000, (int) ($args[++$i] ?? 2)));
+                continue;
+            }
+            if (str_starts_with($a, '--sample-ms=')) {
+                $sampleMs = max(1, min(1000, (int) substr($a, 12)));
                 continue;
             }
             if ('--internals' === $a) {
@@ -253,6 +272,12 @@ class Application
             if (null !== $initialTabRaw) {
                 $preserved[] = '--tab='.$initialTabRaw;
             }
+            if ($sampleMs > 0) {
+                $preserved[] = '--sample-ms='.$sampleMs;
+            }
+            if ($sampleOnly) {
+                $preserved[] = '--sample-only';
+            }
 
             return $this->cmdRun([...$preserved, ...$picked]);
         }
@@ -304,6 +329,12 @@ class Application
         if ('' !== $internalsSpec) {
             $iniLines[] = self::iniSetting('zendtop.internals', $internalsSpec);
         }
+        if ($sampleMs > 0) {
+            $iniLines[] = 'zendtop.sample_interval_ms='.$sampleMs;
+        }
+        if ($sampleOnly) {
+            $iniLines[] = 'zendtop.sample_only=1';
+        }
         $ini = implode("\n", $iniLines)."\n";
         if (\strlen($ini) !== @file_put_contents($iniDir.\DIRECTORY_SEPARATOR.'99-zendtop.ini', $ini)) {
             fwrite(\STDERR, "Cannot write temporary PHP configuration in {$iniDir}.\n");
@@ -312,10 +343,18 @@ class Application
             return 1;
         }
 
-        $execCmd = $this->buildRunCommand($cmdTokens, $usesNoIni ? $extPath : null, $usesNoIni ? $runDir : null, $usesNoIni && $allInternals, $usesNoIni ? $internalsSpec : '');
+        $execCmd = $this->buildRunCommand(
+            $cmdTokens,
+            $usesNoIni ? $extPath : null,
+            $usesNoIni ? $runDir : null,
+            $usesNoIni && $allInternals,
+            $usesNoIni ? $internalsSpec : '',
+            $usesNoIni ? $sampleMs : 0,
+            $usesNoIni && $sampleOnly,
+        );
 
         $env = getenv();
-        unset($env['ZENDTOP_OUT'], $env['ZENDTOP_TRIGGER'], $env['ZENDTOP_INTERNALS'], $env['ZENDTOP_ALL_INTERNALS']);
+        unset($env['ZENDTOP_OUT'], $env['ZENDTOP_TRIGGER'], $env['ZENDTOP_INTERNALS'], $env['ZENDTOP_ALL_INTERNALS'], $env['ZENDTOP_SAMPLE_MS'], $env['ZENDTOP_SAMPLE_ONLY']);
         $env['ZENDTOP_OUT_DIR'] = $runDir;
         $existingScan = $env['PHP_INI_SCAN_DIR'] ?? null;
         if (\is_string($existingScan) && '' !== $existingScan) {
@@ -329,6 +368,12 @@ class Application
         }
         if ('' !== $internalsSpec) {
             $env['ZENDTOP_INTERNALS'] = self::sanitizeIniValue($internalsSpec);
+        }
+        if ($sampleMs > 0) {
+            $env['ZENDTOP_SAMPLE_MS'] = (string) $sampleMs;
+        }
+        if ($sampleOnly) {
+            $env['ZENDTOP_SAMPLE_ONLY'] = '1';
         }
 
         try {
@@ -400,6 +445,8 @@ class Application
         $router = null;
         $allInternals = false;
         $extraInternals = [];
+        $sampleMs = 0;
+        $sampleOnly = false;
         $webEnabled = false;
         $webPort = 0;
         $webStrictPort = false;
@@ -437,6 +484,15 @@ class Application
                 $webStrictPort = true;
             } elseif ('--all-internals' === $a) {
                 $allInternals = true;
+            } elseif ('--lines' === $a) {
+                $sampleMs = $sampleMs > 0 ? $sampleMs : 2;
+            } elseif ('--sample-only' === $a) {
+                $sampleOnly = true;
+                $sampleMs = $sampleMs > 0 ? $sampleMs : 2;
+            } elseif ('--sample-ms' === $a) {
+                $sampleMs = max(1, min(1000, (int) ($args[++$i] ?? 2)));
+            } elseif (str_starts_with($a, '--sample-ms=')) {
+                $sampleMs = max(1, min(1000, (int) substr($a, 12)));
             } elseif ('--internals' === $a) {
                 $val = $args[++$i] ?? '';
                 if ('' !== $val) {
@@ -520,6 +576,14 @@ class Application
             $serverCmd[] = '-d';
             $serverCmd[] = self::iniSetting('zendtop.internals', $internalsSpec);
         }
+        if ($sampleMs > 0) {
+            $serverCmd[] = '-d';
+            $serverCmd[] = 'zendtop.sample_interval_ms='.$sampleMs;
+        }
+        if ($sampleOnly) {
+            $serverCmd[] = '-d';
+            $serverCmd[] = 'zendtop.sample_only=1';
+        }
         $serverCmd[] = '-S';
         $serverCmd[] = "{$host}:{$port}";
         $serverCmd[] = '-t';
@@ -529,13 +593,19 @@ class Application
         }
 
         $env = getenv();
-        unset($env['ZENDTOP_OUT'], $env['ZENDTOP_TRIGGER'], $env['ZENDTOP_INTERNALS'], $env['ZENDTOP_ALL_INTERNALS']);
+        unset($env['ZENDTOP_OUT'], $env['ZENDTOP_TRIGGER'], $env['ZENDTOP_INTERNALS'], $env['ZENDTOP_ALL_INTERNALS'], $env['ZENDTOP_SAMPLE_MS'], $env['ZENDTOP_SAMPLE_ONLY']);
         $env['ZENDTOP_OUT_DIR'] = $watchDir;
         if ($allInternals) {
             $env['ZENDTOP_ALL_INTERNALS'] = '1';
         }
         if ('' !== $internalsSpec) {
             $env['ZENDTOP_INTERNALS'] = self::sanitizeIniValue($internalsSpec);
+        }
+        if ($sampleMs > 0) {
+            $env['ZENDTOP_SAMPLE_MS'] = (string) $sampleMs;
+        }
+        if ($sampleOnly) {
+            $env['ZENDTOP_SAMPLE_ONLY'] = '1';
         }
 
         $nullDev = 'Windows' === \PHP_OS_FAMILY ? 'NUL' : '/dev/null';
@@ -1296,7 +1366,7 @@ TEXT);
   zendtop doctor                    Check the installation
 
   serve      --host=127.0.0.1  --port=8000  --docroot=public  [router.php]
-  serve/run  --internals=ob_*  --all-internals
+  serve/run  --lines  --sample-ms=2  --sample-only  --internals=ob_*  --all-internals
   run        -o saved.ztp  --html=report.html  -- php <command>
   run/view   --summary  --tab=overview|flame|sql
   diff       --markdown
@@ -2172,8 +2242,15 @@ PHP;
      * @param list<string> $cmd
      * @return list<string>
      */
-    protected function buildRunCommand(array $cmd, ?string $extPath, ?string $outDir, bool $allInternals, string $internalsSpec = ''): array
-    {
+    protected function buildRunCommand(
+        array $cmd,
+        ?string $extPath,
+        ?string $outDir,
+        bool $allInternals,
+        string $internalsSpec = '',
+        int $sampleMs = 0,
+        bool $sampleOnly = false,
+    ): array {
         $flags = [];
         if (null !== $extPath) {
             $flags[] = '-d';
@@ -2193,6 +2270,14 @@ PHP;
             if ('' !== $internalsSpec) {
                 $flags[] = '-d';
                 $flags[] = self::iniSetting('zendtop.internals', $internalsSpec);
+            }
+            if ($sampleMs > 0) {
+                $flags[] = '-d';
+                $flags[] = 'zendtop.sample_interval_ms='.$sampleMs;
+            }
+            if ($sampleOnly) {
+                $flags[] = '-d';
+                $flags[] = 'zendtop.sample_only=1';
             }
         }
 
