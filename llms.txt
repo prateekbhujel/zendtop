@@ -16,11 +16,12 @@
 | Save after fix and compare results | `zendtop run --summary -o /tmp/after.ztp -- <cmd>` |
 | Print PR-ready before/after table | `zendtop diff --markdown /tmp/before.ztp /tmp/after.ztp` |
 | Fail CI on N+1, query/HTTP/RAM budgets, or baseline regressions | `zendtop check [base.ztp] pr.ztp` (with `zendtop.json`) or `--no-n1 --max-sql=30 --max-mem=64M --markdown` |
+| Classify SQL/HTTP/Redis/call/RAM scaling across sizes (unreleased) | `zendtop scale 10=a.ztp 50=b.ztp 200=c.ztp [--json] [--no-quadratic] [--max-sql-order=constant\|linear]` |
 | Inspect an existing `.ztp` without TUI | `zendtop view --summary <file.ztp>` |
 | Export shareable HTML flamegraph | `zendtop html <file.ztp> -o flame.html` |
 | Benchmark extension overhead | `zendtop bench --runs=5 -- php <script.php>` |
-| Interactive local web server (for human terminals only) | `zendtop serve [--port=8000] [--docroot=public]` |
-| Interactive PHP-FPM watcher (for human terminals only) | `zendtop watch /tmp/zendtop [dir2 ...]` |
+| Interactive local web server + optional loopback browser UI | `zendtop serve [--port=8000] [--web[=PORT]] [--docroot=public]` |
+| Interactive PHP-FPM watcher + optional loopback browser UI | `zendtop watch [--web[=PORT]] /tmp/zendtop [dir2 ...]` |
 
 ## Token and safety rules for agents
 

@@ -14,21 +14,22 @@ use ZendTop\Format;
  * PHP/framework startup overhead cancels out cleanly. Never assigns complexity
  * orders from noisy wall-clock timings or incomplete captures.
  */
-final class ScalingAnalyzer
+class ScalingAnalyzer
 {
     public const ORDER_CONSTANT = 'O(1)';
     public const ORDER_SUBLINEAR = 'sublinear';
     public const ORDER_LINEAR = 'O(N)';
     public const ORDER_QUADRATIC = 'O(N^2)';
+    public const ORDER_SUPERQUADRATIC = '> O(N^2)';
     public const ORDER_GROWING = 'growing';
     public const ORDER_IRREGULAR = 'irregular';
     public const ORDER_INCOMPLETE = 'incomplete';
 
-    private const MIN_SQL_SIGNAL = 5;
-    private const MIN_HTTP_SIGNAL = 3;
-    private const MIN_REDIS_SIGNAL = 5;
-    private const MIN_CALL_SIGNAL = 20;
-    private const MIN_MEM_SIGNAL = 131_072; // 128 KB
+    protected const MIN_SQL_SIGNAL = 5;
+    protected const MIN_HTTP_SIGNAL = 3;
+    protected const MIN_REDIS_SIGNAL = 5;
+    protected const MIN_CALL_SIGNAL = 20;
+    protected const MIN_MEM_SIGNAL = 131_072; // 128 KB
 
     /**
      * @param list<array{n: int, profile: Profile}> $runs
@@ -127,6 +128,15 @@ final class ScalingAnalyzer
         $redisHotspots = $redisIncomplete ? [] : self::analyzeRedisSites($sizes, $profiles);
         $functionHotspots = $nodesIncomplete ? [] : self::analyzeFunctions($sizes, $profiles);
 
+        if (self::ORDER_CONSTANT === $totals['peakMem']['order'] && ($totals['peakMem']['values'][0] ?? 0) >= 2_097_152) {
+            foreach ($functionHotspots as $fh) {
+                if ('alloc' === $fh['metric']) {
+                    $warnings[] = 'Peak memory stayed flat inside the initial heap baseline while function allocations grew; test larger N to observe peak RAM growth.';
+                    break;
+                }
+            }
+        }
+
         return [
             'script' => $profiles[\count($profiles) - 1]->displayScript(),
             'sizes' => $sizes,
@@ -190,13 +200,16 @@ final class ScalingAnalyzer
             }
             $alpha = log($yRatio) / log($nRatio);
             $rate = $delta / ($sizes[1] - $sizes[0]);
+            if ($alpha >= 2.55 && $last >= max(25, $minSignal)) {
+                return self::result(self::ORDER_SUPERQUADRATIC, $unit, $values, round($alpha, 2), null, null, null);
+            }
             if ($alpha >= 1.70 && $last >= max(25, $minSignal)) {
                 return self::result(self::ORDER_QUADRATIC, $unit, $values, round($alpha, 2), null, null, null);
             }
             if ($alpha >= 0.75) {
-                $proj = (int) round($first + $rate * ($projN - $sizes[0]));
+                $proj = $alpha <= 1.12 ? (int) round($first + $rate * ($projN - $sizes[0])) : null;
 
-                return self::result(self::ORDER_LINEAR, $unit, $values, round($alpha, 2), round($rate, 3), $projN, max($last, $proj));
+                return self::result(self::ORDER_LINEAR, $unit, $values, round($alpha, 2), round($rate, 3), null !== $proj ? $projN : null, null !== $proj ? max($last, $proj) : null);
             }
             if ($alpha >= 0.25) {
                 return self::result(self::ORDER_SUBLINEAR, $unit, $values, round($alpha, 2), null, null, null);
@@ -240,6 +253,19 @@ final class ScalingAnalyzer
             : 0.0;
         $orderExp = 1.0 + $beta;
 
+        // Superquadratic (cubic/exponential): marginal rate explodes faster than N^2.
+        if ($orderExp >= 2.55 && $rLast > $rFirst * 2.0 && $last >= max(25, $minSignal)) {
+            return self::result(
+                self::ORDER_SUPERQUADRATIC,
+                $unit,
+                $values,
+                round($orderExp, 2),
+                null,
+                null,
+                null,
+            );
+        }
+
         // Check quadratic: marginal rate itself must grow significantly across steps.
         if ($orderExp >= 1.65 && $rLast > $rFirst * 1.4 && $last >= max(25, $minSignal)) {
             $quad = self::fitQuadratic($sizes, $values);
@@ -256,12 +282,25 @@ final class ScalingAnalyzer
             );
         }
 
-        // Check linear: marginal rates should be consistent (within 2x across intervals).
+        // Rising marginal slope (e.g. N log N or small-coefficient N^2): do not emit an overconfident linear projection.
+        if ($orderExp >= 1.15 && $rLast > $rFirst * 1.25) {
+            return self::result(
+                self::ORDER_GROWING,
+                $unit,
+                $values,
+                round($orderExp, 2),
+                null,
+                null,
+                null,
+            );
+        }
+
+        // Check linear: only extrapolate when the marginal slope is genuinely flat.
         if ($orderExp >= 0.70) {
             $minR = min($rates);
             $maxR = max($rates);
             $avgRate = $delta / ($sizes[$k - 1] - $sizes[0]);
-            $tightFit = $minR > 0.0 && ($maxR / $minR) <= 1.85;
+            $tightFit = $orderExp <= 1.12 && $minR > 0.0 && ($maxR / $minR) <= 1.35;
             $projVal = $tightFit ? (int) round(max($last, $last + $avgRate * ($projN - $sizes[$k - 1]))) : null;
 
             return self::result(
@@ -289,7 +328,7 @@ final class ScalingAnalyzer
      * @param list<int> $values
      * @return array{c: float, b: float}|null
      */
-    private static function fitQuadratic(array $sizes, array $values): ?array
+    protected static function fitQuadratic(array $sizes, array $values): ?array
     {
         $k = \count($sizes);
         $n0 = (float) $sizes[0];
@@ -314,7 +353,7 @@ final class ScalingAnalyzer
         return ['c' => $c, 'b' => $b];
     }
 
-    private static function projectionTarget(int $maxN): int
+    protected static function projectionTarget(int $maxN): int
     {
         if ($maxN < 1_000) {
             return 10_000;
@@ -331,7 +370,7 @@ final class ScalingAnalyzer
      * @param list<Profile> $profiles
      * @return list<array<string, mixed>>
      */
-    private static function analyzeSqlSites(array $sizes, array $profiles): array
+    protected static function analyzeSqlSites(array $sizes, array $profiles): array
     {
         $k = \count($profiles);
         /** @var array<string, array{driver: string, caller: string, loc: string, sql: string, counts: list<int>}> $map */
@@ -378,7 +417,7 @@ final class ScalingAnalyzer
      * @param list<Profile> $profiles
      * @return list<array<string, mixed>>
      */
-    private static function analyzeHttpSites(array $sizes, array $profiles): array
+    protected static function analyzeHttpSites(array $sizes, array $profiles): array
     {
         $k = \count($profiles);
         /** @var array<string, array{caller: string, loc: string, url: string, counts: list<int>}> $map */
@@ -423,7 +462,7 @@ final class ScalingAnalyzer
      * @param list<Profile> $profiles
      * @return list<array<string, mixed>>
      */
-    private static function analyzeRedisSites(array $sizes, array $profiles): array
+    protected static function analyzeRedisSites(array $sizes, array $profiles): array
     {
         $k = \count($profiles);
         /** @var array<string, array{caller: string, loc: string, label: string, counts: list<int>}> $map */
@@ -468,7 +507,7 @@ final class ScalingAnalyzer
      * @param list<Profile> $profiles
      * @return list<array<string, mixed>>
      */
-    private static function analyzeFunctions(array $sizes, array $profiles): array
+    protected static function analyzeFunctions(array $sizes, array $profiles): array
     {
         $k = \count($profiles);
         /** @var array<string, array{name: string, loc: string, calls: list<int>, alloc: list<int>}> $map */
@@ -500,22 +539,22 @@ final class ScalingAnalyzer
             $callRank = self::orderRank($callCls['order']);
             $allocRank = self::orderRank($allocCls['order']);
 
-            // Surface all O(N^2) functions (calls or alloc), plus significant O(N) allocators (>= 256 KB).
-            if (self::ORDER_QUADRATIC === $allocCls['order']) {
+            // Surface all O(N^2)+ functions (calls or alloc), plus significant O(N)/growing allocators (>= 256 KB).
+            if (self::isQuadraticOrWorse($allocCls['order'])) {
                 $out[] = [
                     'name' => $item['name'],
                     'loc' => $item['loc'],
                     'metric' => 'alloc',
                     'series' => $allocCls,
                 ];
-            } elseif (self::ORDER_QUADRATIC === $callCls['order']) {
+            } elseif (self::isQuadraticOrWorse($callCls['order'])) {
                 $out[] = [
                     'name' => $item['name'],
                     'loc' => $item['loc'],
                     'metric' => 'calls',
                     'series' => $callCls,
                 ];
-            } elseif (self::ORDER_LINEAR === $allocCls['order'] && $item['alloc'][$k - 1] >= 262_144) {
+            } elseif ((self::ORDER_LINEAR === $allocCls['order'] || self::ORDER_GROWING === $allocCls['order']) && $item['alloc'][$k - 1] >= 262_144) {
                 $out[] = [
                     'name' => $item['name'],
                     'loc' => $item['loc'],
@@ -538,8 +577,16 @@ final class ScalingAnalyzer
         return \array_slice($out, 0, 12);
     }
 
+    /**
+     * Determine whether an empirical complexity order is quadratic or worse.
+     */
+    public static function isQuadraticOrWorse(string $order): bool
+    {
+        return self::ORDER_QUADRATIC === $order || self::ORDER_SUPERQUADRATIC === $order;
+    }
+
     /** @param array<string, mixed> $a @param array<string, mixed> $b */
-    private static function hotspotCmp(array $a, array $b): int
+    protected static function hotspotCmp(array $a, array $b): int
     {
         $ra = self::orderRank($a['series']['order']);
         $rb = self::orderRank($b['series']['order']);
@@ -552,9 +599,10 @@ final class ScalingAnalyzer
         return ($vb[\count($vb) - 1] ?? 0) <=> ($va[\count($va) - 1] ?? 0);
     }
 
-    private static function orderRank(string $order): int
+    protected static function orderRank(string $order): int
     {
         return match ($order) {
+            self::ORDER_SUPERQUADRATIC => 5,
             self::ORDER_QUADRATIC => 4,
             self::ORDER_LINEAR => 3,
             self::ORDER_GROWING => 2,
@@ -563,9 +611,9 @@ final class ScalingAnalyzer
         };
     }
 
-    private static function isGrowingOrder(string $order): bool
+    protected static function isGrowingOrder(string $order): bool
     {
-        return \in_array($order, [self::ORDER_QUADRATIC, self::ORDER_LINEAR, self::ORDER_GROWING], true);
+        return \in_array($order, [self::ORDER_SUPERQUADRATIC, self::ORDER_QUADRATIC, self::ORDER_LINEAR, self::ORDER_GROWING], true);
     }
 
     /**
@@ -573,7 +621,7 @@ final class ScalingAnalyzer
      * @param list<int> $values
      * @return array{order: string, unit: string, values: list<int>, exponent: ?float, perItem: ?float, projectedAt: ?int, projectedValue: ?int}
      */
-    private static function incompleteSeries(array $sizes, array $values, string $unit): array
+    protected static function incompleteSeries(array $sizes, array $values, string $unit): array
     {
         unset($sizes);
 
@@ -584,7 +632,7 @@ final class ScalingAnalyzer
      * @param list<int> $values
      * @return array{order: string, unit: string, values: list<int>, exponent: ?float, perItem: ?float, projectedAt: ?int, projectedValue: ?int}
      */
-    private static function result(
+    protected static function result(
         string $order,
         string $unit,
         array $values,

@@ -14,7 +14,7 @@ use ZendTop\Profile\SqlGroup;
 /**
  * Formats compact, agent-friendly plain-text summaries for captured profiles.
  */
-final class SummaryPrinter
+class SummaryPrinter
 {
     public static function print(Profile $p, ?string $savedPath = null): void
     {

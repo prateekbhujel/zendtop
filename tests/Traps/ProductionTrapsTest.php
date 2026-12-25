@@ -459,4 +459,192 @@ PHP);
         $this->assertTrue(\is_int($vm['diagnostics'][0]['nodeId']));
         $this->assertStringContainsString('OrderDashboardService::build', $vm['diagnostics'][0]['advice']);
     }
+
+    public function testTrap7WorkerRetentionHandlesLargeContainersCyclicGcAndGcMaskedLeaks(): void
+    {
+        $outDir = $this->tmpDir().'/worker-hostile';
+        mkdir($outDir, 0700, true);
+        $script = $this->tmpDir().'/worker_hostile.php';
+        file_put_contents($script, <<<'PHP'
+<?php
+// Simulate a booted Laravel/Symfony DI container with 320 distinct service classes alive before Job 1.
+$container = [];
+for ($i = 0; $i < 320; $i++) {
+    eval("class HostileSvc_{$i} {}");
+    $cls = "HostileSvc_{$i}";
+    $container[] = new $cls();
+}
+eval('class LeakingOrder { public string $pad; public function __construct() { $this->pad = str_repeat("x", 8192); } }');
+
+// Job 1: 30 LeakingOrder objects leaked AFTER 320 container classes exist (must NOT truncate or lose class name).
+$leaked = [];
+zendtop_start('job-320-classes');
+for ($i = 0; $i < 30; $i++) {
+    $leaked[] = new LeakingOrder();
+}
+zendtop_stop();
+
+// Job 2: 50 temporary cyclic stdClass pairs unset immediately (uncollected GC roots, NOT proven static leak).
+zendtop_start('job-cyclic-temp');
+for ($i = 0; $i < 50; $i++) {
+    $a = new stdClass();
+    $b = new stdClass();
+    $a->b = $b;
+    $b->a = $a;
+    $a->buf = str_repeat('c', 8192);
+    unset($a, $b);
+}
+zendtop_stop();
+
+// Job 3: GC frees prior cyclic garbage (-450KB) WHILE LeakingOrder genuinely leaks +35 objects (+286KB).
+// Overall retained_bytes is negative, yet LeakingOrder MUST still trigger a [RET] finding.
+$masked = [];
+zendtop_start('job-gc-masked-leak');
+gc_collect_cycles();
+for ($i = 0; $i < 35; $i++) {
+    $masked[] = new LeakingOrder();
+}
+zendtop_stop();
+PHP);
+
+        [$rc, , $err] = self::runShell([
+            PHP_BINARY,
+            '-d', 'extension='.self::extPath(),
+            '-d', 'zendtop.worker=1',
+            '-d', 'zendtop.output_dir='.$outDir,
+            '-d', 'zendtop.sample_rate=1',
+            '-d', 'zendtop.min_wall_ms=0',
+            $script,
+        ]);
+        $this->assertSame(0, $rc, $err);
+
+        $files = glob($outDir.'/*.ztp') ?: [];
+        sort($files);
+        $this->assertCount(3, $files);
+
+        $p1 = ProfileLoader::loadFile($files[0]);
+        $this->assertFalse($p1->workerObjectsTruncated, '320 container classes must fit without truncation');
+        $this->assertSame('LeakingOrder', $p1->workerGrownClasses[0]['class'] ?? '');
+        $this->assertSame(30, $p1->workerGrownClasses[0]['delta'] ?? 0);
+        $ret1 = array_values(array_filter($p1->diagnostics(false), static fn (Diagnostic $d): bool => Diagnostic::KIND_RETENTION === $d->kind));
+        $this->assertCount(1, $ret1);
+        $this->assertSame('LeakingOrder', $ret1[0]->title);
+
+        $p2 = ProfileLoader::loadFile($files[1]);
+        $ret2 = array_values(array_filter($p2->diagnostics(false), static fn (Diagnostic $d): bool => Diagnostic::KIND_RETENTION === $d->kind));
+        $this->assertCount(1, $ret2);
+        $this->assertStringContainsString('uncollected cyclic objects', $ret2[0]->advice);
+        $this->assertStringNotContainsString('Check static properties', $ret2[0]->advice);
+
+        $p3 = ProfileLoader::loadFile($files[2]);
+        $this->assertLessThan(0, $p3->workerRetainedBytes ?? 0);
+        $this->assertSame('LeakingOrder', $p3->workerGrownClasses[0]['class'] ?? '');
+        $this->assertSame(35, $p3->workerGrownClasses[0]['delta'] ?? 0);
+        $ret3 = array_values(array_filter($p3->diagnostics(false), static fn (Diagnostic $d): bool => Diagnostic::KIND_RETENTION === $d->kind));
+        $this->assertCount(1, $ret3, 'GC freeing unrelated cycles must not mask +35 LeakingOrder growth');
+        $this->assertStringContainsString('LeakingOrder +35', $ret3[0]->advice);
+    }
+
+    public function testTrap8ExactNodeJumpSafeSqlChecksBoundedNormalizerCacheAndHonestScaling(): void
+    {
+        // 1. Exact nodeId jump: shared vendor method with slow ReportController (node 3) vs N+1 OrderController (node 5).
+        $sqls = [
+            ['sql' => 'SELECT * FROM big_report', 'caller' => 'Illuminate\\Database\\Connection::select', 'file' => '/app/vendor/Connection.php', 'line' => 50, 'ns' => 20_000_000, 'start_ns' => 1000, 'alloc' => 1000, 'driver' => 'mysql', 'node' => 3, 'process' => 0],
+        ];
+        for ($i = 1; $i <= 6; $i++) {
+            $sqls[] = ['sql' => "SELECT * FROM items WHERE order_id = {$i}", 'caller' => 'Illuminate\\Database\\Connection::select', 'file' => '/app/vendor/Connection.php', 'line' => 50, 'ns' => 1_000_000, 'start_ns' => 21_000_000 + $i * 1_000_000, 'alloc' => 1000, 'driver' => 'mysql', 'node' => 5, 'process' => 0];
+        }
+        $sharedProfile = ProfileLoader::fromJson(json_encode([
+            'version' => 1,
+            'meta' => ['php_version' => '8.4.0', 'script' => 'index.php', 'wall_ns' => 30_000_000, 'peak_mem_bytes' => 2_000_000, 'total_calls' => 10, 'total_sql' => 7, 'total_sql_ns' => 26_000_000],
+            'funcs' => [
+                ['id' => 0, 'name' => '{main}', 'file' => '/app/index.php', 'line' => 1, 'calls' => 1, 'self_ns' => 100_000, 'incl_ns' => 30_000_000],
+                ['id' => 1, 'name' => 'App\\ReportController::show', 'file' => '/app/ReportController.php', 'line' => 10, 'calls' => 1, 'self_ns' => 100_000, 'incl_ns' => 20_100_000],
+                ['id' => 2, 'name' => 'App\\OrderController::index', 'file' => '/app/OrderController.php', 'line' => 20, 'calls' => 1, 'self_ns' => 100_000, 'incl_ns' => 6_100_000],
+                ['id' => 3, 'name' => 'Illuminate\\Database\\Connection::select', 'file' => '/app/vendor/Connection.php', 'line' => 50, 'calls' => 7, 'self_ns' => 26_000_000, 'incl_ns' => 26_000_000],
+            ],
+            'nodes' => [
+                ['id' => 0, 'parent' => -1, 'func' => 0, 'calls' => 1, 'self_ns' => 100_000, 'incl_ns' => 30_000_000],
+                ['id' => 1, 'parent' => 0, 'func' => 1, 'calls' => 1, 'self_ns' => 100_000, 'incl_ns' => 20_100_000],
+                ['id' => 3, 'parent' => 1, 'func' => 3, 'calls' => 1, 'self_ns' => 20_000_000, 'incl_ns' => 20_000_000],
+                ['id' => 4, 'parent' => 0, 'func' => 2, 'calls' => 1, 'self_ns' => 100_000, 'incl_ns' => 6_100_000],
+                ['id' => 5, 'parent' => 4, 'func' => 3, 'calls' => 6, 'self_ns' => 6_000_000, 'incl_ns' => 6_000_000],
+            ],
+            'sql' => $sqls,
+            'http' => [],
+        ], \JSON_THROW_ON_ERROR));
+
+        $vm = HtmlFlamegraphExporter::buildViewModel($sharedProfile);
+        $this->assertSame('N+1', $vm['diagnostics'][0]['badge']);
+        $this->assertSame(5, $vm['diagnostics'][0]['nodeId'], 'Must jump to OrderController SQL node 5, not ReportController node 3');
+        $this->assertSame(4, $vm['diagnostics'][0]['appNodeId'], 'Must jump to OrderController app node 4');
+
+        // 2. Safe SQL write/cacheability checks: Postgres write-CTE, nextval(), FOR UPDATE, and comment-prefixed reads.
+        $mkSqlProfile = static function (array $queries): \ZendTop\Profile\Profile {
+            $evs = [];
+            foreach ($queries as $i => $sql) {
+                $evs[] = ['sql' => $sql, 'caller' => 'App\\Svc::run', 'file' => '/app/Svc.php', 'line' => 10, 'ns' => 100_000, 'start_ns' => $i * 200_000, 'alloc' => 256, 'driver' => 'pgsql', 'node' => 1, 'process' => 0];
+            }
+
+            return ProfileLoader::fromJson(json_encode([
+                'version' => 1,
+                'meta' => ['php_version' => '8.4.0', 'script' => 'app.php', 'wall_ns' => 5_000_000, 'peak_mem_bytes' => 2_000_000, 'total_calls' => 4, 'total_sql' => \count($evs), 'total_sql_ns' => 600_000],
+                'funcs' => [
+                    ['id' => 0, 'name' => '{main}', 'file' => '/app/app.php', 'line' => 1, 'calls' => 1, 'self_ns' => 100_000, 'incl_ns' => 5_000_000],
+                    ['id' => 1, 'name' => 'App\\Svc::run', 'file' => '/app/Svc.php', 'line' => 10, 'calls' => 1, 'self_ns' => 4_000_000, 'incl_ns' => 4_900_000],
+                ],
+                'nodes' => [
+                    ['id' => 0, 'parent' => -1, 'func' => 0, 'calls' => 1, 'self_ns' => 100_000, 'incl_ns' => 5_000_000],
+                    ['id' => 1, 'parent' => 0, 'func' => 1, 'calls' => 1, 'self_ns' => 4_000_000, 'incl_ns' => 4_900_000],
+                ],
+                'sql' => $evs,
+                'http' => [],
+            ], \JSON_THROW_ON_ERROR));
+        };
+
+        $dCte = $mkSqlProfile([
+            'SELECT count(*) FROM jobs',
+            'SELECT count(*) FROM jobs',
+            'WITH d AS (DELETE FROM jobs WHERE id = 1 RETURNING id) SELECT id FROM d',
+            'SELECT count(*) FROM jobs',
+            'SELECT count(*) FROM jobs',
+            'SELECT count(*) FROM jobs',
+        ])->diagnostics(false)[0];
+        $this->assertStringContainsString('writes occurred in between', $dCte->metrics['Pattern']);
+        $this->assertStringNotContainsString('Caching', $dCte->advice);
+
+        $dSeq = $mkSqlProfile(array_fill(0, 6, "SELECT nextval('order_seq')"))->diagnostics(false)[0];
+        $this->assertStringContainsString('stateful or locking', $dSeq->metrics['Pattern']);
+        $this->assertStringNotContainsString('Caching', $dSeq->advice);
+
+        $dLock = $mkSqlProfile(array_fill(0, 6, 'SELECT id FROM queue LIMIT 1 FOR UPDATE SKIP LOCKED'))->diagnostics(false)[0];
+        $this->assertStringContainsString('stateful or locking', $dLock->metrics['Pattern']);
+        $this->assertStringNotContainsString('Caching', $dLock->advice);
+
+        $dCmt = $mkSqlProfile([
+            'SELECT * FROM settings',
+            'SELECT * FROM settings',
+            '/* route=/home */ SELECT id FROM users',
+            'SELECT * FROM settings',
+            'SELECT * FROM settings',
+            'SELECT * FROM settings',
+        ])->diagnostics(false)[0];
+        $this->assertStringContainsString('0 writes in between', $dCmt->metrics['Pattern']);
+
+        // 3. QueryNormalizer static cache must NOT pin megabytes of raw SQL literals in RAM.
+        $memBefore = memory_get_usage(false);
+        for ($i = 0; $i < 1000; $i++) {
+            \ZendTop\Sql\QueryNormalizer::normalize("INSERT INTO logs (id, body) VALUES ({$i}, '".str_repeat('Z', 30_000)."')", 'mysql');
+        }
+        $memAfter = memory_get_usage(false);
+        $this->assertLessThan(2_000_000, $memAfter - $memBefore, 'Static SQL normalization cache must stay tiny and never retain raw SQL payloads');
+
+        // 4. ScalingAnalyzer distinguishes > O(N^2) from O(N^2) and suppresses wild linear projections on rising slopes.
+        $cubic = ScalingAnalyzer::classifySeries([10, 20, 40], [1000, 8000, 64000], 'count', 20);
+        $this->assertSame(ScalingAnalyzer::ORDER_SUPERQUADRATIC, $cubic['order']);
+
+        $smallQuad = ScalingAnalyzer::classifySeries([10, 50, 200], [51, 275, 1400], 'count', 20);
+        $this->assertSame(ScalingAnalyzer::ORDER_GROWING, $smallQuad['order']);
+        $this->assertNull($smallQuad['projectedValue'], 'Must not extrapolate a linear projection when marginal rate is rising');
+    }
 }

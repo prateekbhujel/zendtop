@@ -10,7 +10,7 @@ use ZendTop\Sql\QueryNormalizer;
 /**
  * Derives proof-backed runtime findings (SQL, HTTP, Redis, GC, compile, retention, memory, CPU) from a profile.
  */
-final class DiagnosticBuilder
+class DiagnosticBuilder
 {
     /**
      * Build ordered runtime diagnostics for a captured profile.
@@ -43,8 +43,10 @@ final class DiagnosticBuilder
             $node = $profile->resolveEventNode($g->nodeId, $g->caller);
             $loopParent = $isN1 && !$g->identicalRaw ? self::loopParentForNode($profile, $node, $g->count) : null;
             $interveningWrite = $isN1 && $g->identicalRaw ? self::sqlGroupHasInterveningWrite($profile, $g) : null;
+            $cacheSafeRead = $isN1 && $g->identicalRaw && self::isPureCacheableSelect($g->sampleSql);
 
             $patternLabel = match (true) {
+                $g->identicalRaw && !$cacheSafeRead => 'identical SQL (stateful or locking)',
                 $g->identicalRaw && false === $interveningWrite => 'identical SQL (0 writes in between)',
                 $g->identicalRaw && true === $interveningWrite => 'identical SQL (writes occurred in between)',
                 $g->identicalRaw => 'identical SQL',
@@ -53,7 +55,13 @@ final class DiagnosticBuilder
                 default => 'single query',
             };
 
-            if ($isN1 && $g->identicalRaw && false === $interveningWrite) {
+            if ($isN1 && $g->identicalRaw && !$cacheSafeRead) {
+                $advice = sprintf(
+                    'Identical query ran %dx at %s, but it uses locking or stateful SQL that may not be safe to cache.',
+                    $g->count,
+                    $locStr,
+                );
+            } elseif ($isN1 && $g->identicalRaw && false === $interveningWrite) {
                 $advice = sprintf(
                     'Identical query ran %dx at %s with zero writes in between. Caching the result in request memory avoids %d redundant queries.',
                     $g->count,
@@ -116,6 +124,8 @@ final class DiagnosticBuilder
                 sqlGroupIndex: $idx,
                 funcId: $node?->funcId,
                 appFuncId: $appCaller?->funcId,
+                nodeId: $node?->id,
+                appNodeId: $appCaller?->id,
             );
 
             if (\count($out) >= 3) {
@@ -166,6 +176,8 @@ final class DiagnosticBuilder
                 funcId: $txNode?->funcId,
                 httpGroupIndex: $txGroupIdx,
                 appFuncId: $txApp?->funcId,
+                nodeId: $txNode?->id,
+                appNodeId: $txApp?->id,
             );
         }
 
@@ -216,6 +228,8 @@ final class DiagnosticBuilder
                 funcId: $node?->funcId,
                 httpGroupIndex: $idx,
                 appFuncId: $httpApp?->funcId,
+                nodeId: $node?->id,
+                appNodeId: $httpApp?->id,
             );
             break;
         }
@@ -263,6 +277,8 @@ final class DiagnosticBuilder
                 httpGroupIndex: $groupIdx,
                 endpoints: $chain->endpoints,
                 appFuncId: $seqApp?->funcId,
+                nodeId: $node?->id,
+                appNodeId: $seqApp?->id,
             );
             break;
         }
@@ -312,6 +328,8 @@ final class DiagnosticBuilder
                 funcId: $node?->funcId,
                 redisGroupIndex: $idx,
                 appFuncId: $redisApp?->funcId,
+                nodeId: $node?->id,
+                appNodeId: $redisApp?->id,
             );
             break;
         }
@@ -346,6 +364,7 @@ final class DiagnosticBuilder
                 ],
                 callPath: $profile->callPathForNode($sessNode),
                 funcId: $sessNode?->funcId,
+                nodeId: $sessNode?->id,
             );
         }
 
@@ -371,6 +390,7 @@ final class DiagnosticBuilder
                 ],
                 callPath: $profile->callPathForNode($gcNode),
                 funcId: $gcNode?->funcId,
+                nodeId: $gcNode?->id,
             );
         }
 
@@ -394,22 +414,47 @@ final class DiagnosticBuilder
                 ],
                 callPath: $profile->callPathForNode($cmpNode),
                 funcId: $cmpNode?->funcId,
+                nodeId: $cmpNode?->id,
             );
         }
 
         // 4b. Worker cross-job heap and live object retention (measured outside functions at job start/end)
+        $maxClassGrowth = 0;
+        foreach ($profile->workerGrownClasses as $gc) {
+            if ($gc['delta'] > $maxClassGrowth) {
+                $maxClassGrowth = $gc['delta'];
+            }
+        }
+        $objDelta = $profile->workerLiveObjectsDelta ?? 0;
+        $gcRootsDelta = $profile->workerGcRootsDelta ?? 0;
         if (1 === $profile->processes
             && null !== $profile->workerRetainedBytes
-            && ($profile->workerRetainedBytes >= 65_536 || ($profile->workerLiveObjectsDelta ?? 0) >= 10)
+            && ($profile->workerRetainedBytes >= 65_536 || $objDelta >= 10 || $maxClassGrowth >= 10)
         ) {
             $retStr = Format::signedBytes($profile->workerRetainedBytes);
-            $objDelta = $profile->workerLiveObjectsDelta ?? 0;
             $topClasses = [];
             foreach (\array_slice($profile->workerGrownClasses, 0, 3) as $gc) {
                 $topClasses[] = sprintf('%s +%d (%d live)', $gc['class'], $gc['delta'], $gc['live']);
             }
             $truncNote = $profile->workerObjectsTruncated ? ' (object scan truncated)' : '';
-            if ([] !== $topClasses) {
+            $possibleUncollectedCycles = $objDelta >= 10
+                && $gcRootsDelta >= (int) floor($objDelta * 0.8);
+            if ($profile->workerRetainedBytes < 65_536 && $maxClassGrowth >= 10 && [] !== $topClasses) {
+                $retAdvice = sprintf(
+                    '%s grew while overall worker heap changed by %s (GC likely freed unrelated memory during this job)%s. Compare across multiple jobs to confirm retention.',
+                    implode(', ', $topClasses),
+                    $retStr,
+                    $truncNote,
+                );
+            } elseif ($possibleUncollectedCycles) {
+                $retAdvice = sprintf(
+                    'Worker heap grew by %s and %+d live objects%s, matching GC root buffer growth (%+d). These may be uncollected cyclic objects rather than a permanent leak; compare across jobs or run gc_collect_cycles() to verify.',
+                    $retStr,
+                    $objDelta,
+                    [] !== $topClasses ? ' ('.implode(', ', $topClasses).')' : $truncNote,
+                    $gcRootsDelta,
+                );
+            } elseif ([] !== $topClasses) {
                 $retAdvice = sprintf(
                     'Worker heap retained %s and %+d live objects across this job (%s)%s. Check static properties, registries, or listeners holding references across jobs.',
                     $retStr,
@@ -417,27 +462,36 @@ final class DiagnosticBuilder
                     implode(', ', $topClasses),
                     $truncNote,
                 );
+            } elseif ($objDelta > 0 || $profile->workerObjectsTruncated) {
+                $retAdvice = sprintf(
+                    'Worker heap retained %s and %+d live objects across this job%s. Class breakdown was incomplete due to scan limits; compare across multiple jobs to confirm retention.',
+                    $retStr,
+                    $objDelta,
+                    $truncNote,
+                );
             } else {
                 $retAdvice = sprintf(
-                    'Worker heap retained %s across this job with no live object growth%s (likely strings or arrays retained in static properties or globals).',
+                    'Worker heap retained %s across this job with no live object growth (likely strings or arrays retained in static properties or globals).',
                     $retStr,
-                    $truncNote,
                 );
             }
             $retMetrics = [
                 'Start -> End' => Format::bytes($profile->workerStartMemBytes ?? 0).' -> '.Format::bytes($profile->workerEndMemBytes ?? 0),
                 'Retained' => $retStr,
                 'Live Objects' => sprintf('%+d', $objDelta),
-                'GC Roots' => sprintf('%+d', $profile->workerGcRootsDelta ?? 0),
+                'GC Roots' => sprintf('%+d', $gcRootsDelta),
             ];
             if ([] !== $topClasses) {
                 $retMetrics['Grown Classes'] = implode(', ', $topClasses);
             }
+            $impactStr = $profile->workerRetainedBytes < 65_536 && [] !== $profile->workerGrownClasses
+                ? sprintf('+%d objs · %s', $profile->workerGrownClasses[0]['delta'], $retStr)
+                : $retStr.($objDelta > 0 ? sprintf(' · +%d objs', $objDelta) : '');
             $out[] = new Diagnostic(
                 kind: Diagnostic::KIND_RETENTION,
                 badge: 'RET',
                 title: [] !== $profile->workerGrownClasses ? $profile->workerGrownClasses[0]['class'] : 'Worker heap retention',
-                impact: $retStr.($objDelta > 0 ? sprintf(' · +%d objs', $objDelta) : ''),
+                impact: $impactStr,
                 summary: [] !== $topClasses
                     ? sprintf('%s retained, %s', $retStr, $topClasses[0])
                     : sprintf('%s retained across job', $retStr),
@@ -497,6 +551,8 @@ final class DiagnosticBuilder
                 callPath: $profile->callPathForNode($node),
                 funcId: $memPick->id,
                 appFuncId: $memApp?->funcId,
+                nodeId: $node?->id,
+                appNodeId: $memApp?->id,
             );
         }
 
@@ -553,6 +609,8 @@ final class DiagnosticBuilder
                 callPath: $profile->callPathForNode($node),
                 funcId: $f->id,
                 appFuncId: $cpuApp?->funcId,
+                nodeId: $node?->id,
+                appNodeId: $cpuApp?->id,
             );
             break;
         }
@@ -591,8 +649,6 @@ final class DiagnosticBuilder
     }
 
     /**
-
-    /**
      * Walks up the verified call tree to find the nearest enclosing caller invoked fewer times than the loop.
      */
     protected static function loopParentForNode(Profile $profile, ?CallNode $node, int $repeatCount): ?CallNode
@@ -611,6 +667,58 @@ final class DiagnosticBuilder
         }
 
         return null;
+    }
+
+    /**
+     * Strip SQL comments and quoted literals so keyword checks never fire on strings or trace tags.
+     */
+    protected static function stripSqlCommentsAndStrings(string $sql): string
+    {
+        $stripped = preg_replace(
+            '~/\*[\s\S]*?\*/|--[^\r\n]*|#[^\r\n]*|\'(?:\'\'|\\\\.|[^\'\\\\])*\'|"(?:""|\\\\.|[^"\\\\])*"~',
+            ' ',
+            $sql,
+        );
+
+        return trim($stripped ?? $sql);
+    }
+
+    /**
+     * Determine whether an SQL statement is strictly read-only (never a write CTE or DML).
+     */
+    protected static function isReadOnlySql(string $rawSql): bool
+    {
+        $clean = self::stripSqlCommentsAndStrings($rawSql);
+        if ('' === $clean) {
+            return false;
+        }
+        if (1 === preg_match('/^WITH\b/i', $clean)) {
+            return 1 !== preg_match('/\b(?:INSERT|UPDATE|DELETE|MERGE|REPLACE|CREATE|ALTER|DROP|TRUNCATE)\b/i', $clean);
+        }
+
+        return 1 === preg_match('/^(?:SELECT|SHOW|EXPLAIN|DESCRIBE|DESC|PRAGMA)\b/i', $clean);
+    }
+
+    /**
+     * Determine whether a SELECT query is free of row locks and non-deterministic/stateful calls.
+     */
+    protected static function isPureCacheableSelect(string $rawSql): bool
+    {
+        $clean = self::stripSqlCommentsAndStrings($rawSql);
+        if ('' === $clean || !self::isReadOnlySql($rawSql)) {
+            return false;
+        }
+        if (1 !== preg_match('/^(?:SELECT|WITH)\b/i', $clean)) {
+            return false;
+        }
+        if (1 === preg_match('/\bFOR\s+(?:UPDATE|SHARE|NO\s+KEY\s+UPDATE|KEY\s+SHARE)\b|\bLOCK\s+IN\s+SHARE\s+MODE\b|\bINTO\s+(?:OUTFILE|DUMPFILE)\b/i', $clean)) {
+            return false;
+        }
+
+        return 1 !== preg_match(
+            '/\b(?:nextval|setval|currval|lastval|last_insert_id|found_rows|row_count|rand|random|uuid|uuid_short|gen_random_uuid|now|sysdate|current_timestamp|clock_timestamp|statement_timestamp|sleep|pg_sleep|pg_advisory_lock|pg_try_advisory_lock|get_lock|release_lock)\s*\(/i',
+            $clean,
+        );
     }
 
     /**
@@ -642,8 +750,7 @@ final class DiagnosticBuilder
             return null;
         }
         for ($i = $first + 1; $i < $last; $i++) {
-            $sql = ltrim($profile->sqlEvents[$i]->sql);
-            if (!preg_match('/^(?:SELECT|WITH|SHOW|EXPLAIN|DESCRIBE|DESC|PRAGMA)\b/i', $sql)) {
+            if (!self::isReadOnlySql($profile->sqlEvents[$i]->sql)) {
                 return true;
             }
         }

@@ -11,7 +11,7 @@ use ZendTop\Profile\ScalingAnalyzer;
 /**
  * Runs empirical scaling checks across multiple input sizes and renders scaling reports.
  */
-final class ScaleCommand
+class ScaleCommand
 {
     /** @param list<string> $args */
     public static function run(Application $app, array $args): int
@@ -228,20 +228,20 @@ final class ScaleCommand
         if ($noQuadratic) {
             foreach (['sql' => 'SQL queries', 'http' => 'HTTP calls', 'redis' => 'Redis calls', 'calls' => 'PHP calls', 'peakMem' => 'Peak RAM'] as $k => $lbl) {
                 $ord = $report['totals'][$k]['order'];
-                if (ScalingAnalyzer::ORDER_QUADRATIC === $ord) {
+                if (ScalingAnalyzer::isQuadraticOrWorse($ord)) {
                     $failures[] = "{$lbl} scales {$ord}";
                 } elseif (ScalingAnalyzer::ORDER_INCOMPLETE === $ord) {
                     $failures[] = "{$lbl} capture is incomplete";
                 }
             }
             foreach ($report['functionHotspots'] as $fn) {
-                if (ScalingAnalyzer::ORDER_QUADRATIC === $fn['series']['order']) {
-                    $failures[] = "{$fn['name']} ({$fn['metric']}) scales O(N^2)";
+                if (ScalingAnalyzer::isQuadraticOrWorse($fn['series']['order'])) {
+                    $failures[] = "{$fn['name']} ({$fn['metric']}) scales {$fn['series']['order']}";
                 }
             }
             foreach ($report['sqlHotspots'] as $sq) {
-                if (ScalingAnalyzer::ORDER_QUADRATIC === $sq['series']['order']) {
-                    $failures[] = "SQL at {$sq['loc']} scales O(N^2)";
+                if (ScalingAnalyzer::isQuadraticOrWorse($sq['series']['order'])) {
+                    $failures[] = "SQL at {$sq['loc']} scales {$sq['series']['order']}";
                 }
             }
         }
@@ -251,8 +251,8 @@ final class ScaleCommand
                 $failures[] = 'SQL capture is incomplete';
             } elseif ('constant' === $maxSqlOrder && ScalingAnalyzer::ORDER_CONSTANT !== $sqlOrd && ScalingAnalyzer::ORDER_SUBLINEAR !== $sqlOrd) {
                 $failures[] = "SQL queries scale {$sqlOrd} (limit: O(1))";
-            } elseif ('linear' === $maxSqlOrder && ScalingAnalyzer::ORDER_QUADRATIC === $sqlOrd) {
-                $failures[] = 'SQL queries scale O(N^2) (limit: O(N))';
+            } elseif ('linear' === $maxSqlOrder && ScalingAnalyzer::isQuadraticOrWorse($sqlOrd)) {
+                $failures[] = "SQL queries scale {$sqlOrd} (limit: O(N))";
             }
         }
 

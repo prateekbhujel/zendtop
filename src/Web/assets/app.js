@@ -20,7 +20,21 @@
     hasPolledOnce: false,
     freshIds: new Set(),
     unseenInDetail: false,
+    reportPrefs: {
+      tab: 'flame',
+      mode: 'time',
+      dimVendor: true,
+      appOnlyClasses: false,
+      classSort: 'selfNs',
+    },
   };
+
+  try {
+    const savedTheme = window.localStorage.getItem('zendtop-theme');
+    if (savedTheme === 'light' || savedTheme === 'dark') {
+      document.documentElement.setAttribute('data-theme', savedTheme);
+    }
+  } catch {}
 
   const viewListEl = document.getElementById('view-list');
   const viewDetailEl = document.getElementById('view-detail');
@@ -322,6 +336,14 @@
     state.mountedReport = window.ZendTopReport.mount(detailRootEl, reportData, {
       showThemeButton: false,
       showHeader: false,
+      tab: state.reportPrefs.tab,
+      mode: state.reportPrefs.mode,
+      dimVendor: state.reportPrefs.dimVendor,
+      appOnlyClasses: state.reportPrefs.appOnlyClasses,
+      classSort: state.reportPrefs.classSort,
+      onPrefsChange: prefs => {
+        state.reportPrefs = Object.assign({}, state.reportPrefs, prefs);
+      },
     });
   }
 
@@ -558,8 +580,50 @@
   });
   btnTheme.addEventListener('click', () => {
     const cur = document.documentElement.getAttribute('data-theme');
-    document.documentElement.setAttribute('data-theme', cur === 'light' ? 'dark' : 'light');
+    const next = cur === 'light' ? 'dark' : 'light';
+    document.documentElement.setAttribute('data-theme', next);
+    try { window.localStorage.setItem('zendtop-theme', next); } catch {}
     if (state.mountedReport) state.mountedReport.rerender();
+  });
+
+  document.addEventListener('keydown', e => {
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
+    const tag = (document.activeElement && document.activeElement.tagName) || '';
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+
+    if (state.view === 'detail' && state.mountedReport) {
+      if (e.key >= '1' && e.key <= '6') {
+        e.preventDefault();
+        state.mountedReport.selectTabByIndex(Number(e.key) - 1);
+      } else if (e.key === '/') {
+        e.preventDefault();
+        state.mountedReport.focusSearch();
+      } else if (e.key === '[' || e.key === ']') {
+        if (state.requests.length > 1) {
+          const curIdx = state.requests.findIndex(r => r.id === state.selectedId);
+          if (curIdx >= 0) {
+            const nextIdx = e.key === '['
+              ? (curIdx - 1 + state.requests.length) % state.requests.length
+              : (curIdx + 1) % state.requests.length;
+            const nextReq = state.requests[nextIdx];
+            if (nextReq) {
+              e.preventDefault();
+              if (state.viewMode === 'compare' && state.pinned && nextReq.id !== state.pinned.captureId) {
+                loadComparison(nextReq.id);
+              } else {
+                selectCapture(nextReq.id);
+              }
+            }
+          }
+        }
+      } else if (e.key === 'p' && state.selectedId) {
+        e.preventDefault();
+        pinCapture(state.selectedId);
+      } else if (e.key === 'Escape' && !state.mountedReport.isZoomed()) {
+        e.preventDefault();
+        setView('list');
+      }
+    }
   });
 
   pollRequests(true);

@@ -8,24 +8,22 @@ use ZendTop\Format;
 use ZendTop\Profile\SqlEvent;
 use ZendTop\Profile\SqlGroup;
 
-final class QueryNormalizer
+class QueryNormalizer
 {
     // A backslash before a quote can either terminate or escape it, depending on
     // connection settings. Suppress the tail when the boundary is ambiguous.
-    private const QUOTED = <<<'REGEX'
+    protected const QUOTED = <<<'REGEX'
         (?<![\w$])(?<tag>\$(?:[a-zA-Z_]\w*)?\$)[\s\S]*?(?:\k<tag>|\z)|"(?:\\"[\s\S]*|\\[\s\S]|""|[^"\\]++)*+(?:"|\\?\z)|`(?:``|[^`]++)*+`|(?:\b[eEnNxXbB])?'(?:\\'[\s\S]*|\\[\s\S]|''|[^'\\]++)*+(?:'|\\?\z)
         REGEX;
 
-    private const SQLITE_QUOTED = <<<'REGEX'
+    protected const SQLITE_QUOTED = <<<'REGEX'
         "(?:""|[^"]++)*+(?:"|\z)|`(?:``|[^`]++)*+`|(?:\b[xX])?'(?:''|[^']++)*+(?:'|\z)
         REGEX;
 
-    private const COMMENT = '/\*(?!\!)[\s\S]*?(?:\*/|\z)|--[^\r\n]*';
+    protected const COMMENT = '/\*(?!\!)[\s\S]*?(?:\*/|\z)|--[^\r\n]*';
 
-    protected const MAX_ANALYSIS_CACHE = 4096;
-
-    /** @var array<string, string> */
-    protected static array $collapsedCache = [];
+    protected const MAX_ANALYSIS_CACHE = 512;
+    protected const MAX_CACHED_VALUE_BYTES = 4096;
 
     /** @var array<string, string> */
     protected static array $normalizePatterns = [];
@@ -41,7 +39,8 @@ final class QueryNormalizer
         // Double quotes can enclose values on MySQL and SQLite. Keep SQLite table
         // names for grouping and write diffs, but suppress ambiguous expressions.
         $driverKey = 'sqlite' === $driver || 'pgsql' === $driver ? $driver : '';
-        $cacheKey = $driverKey."\0".$sql;
+        // Hash the raw SQL so static cache keys never pin large SQL payloads or PII in RAM.
+        $cacheKey = hash('xxh128', $driverKey."\0".$sql, true).\strlen($sql);
         if (isset(self::$normalizedCache[$cacheKey])) {
             return self::$normalizedCache[$cacheKey];
         }
@@ -80,10 +79,12 @@ final class QueryNormalizer
         $s = preg_replace('/\bVALUES\s*(\(\s*-?\?(?:\s*,\s*-?\?)*\s*\))(?:\s*,\s*\(\s*-?\?(?:\s*,\s*-?\?)*\s*\))+/i', 'VALUES $1, ...', $s) ?? $s;
 
         $normalized = Format::sanitizeText($s);
-        if (\count(self::$normalizedCache) >= self::MAX_ANALYSIS_CACHE) {
-            self::$normalizedCache = [];
+        if (\strlen($normalized) <= self::MAX_CACHED_VALUE_BYTES) {
+            if (\count(self::$normalizedCache) >= self::MAX_ANALYSIS_CACHE) {
+                self::$normalizedCache = [];
+            }
+            self::$normalizedCache[$cacheKey] = $normalized;
         }
-        self::$normalizedCache[$cacheKey] = $normalized;
 
         return $normalized;
     }
@@ -112,18 +113,20 @@ final class QueryNormalizer
     {
         /** @var array<string, array{normalized: string, sample: string, caller: string, file: string, line: int, driver: string, async: bool, count: int, totalNs: int, maxNs: int, totalAlloc: int, perProc: array<int, array{count: int, sample: string, identical: bool}>, nodeNs: array<int, int>}> $buckets */
         $buckets = [];
+        /** @var array<string, string> $collapsedCache */
+        $collapsedCache = [];
         $collapsePattern = '~(?:'.self::QUOTED.')(*SKIP)(*F)|[\t\n\r\f\v]+| {2,}~';
 
         foreach ($events as $ev) {
             $norm = self::normalize($ev->sql, $ev->driver);
 
-            $rawCollapsed = self::$collapsedCache[$ev->sql] ?? null;
+            $rawKey = hash('xxh128', $ev->sql, true).\strlen($ev->sql);
+            $rawCollapsed = $collapsedCache[$rawKey] ?? null;
             if (null === $rawCollapsed) {
                 $rawCollapsed = trim(preg_replace($collapsePattern, ' ', $ev->sql) ?? $ev->sql);
-                if (\count(self::$collapsedCache) >= self::MAX_ANALYSIS_CACHE) {
-                    self::$collapsedCache = [];
+                if (\count($collapsedCache) < self::MAX_ANALYSIS_CACHE && \strlen($rawCollapsed) <= self::MAX_CACHED_VALUE_BYTES) {
+                    $collapsedCache[$rawKey] = $rawCollapsed;
                 }
-                self::$collapsedCache[$ev->sql] = $rawCollapsed;
             }
             $key = $ev->driver."\0".($ev->async ? '1' : '0')."\0".$norm."\0".$ev->caller."\0".$ev->file."\0".$ev->line;
 

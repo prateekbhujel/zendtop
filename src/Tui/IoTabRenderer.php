@@ -12,7 +12,7 @@ use ZendTop\Profile\SqlGroup;
 /**
  * Renders the interactive SQL, HTTP, and Redis I/O tab in the terminal dashboard.
  */
-final class IoTabRenderer
+class IoTabRenderer
 {
     /** @return list<string> */
     public static function render(AppState $state, int $cols, int $height): array

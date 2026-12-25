@@ -11,7 +11,7 @@ use ZendTop\Export\HtmlFlamegraphExporter;
  *
  * Uses a full-width Requests table and full-width tabbed Detail view with zero third-party assets.
  */
-final class WebUiPage
+class WebUiPage
 {
     /** @var array<string, string> */
     protected static array $assetCache = [];
@@ -156,6 +156,15 @@ HTML;
      */
     protected static function loadAsset(string $name): string
     {
-        return self::$assetCache[$name] ??= rtrim((string) file_get_contents(__DIR__.'/assets/'.$name), "\r\n");
+        if (isset(self::$assetCache[$name])) {
+            return self::$assetCache[$name];
+        }
+        $path = __DIR__.'/assets/'.$name;
+        $contents = @file_get_contents($path);
+        if (false === $contents) {
+            throw new \RuntimeException("Unable to read zendtop web UI asset: {$path}");
+        }
+
+        return self::$assetCache[$name] = rtrim($contents, "\r\n");
     }
 }

@@ -14,7 +14,7 @@ use ZendTop\Profile\SqlEvent;
 use ZendTop\Sql\QueryNormalizer;
 use ZendTop\Sql\UrlNormalizer;
 
-final class HtmlFlamegraphExporter
+class HtmlFlamegraphExporter
 {
     protected const MAX_WATERFALL_EVENTS = 250;
 
@@ -252,19 +252,22 @@ final class HtmlFlamegraphExporter
         $diagnostics = [];
         foreach ($profile->diagnostics(false) as $d) {
             $mode = \ZendTop\Profile\Diagnostic::KIND_MEMORY === $d->kind ? 'memory' : 'time';
-            $nodeId = null;
-            if (null !== $d->funcId) {
+            $nodeId = $d->nodeId;
+            if (null === $nodeId && null !== $d->funcId) {
                 $hottest = $profile->hottestNodeForFunc($d->funcId, $mode);
                 if (null !== $hottest) {
                     $nodeId = $hottest->id;
                 }
             }
-            $appNodeId = null;
-            if (null !== $d->appFuncId && $d->appFuncId !== $d->funcId) {
+            $appNodeId = $d->appNodeId;
+            if (null === $appNodeId && null !== $d->appFuncId && $d->appFuncId !== $d->funcId) {
                 $appHottest = $profile->hottestNodeForFunc($d->appFuncId, $mode);
                 if (null !== $appHottest) {
                     $appNodeId = $appHottest->id;
                 }
+            }
+            if ($appNodeId === $nodeId) {
+                $appNodeId = null;
             }
             $diagnostics[] = [
                 'kind' => $d->kind,
@@ -488,7 +491,16 @@ final class HtmlFlamegraphExporter
      */
     protected static function loadAsset(string $name): string
     {
-        return self::$assetCache[$name] ??= rtrim((string) file_get_contents(__DIR__.'/assets/'.$name), "\r\n");
+        if (isset(self::$assetCache[$name])) {
+            return self::$assetCache[$name];
+        }
+        $path = __DIR__.'/assets/'.$name;
+        $contents = @file_get_contents($path);
+        if (false === $contents) {
+            throw new \RuntimeException("Unable to read zendtop report asset: {$path}");
+        }
+
+        return self::$assetCache[$name] = rtrim($contents, "\r\n");
     }
 
     public static function export(Profile $profile, ?ProfileDiff $diff = null): string

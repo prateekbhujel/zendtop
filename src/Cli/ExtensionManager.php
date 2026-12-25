@@ -7,7 +7,7 @@ namespace ZendTop\Cli;
 /**
  * Locates, downloads, verifies, and probes the native zendtop PHP extension binary.
  */
-final class ExtensionManager
+class ExtensionManager
 {
     public function __construct(
         protected readonly string $rootDir,

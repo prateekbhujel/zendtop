@@ -287,6 +287,7 @@ typedef struct {
 typedef struct {
     char *name;
     size_t name_len;
+    uint64_t hash;
     uint32_t count;
 } zt_obj_snap_t;
 
@@ -5062,9 +5063,9 @@ static void zt_prune_output_dir(const char *dir, uint32_t max_files) {
     free(names);
 }
 
-#define ZT_OBJ_SNAP_MAX_SCAN 65536U
-#define ZT_OBJ_SNAP_MAX_CLASSES 256U
-#define ZT_OBJ_SNAP_MAP_CAP 512U
+#define ZT_OBJ_SNAP_MAX_SCAN 262144U
+#define ZT_OBJ_SNAP_MAX_CLASSES 4096U
+#define ZT_OBJ_SNAP_MAP_CAP 8192U
 #define ZT_OBJ_GROWTH_TOP 16U
 
 static void zt_free_obj_snap(zt_obj_snap_t **arr, uint32_t *count) {
@@ -5100,10 +5101,14 @@ static void zt_snapshot_live_objects(
         *out_truncated = true;
     }
 
-    const zend_class_entry *keys[ZT_OBJ_SNAP_MAP_CAP];
-    uint32_t counts[ZT_OBJ_SNAP_MAP_CAP];
-    memset(keys, 0, sizeof(keys));
-    memset(counts, 0, sizeof(counts));
+    const zend_class_entry **keys = (const zend_class_entry **)calloc(ZT_OBJ_SNAP_MAP_CAP, sizeof(const zend_class_entry *));
+    uint32_t *counts = (uint32_t *)calloc(ZT_OBJ_SNAP_MAP_CAP, sizeof(uint32_t));
+    if (!keys || !counts) {
+        free(keys);
+        free(counts);
+        *out_truncated = true;
+        return;
+    }
     uint32_t used = 0;
     uint32_t live = 0;
 
@@ -5140,11 +5145,15 @@ static void zt_snapshot_live_objects(
 
     *out_live = live;
     if (used == 0) {
+        free(keys);
+        free(counts);
         return;
     }
 
     zt_obj_snap_t *arr = (zt_obj_snap_t *)calloc(used, sizeof(zt_obj_snap_t));
     if (!arr) {
+        free(keys);
+        free(counts);
         *out_truncated = true;
         return;
     }
@@ -5161,9 +5170,12 @@ static void zt_snapshot_live_objects(
         }
         arr[n].name = copy;
         arr[n].name_len = len;
+        arr[n].hash = zt_fnv1a_bytes(14695981039346656037ULL, copy, len);
         arr[n].count = counts[i];
         n++;
     }
+    free(keys);
+    free(counts);
     *out_arr = arr;
     *out_count = n;
 }
@@ -5200,28 +5212,73 @@ static void zt_emit_worker_memory(FILE *fp, size_t end_mem) {
     bool truncated = ZTG(worker_start_obj_truncated) || end_truncated;
     int64_t live_delta = (int64_t)end_obj_live - (int64_t)ZTG(worker_start_obj_live);
 
-    zt_obj_growth_t grown[ZT_OBJ_SNAP_MAX_CLASSES];
-    uint32_t grown_count = 0;
-    for (uint32_t i = 0; i < end_obj_count && grown_count < ZT_OBJ_SNAP_MAX_CLASSES; i++) {
-        uint32_t start_c = 0;
-        for (uint32_t j = 0; j < ZTG(worker_start_obj_count); j++) {
-            if (ZTG(worker_start_objs)[j].name_len == end_objs[i].name_len
-                && memcmp(ZTG(worker_start_objs)[j].name, end_objs[i].name, end_objs[i].name_len) == 0
-            ) {
-                start_c = ZTG(worker_start_objs)[j].count;
-                break;
+    /* O(1) hash index over worker_start_objs so diffing up to 4,096 classes stays linear. */
+    uint32_t start_count = ZTG(worker_start_obj_count);
+    uint32_t start_cap = 0;
+    uint32_t *start_ht = NULL;
+    if (start_count > 0 && end_obj_count > 0) {
+        start_cap = 16U;
+        while (start_cap < start_count * 2U && start_cap < (ZT_OBJ_SNAP_MAP_CAP * 2U)) {
+            start_cap <<= 1U;
+        }
+        start_ht = (uint32_t *)calloc(start_cap, sizeof(uint32_t));
+        if (start_ht) {
+            uint32_t mask = start_cap - 1U;
+            for (uint32_t j = 0; j < start_count; j++) {
+                uint32_t idx = (uint32_t)(ZTG(worker_start_objs)[j].hash & mask);
+                while (start_ht[idx] != 0U) {
+                    idx = (idx + 1U) & mask;
+                }
+                start_ht[idx] = j + 1U;
             }
         }
-        if (end_objs[i].count > start_c) {
-            grown[grown_count].name = end_objs[i].name;
-            grown[grown_count].name_len = end_objs[i].name_len;
-            grown[grown_count].delta = end_objs[i].count - start_c;
-            grown[grown_count].live = end_objs[i].count;
-            grown_count++;
-        }
     }
-    if (grown_count > 1) {
-        qsort(grown, grown_count, sizeof(zt_obj_growth_t), zt_obj_growth_cmp);
+
+    zt_obj_growth_t *grown = end_obj_count > 0
+        ? (zt_obj_growth_t *)calloc(end_obj_count, sizeof(zt_obj_growth_t))
+        : NULL;
+    uint32_t grown_count = 0;
+    if (grown) {
+        uint32_t mask = start_cap > 0 ? (start_cap - 1U) : 0U;
+        for (uint32_t i = 0; i < end_obj_count; i++) {
+            uint32_t start_c = 0;
+            if (start_ht) {
+                uint32_t idx = (uint32_t)(end_objs[i].hash & mask);
+                while (start_ht[idx] != 0U) {
+                    const zt_obj_snap_t *st = &ZTG(worker_start_objs)[start_ht[idx] - 1U];
+                    if (st->hash == end_objs[i].hash
+                        && st->name_len == end_objs[i].name_len
+                        && memcmp(st->name, end_objs[i].name, end_objs[i].name_len) == 0
+                    ) {
+                        start_c = st->count;
+                        break;
+                    }
+                    idx = (idx + 1U) & mask;
+                }
+            } else {
+                for (uint32_t j = 0; j < start_count; j++) {
+                    if (ZTG(worker_start_objs)[j].hash == end_objs[i].hash
+                        && ZTG(worker_start_objs)[j].name_len == end_objs[i].name_len
+                        && memcmp(ZTG(worker_start_objs)[j].name, end_objs[i].name, end_objs[i].name_len) == 0
+                    ) {
+                        start_c = ZTG(worker_start_objs)[j].count;
+                        break;
+                    }
+                }
+            }
+            if (end_objs[i].count > start_c) {
+                grown[grown_count].name = end_objs[i].name;
+                grown[grown_count].name_len = end_objs[i].name_len;
+                grown[grown_count].delta = end_objs[i].count - start_c;
+                grown[grown_count].live = end_objs[i].count;
+                grown_count++;
+            }
+        }
+        if (grown_count > 1) {
+            qsort(grown, grown_count, sizeof(zt_obj_growth_t), zt_obj_growth_cmp);
+        }
+    } else if (end_obj_count > 0) {
+        truncated = true;
     }
 
     fprintf(fp, ",\"worker_memory\":{\"start_bytes\":%zu,\"end_bytes\":%zu,\"retained_bytes\":%lld",
@@ -5241,6 +5298,8 @@ static void zt_emit_worker_memory(FILE *fp, size_t end_mem) {
     }
     fputs("]}", fp);
 
+    free(start_ht);
+    free(grown);
     zt_free_obj_snap(&end_objs, &end_obj_count);
 }
 

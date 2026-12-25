@@ -8,7 +8,7 @@ use ZendTop\Format;
 use ZendTop\Sql\QueryNormalizer;
 use ZendTop\Sql\UrlNormalizer;
 
-final class Profile
+class Profile
 {
     /** @var list<SqlGroup>|null */
     private ?array $sqlGroups = null;
@@ -521,7 +521,7 @@ final class Profile
         if (null === $node) {
             return null;
         }
-        if (!$node->func->isVendorOrCore() && !$node->func->internal && !$node->func->isEngineSynthetic()) {
+        if (!$node->func->isVendorOrCore() && !$node->func->isFrameworkCache() && !$node->func->internal && !$node->func->isEngineSynthetic()) {
             return null;
         }
 
@@ -532,7 +532,7 @@ final class Profile
         while (null !== $cur && !isset($seen[$cur->id])) {
             $seen[$cur->id] = true;
             $f = $cur->func;
-            if (!$f->isVendorOrCore() && !$f->internal && !$f->isEngineSynthetic() && '' !== $f->file) {
+            if (!$f->isVendorOrCore() && !$f->isFrameworkCache() && !$f->internal && !$f->isEngineSynthetic() && '' !== $f->file) {
                 if (!str_starts_with($f->name, '{main')) {
                     return $cur;
                 }

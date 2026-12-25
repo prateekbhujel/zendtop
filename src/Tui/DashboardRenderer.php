@@ -8,13 +8,10 @@ use ZendTop\Format;
 use ZendTop\Profile\CallNode;
 use ZendTop\Profile\Diagnostic;
 use ZendTop\Profile\FunctionStat;
-use ZendTop\Profile\HttpGroup;
 use ZendTop\Profile\Profile;
-use ZendTop\Profile\RedisGroup;
 use ZendTop\Profile\SourceSnippet;
-use ZendTop\Profile\SqlGroup;
 
-final class DashboardRenderer
+class DashboardRenderer
 {
     public static function tooSmall(int $cols, int $rows): bool
     {

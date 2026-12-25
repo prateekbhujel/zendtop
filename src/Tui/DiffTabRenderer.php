@@ -9,7 +9,7 @@ use ZendTop\Format;
 /**
  * Renders the before/after comparison tab in the terminal dashboard.
  */
-final class DiffTabRenderer
+class DiffTabRenderer
 {
     /** @return list<string> */
     public static function render(AppState $state, int $cols, int $height): array

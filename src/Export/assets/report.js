@@ -101,8 +101,21 @@ window.ZendTopReport = (function () {
 
     const tabButtons = Array.from(container.querySelectorAll('.nav-pill'));
     const tabPanels = Array.from(container.querySelectorAll('.zt-tab-panel'));
-    let activeTab = data.diff ? 'diff' : 'flame';
+    const requestedTab = data.diff ? 'diff' : (opts.tab || 'flame');
+    let activeTab = tabButtons.some(b => b.dataset.tab === requestedTab) ? requestedTab : (tabButtons[0] ? tabButtons[0].dataset.tab : 'flame');
     let lastWidth = 0;
+
+    function notifyPrefs() {
+      if (typeof opts.onPrefsChange === 'function') {
+        opts.onPrefsChange({
+          tab: activeTab === 'diff' ? (opts.tab || 'flame') : activeTab,
+          mode,
+          dimVendor,
+          appOnlyClasses,
+          classSort,
+        });
+      }
+    }
 
     function setActiveTab(tabId, focusTab = false) {
       if (!tabButtons.some(b => b.dataset.tab === tabId)) {
@@ -123,6 +136,7 @@ window.ZendTopReport = (function () {
         lastWidth = chartEl.clientWidth;
         renderChart();
       }
+      notifyPrefs();
     }
 
     tabButtons.forEach((pill, idx) => {
@@ -156,9 +170,9 @@ window.ZendTopReport = (function () {
     const ioEl = container.querySelector('.zt-io-wrap');
     const classesEl = container.querySelector('.zt-classes-wrap');
     const wfEl = container.querySelector('.zt-waterfall-wrap');
-    let classSort = 'selfNs';
+    let classSort = opts.classSort || 'selfNs';
     let showAllClasses = false;
-    let appOnlyClasses = false;
+    let appOnlyClasses = opts.appOnlyClasses === true;
     const expandedClasses = new Set();
     const searchInput = container.querySelector('.zt-search');
     const searchStatusEl = container.querySelector('.zt-search-status');
@@ -841,6 +855,7 @@ window.ZendTopReport = (function () {
       if (filterBtn) {
         filterBtn.addEventListener('click', () => {
           appOnlyClasses = !appOnlyClasses;
+          notifyPrefs();
           renderClasses();
           classesEl.querySelector('.cls-filter')?.focus({ preventScroll: true });
         });
@@ -849,6 +864,7 @@ window.ZendTopReport = (function () {
         btn.setAttribute('aria-pressed', btn.dataset.sort === classSort);
         btn.addEventListener('click', () => {
           classSort = btn.dataset.sort;
+          notifyPrefs();
           renderClasses();
           classesEl.querySelector('.cls-sort.active').focus({ preventScroll: true });
         });
@@ -867,17 +883,20 @@ window.ZendTopReport = (function () {
       mode = 'time';
       btnTime.classList.add('active');
       btnMem.classList.remove('active');
+      notifyPrefs();
       renderChart();
     });
     btnMem.addEventListener('click', () => {
       mode = 'memory';
       btnMem.classList.add('active');
       btnTime.classList.remove('active');
+      notifyPrefs();
       renderChart();
     });
     btnVendor.addEventListener('click', () => {
       dimVendor = !dimVendor;
       btnVendor.setAttribute('aria-pressed', dimVendor);
+      notifyPrefs();
       renderChart();
       renderClasses();
     });
@@ -940,6 +959,16 @@ window.ZendTopReport = (function () {
     return {
       rerender: () => renderChart(),
       destroy: () => window.removeEventListener('resize', onResize),
+      selectTabByIndex: idx => {
+        const btn = tabButtons[idx];
+        if (btn) setActiveTab(btn.dataset.tab, false);
+      },
+      focusSearch: () => {
+        if (activeTab !== 'flame') setActiveTab('flame', false);
+        searchInput?.focus();
+        searchInput?.select();
+      },
+      isZoomed: () => zoomStack.length > 0,
     };
   }
 
@@ -966,11 +995,22 @@ window.ZendTopReport = (function () {
     const findingVal = issueParts[0] || (m.dropped ? 'Partial' : 'None');
     const findingSub = m.dropped ? `Dropped ${m.dropped} events` : issueParts.slice(1).join(' · ');
     const findingCls = issueParts.length || m.dropped ? ' is-alert' : '';
+    let workerHtml = '';
+    if (m.workerMemory) {
+      const wm = m.workerMemory;
+      const objSign = wm.liveObjectsDelta > 0 ? '+' : '';
+      const gcSign = wm.gcRootsDelta > 0 ? '+' : '';
+      const alertCls = (wm.retainedBytes >= 65536 || wm.liveObjectsDelta >= 10 || (wm.grownClasses || []).some(g => g.delta >= 10)) ? ' is-alert' : '';
+      const subParts = [`${objSign}${wm.liveObjectsDelta} objs`, `GC roots ${gcSign}${wm.gcRootsDelta}`];
+      if (wm.truncated) subParts.push('truncated');
+      workerHtml = `<div class="kpi-card${alertCls}"><span class="kpi-label">Worker heap</span><span class="kpi-val">${esc(fmtSignedB(wm.retainedBytes))}</span><span class="kpi-sub">${esc(subParts.join(' · '))}</span></div>`;
+    }
     return `<div class="kpi-grid">`
       + `<div class="kpi-card"><span class="kpi-label">Wall time</span><span class="kpi-val">${esc(fmtNs(m.wallNs || 0))}</span><span class="kpi-sub">${(m.cpuNs || 0) > 0 ? 'CPU ' + esc(fmtNs(m.cpuNs)) : 'Elapsed request'}</span></div>`
       + `<div class="kpi-card"><span class="kpi-label">Peak memory</span><span class="kpi-val">${esc(fmtB(m.peakMem || 0))}${m.peakMemNote ? esc(m.peakMemNote) : ''}</span><span class="kpi-sub">${(m.calls || 0).toLocaleString("en-US")} calls</span></div>`
       + `<div class="kpi-card"><span class="kpi-label">I/O</span><span class="kpi-val">${esc(ioMain)}</span><span class="kpi-sub">${ioTime > 0 ? esc(fmtNs(ioTime)) + ' total I/O' : 'No recorded I/O'}</span></div>`
       + `<div class="kpi-card${findingCls}"><span class="kpi-label">I/O warnings</span><span class="kpi-val">${esc(findingVal)}</span><span class="kpi-sub">${esc(findingSub)}</span></div>`
+      + workerHtml
       + `</div>`;
   }
 
