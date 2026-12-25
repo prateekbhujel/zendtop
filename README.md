@@ -1,9 +1,5 @@
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="demo/logo-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="demo/logo-light.svg">
-    <img src="demo/logo-dark.svg" alt="zendtop - PHP profiler with automatic SQL EXPLAIN and flamegraphs" width="440">
-  </picture>
+  <img src="demo/logo-banner.svg" alt="zendtop - PHP profiler with automatic SQL EXPLAIN and flamegraphs" width="460">
 </p>
 
 <p align="center">
@@ -15,7 +11,7 @@
 
 <p align="center">
   <strong>Find out why a PHP request is slow, or why a query that looks fast locally will break in production.</strong><br>
-  Zero Xdebug. Zero <code>php.ini</code> edits. Built on PHP's <code>zend_observer</code> C API.
+  Zero <code>php.ini</code> edits. Built on PHP's <code>zend_observer</code> C API.
 </p>
 
 <p align="center">
