@@ -2094,13 +2094,19 @@ static void zt_explain_drain_conn(zend_object *filter_conn) {
     /* At {main} exit a real exception belongs to the application. Only UnwindExit /
      * GracefulExit from exit() may be temporarily saved and restored to drain plans
      * while {main}'s DB connections are still alive. */
-    bool saved_exit_unwind = false;
+    zend_object *saved_exit_ex = NULL;
+    const zend_op *saved_opline_before_ex = NULL;
+    zend_execute_data *saved_cur_ex = NULL;
+    const zend_op *saved_cur_opline = NULL;
     if (EG(exception)) {
         if (filter_conn != NULL || (!zend_is_unwind_exit(EG(exception)) && !zend_is_graceful_exit(EG(exception)))) {
             return;
         }
-        zend_exception_save();
-        saved_exit_unwind = true;
+        saved_exit_ex = EG(exception);
+        saved_opline_before_ex = EG(opline_before_exception);
+        saved_cur_ex = EG(current_execute_data);
+        saved_cur_opline = saved_cur_ex ? saved_cur_ex->opline : NULL;
+        EG(exception) = NULL;
     }
 
     zt_explain_guard_t guard;
@@ -2157,8 +2163,15 @@ static void zt_explain_drain_conn(zend_object *filter_conn) {
     }
 
     zt_explain_guard_leave(&guard);
-    if (saved_exit_unwind) {
-        zend_exception_restore();
+    if (saved_exit_ex) {
+        if (EG(exception)) {
+            zend_clear_exception();
+        }
+        EG(exception) = saved_exit_ex;
+        EG(opline_before_exception) = saved_opline_before_ex;
+        if (saved_cur_ex) {
+            saved_cur_ex->opline = saved_cur_opline;
+        }
     }
 }
 
