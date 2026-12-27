@@ -24,6 +24,7 @@ class WorkerLeakAnalyzer
     protected const MIN_PROVEN_HEAP = 131_072;       // 128 KB
     protected const MIN_CLASS_GROWTH = 10;
     protected const MIN_PROVEN_CLASS_GROWTH = 20;
+    protected const TOP_CLASSES_CAP = 16;
 
     /**
      * Analyze a collection of worker profiles grouped by worker process.
@@ -97,10 +98,18 @@ class WorkerLeakAnalyzer
         $totalCaptures = \count($ordered);
 
         // Skip Job #1 cold-boot warmup whenever we have post-warmup jobs to evaluate.
+        // Measure warmup across the Job #1 -> Job #2 start boundary so a transient buffer
+        // freed right after zendtop_stop() does not look like permanent warmup retention.
         $warmupBytes = null;
         $jobs = $ordered;
         if (1 === $ordered[0]->workerCapture && $totalCaptures >= 3) {
-            $warmupBytes = $ordered[0]->workerRetainedBytes ?? 0;
+            $job1Start = $ordered[0]->workerStartMemBytes;
+            $job2Start = $ordered[1]->workerStartMemBytes;
+            if (null !== $job1Start && null !== $job2Start) {
+                $warmupBytes = $job2Start - $job1Start;
+            } else {
+                $warmupBytes = $ordered[0]->workerRetainedBytes ?? 0;
+            }
             $jobs = \array_slice($ordered, 1);
         }
 
@@ -136,10 +145,12 @@ class WorkerLeakAnalyzer
 
         $first = $jobs[0];
         $last = $jobs[$jobCount - 1];
-        $startBytes = $first->workerStartMemBytes ?? 0;
+        $firstEndBytes = $first->workerEndMemBytes ?? ($first->workerStartMemBytes ?? 0);
         $endBytes = $last->workerEndMemBytes ?? 0;
+        $windowStartMem = $first->workerStartMemBytes ?? $firstEndBytes;
+        $startBytes = $firstEndBytes;
         $netBytes = $endBytes - $startBytes;
-        $heapPerJob = (int) round($netBytes / max(1, $jobCount));
+        $heapPerJob = (int) round($netBytes / max(1, $jobCount - 1));
 
         // Track every capture where PHP's cyclic garbage collector actually executed.
         $gcRunsStart = $first->workerGcRunsStart;
@@ -162,19 +173,6 @@ class WorkerLeakAnalyzer
         // Per-class start live counts (before job 0) and per-job deltas.
         $classSeries = self::buildClassSeries($jobs);
 
-        // Compute max single-job retention to guard against same-job post-GC temporary allocations.
-        $maxSingleJobBytes = 0;
-        $positiveByteJobs = 0;
-        foreach ($jobs as $j) {
-            $ret = $j->workerRetainedBytes ?? 0;
-            if ($ret > $maxSingleJobBytes) {
-                $maxSingleJobBytes = $ret;
-            }
-            if ($ret > 0) {
-                $positiveByteJobs++;
-            }
-        }
-
         // Case A: 2+ GC cycles observed -> compare earliest vs latest post-GC floor directly.
         if (\count($postGcIndices) >= 2) {
             $gFirstIdx = $postGcIndices[0];
@@ -184,7 +182,7 @@ class WorkerLeakAnalyzer
             $floorDeltaBytes = ($gLast->workerEndMemBytes ?? 0) - ($gFirst->workerEndMemBytes ?? 0);
             $gcSpanJobs = max(1, $gLastIdx - $gFirstIdx);
 
-            $survivingClasses = self::classesSurvivingBetween($classSeries, $gFirstIdx, $gLastIdx, self::MIN_CLASS_GROWTH);
+            $survivingClasses = self::classesSurvivingBetween($classSeries, $jobs, $gFirstIdx, $gLastIdx, self::MIN_CLASS_GROWTH);
             if ($floorDeltaBytes >= self::MIN_HEAP_GROWTH || [] !== $survivingClasses) {
                 $perJob = (int) round($floorDeltaBytes / $gcSpanJobs);
                 $reason = [] !== $survivingClasses
@@ -224,6 +222,27 @@ class WorkerLeakAnalyzer
                 );
             }
 
+            // Early flat GC runs cannot rule out growth that starts after the last GC cycle.
+            $tailFinding = self::evaluatePostGcTail(
+                \array_slice($jobs, $gLastIdx + 1),
+                $gLast->workerCapture,
+                $pid,
+                $script,
+                $app,
+                $totalCaptures,
+                $jobCount,
+                $captureRange,
+                $startBytes,
+                $endBytes,
+                $netBytes,
+                $gcRunsObserved,
+                $warmupBytes,
+                $truncated,
+            );
+            if (null !== $tailFinding) {
+                return $tailFinding;
+            }
+
             return self::workerResult(
                 pid: $pid,
                 script: $script,
@@ -254,7 +273,12 @@ class WorkerLeakAnalyzer
         if (1 === \count($postGcIndices)) {
             $gIdx = $postGcIndices[0];
             $gJob = $jobs[$gIdx];
-            $cumHeapAtGc = ($gJob->workerEndMemBytes ?? 0) - $startBytes;
+            $cumHeapAtGc = ($gJob->workerEndMemBytes ?? 0) - $windowStartMem;
+            $gEndDelta = ($gJob->workerEndMemBytes ?? 0) - $firstEndBytes;
+            $gStartDelta = (null !== $first->workerStartMemBytes && null !== $gJob->workerStartMemBytes)
+                ? ($gJob->workerStartMemBytes - $first->workerStartMemBytes)
+                : null;
+            $crossJobAtGc = null !== $gStartDelta ? min($gStartDelta, $gEndDelta) : $gEndDelta;
             $maxBeforeOrAt = 0;
             for ($i = 0; $i <= $gIdx; $i++) {
                 $ret = $jobs[$i]->workerRetainedBytes ?? 0;
@@ -266,10 +290,11 @@ class WorkerLeakAnalyzer
             $survivingClasses = self::classesSurvivingSingleGc($classSeries, $gIdx);
             $heapSurvivedGc = $gIdx >= 1
                 && $cumHeapAtGc >= self::MIN_PROVEN_HEAP
+                && $crossJobAtGc >= self::MIN_HEAP_GROWTH
                 && $cumHeapAtGc > (int) ceil($maxBeforeOrAt * 1.5);
 
             if ([] !== $survivingClasses || $heapSurvivedGc) {
-                $perJob = (int) round($cumHeapAtGc / max(1, $gIdx + 1));
+                $perJob = (int) round($crossJobAtGc / max(1, $gIdx));
                 $reason = [] !== $survivingClasses
                     ? sprintf(
                         'Survived PHP GC in capture #%d: %s accumulated across earlier jobs and remained live after GC (heap %s vs baseline).',
@@ -304,7 +329,27 @@ class WorkerLeakAnalyzer
                 );
             }
 
-            if ($cumHeapAtGc < self::MIN_HEAP_GROWTH) {
+            if ($cumHeapAtGc < self::MIN_HEAP_GROWTH || $crossJobAtGc < self::MIN_HEAP_GROWTH) {
+                $tailFinding = self::evaluatePostGcTail(
+                    \array_slice($jobs, $gIdx + 1),
+                    $gJob->workerCapture,
+                    $pid,
+                    $script,
+                    $app,
+                    $totalCaptures,
+                    $jobCount,
+                    $captureRange,
+                    $startBytes,
+                    $endBytes,
+                    $netBytes,
+                    $gcRunsObserved,
+                    $warmupBytes,
+                    $truncated,
+                );
+                if (null !== $tailFinding) {
+                    return $tailFinding;
+                }
+
                 return self::workerResult(
                     pid: $pid,
                     script: $script,
@@ -316,7 +361,7 @@ class WorkerLeakAnalyzer
                     reason: sprintf(
                         'No leak: PHP GC ran in capture #%d and reclaimed prior growth (net %s after GC).',
                         $gJob->workerCapture,
-                        self::signedBytes($cumHeapAtGc),
+                        self::signedBytes($crossJobAtGc),
                     ),
                     startBytes: $startBytes,
                     endBytes: $endBytes,
@@ -330,87 +375,25 @@ class WorkerLeakAnalyzer
             }
         }
 
-        // Case C: No GC cycle occurred (or single GC inconclusive) -> check monotonic post-warmup growth.
-        $monotonicClasses = self::monotonicGrowingClasses($classSeries, $jobCount);
-        $mostlyGrowingHeap = $jobCount >= 3
-            && $positiveByteJobs >= (int) ceil($jobCount * 0.75)
-            && $netBytes >= self::MIN_PROVEN_HEAP;
-
-        // If PHP's cyclic GC root buffer stayed empty/non-growing across monotonic heap growth,
-        // no uncollected cyclic garbage exists (pure strong retention such as strings or non-cyclic arrays).
-        $noPendingGcRoots = null !== $first->workerStartGcRoots
-            && null !== $last->workerEndGcRoots
-            && $last->workerEndGcRoots <= $first->workerStartGcRoots;
-
-        if ([] !== $monotonicClasses || $mostlyGrowingHeap) {
-            if ($noPendingGcRoots && $mostlyGrowingHeap) {
-                $reason = [] !== $monotonicClasses
-                    ? sprintf(
-                        'Monotonic growth across %d post-warmup jobs with zero added PHP GC roots (%s, heap %s, %s/job): strongly retained, not cyclic garbage.',
-                        $jobCount,
-                        self::formatClassSummary($monotonicClasses),
-                        self::signedBytes($netBytes),
-                        self::signedBytes($heapPerJob),
-                    )
-                    : sprintf(
-                        'Monotonic heap growth (%s across %d post-warmup jobs, %s/job) with zero added PHP GC roots: strongly retained strings or non-cyclic arrays.',
-                        self::signedBytes($netBytes),
-                        $jobCount,
-                        self::signedBytes($heapPerJob),
-                    );
-
-                return self::workerResult(
-                    pid: $pid,
-                    script: $script,
-                    app: $app,
-                    totalCaptures: $totalCaptures,
-                    analyzedJobs: $jobCount,
-                    captureRange: $captureRange,
-                    verdict: self::VERDICT_PROVEN_LEAK,
-                    reason: $reason,
-                    startBytes: $startBytes,
-                    endBytes: $endBytes,
-                    netBytes: $netBytes,
-                    heapPerJob: $heapPerJob,
-                    gcRunsObserved: $gcRunsObserved,
-                    warmupBytes: $warmupBytes,
-                    truncated: $truncated,
-                    leakingClasses: $monotonicClasses,
-                );
-            }
-
-            $reason = [] !== $monotonicClasses
-                ? sprintf(
-                    'Monotonic growth across %d post-warmup jobs (%s, heap %s), but no PHP GC run occurred in this window. Run more jobs or trigger gc_collect_cycles() to prove.',
-                    $jobCount,
-                    self::formatClassSummary($monotonicClasses),
-                    self::signedBytes($netBytes),
-                )
-                : sprintf(
-                    'Monotonic heap growth (%s across %d post-warmup jobs, %s/job), but no PHP GC run occurred in this window. Run more jobs or trigger gc_collect_cycles() to prove.',
-                    self::signedBytes($netBytes),
-                    $jobCount,
-                    self::signedBytes($heapPerJob),
-                );
-
-            return self::workerResult(
-                pid: $pid,
-                script: $script,
-                app: $app,
-                totalCaptures: $totalCaptures,
-                analyzedJobs: $jobCount,
-                captureRange: $captureRange,
-                verdict: self::VERDICT_LIKELY_LEAK,
-                reason: $reason,
-                startBytes: $startBytes,
-                endBytes: $endBytes,
-                netBytes: $netBytes,
-                heapPerJob: $heapPerJob,
-                gcRunsObserved: $gcRunsObserved,
-                warmupBytes: $warmupBytes,
-                truncated: $truncated,
-                leakingClasses: $monotonicClasses,
-            );
+        // Case C: No GC cycle occurred (or single GC inconclusive) -> check monotonic cross-job post-warmup growth.
+        $monotonicFinding = self::evaluateMonotonicWindow(
+            $jobs,
+            null,
+            $pid,
+            $script,
+            $app,
+            $totalCaptures,
+            $jobCount,
+            $captureRange,
+            $startBytes,
+            $endBytes,
+            $netBytes,
+            $gcRunsObserved,
+            $warmupBytes,
+            $truncated,
+        );
+        if (null !== $monotonicFinding) {
+            return $monotonicFinding;
         }
 
         if (null !== $warmupBytes && $warmupBytes >= self::MIN_HEAP_GROWTH) {
@@ -465,15 +448,232 @@ class WorkerLeakAnalyzer
     }
 
     /**
+     * Evaluate sequential jobs after the last observed GC run so early flat collections
+     * cannot hide memory retention that begins later in the worker's lifetime.
+     *
+     * @param list<Profile>       $tailJobs
+     * @param array{0: int, 1: int} $captureRange
+     * @return array<string, mixed>|null
+     */
+    protected static function evaluatePostGcTail(
+        array $tailJobs,
+        int $lastGcCapture,
+        int $pid,
+        string $script,
+        string $app,
+        int $totalCaptures,
+        int $analyzedJobs,
+        array $captureRange,
+        int $startBytes,
+        int $endBytes,
+        int $netBytes,
+        int $gcRunsObserved,
+        ?int $warmupBytes,
+        bool $truncated,
+    ): ?array {
+        return self::evaluateMonotonicWindow(
+            $tailJobs,
+            $lastGcCapture,
+            $pid,
+            $script,
+            $app,
+            $totalCaptures,
+            $analyzedJobs,
+            $captureRange,
+            $startBytes,
+            $endBytes,
+            $netBytes,
+            $gcRunsObserved,
+            $warmupBytes,
+            $truncated,
+        );
+    }
+
+    /**
+     * Evaluate a contiguous GC-free window of worker jobs for monotonic cross-job growth.
+     *
+     * Compares both start-to-start and end-to-end job boundaries so temporary per-job
+     * buffers released between captures never masquerade as cumulative leaks.
+     *
+     * @param list<Profile>         $window
+     * @param array{0: int, 1: int} $captureRange
+     * @return array<string, mixed>|null
+     */
+    protected static function evaluateMonotonicWindow(
+        array $window,
+        ?int $afterGcCapture,
+        int $pid,
+        string $script,
+        string $app,
+        int $totalCaptures,
+        int $analyzedJobs,
+        array $captureRange,
+        int $startBytes,
+        int $endBytes,
+        int $netBytes,
+        int $gcRunsObserved,
+        ?int $warmupBytes,
+        bool $truncated,
+    ): ?array {
+        $wCount = \count($window);
+        if ($wCount < 3) {
+            return null;
+        }
+
+        $transitions = $wCount - 1;
+        $minPositiveSteps = (int) ceil($transitions * 0.75);
+        $positiveEndSteps = 0;
+        $positiveStartSteps = 0;
+        $startTransitions = 0;
+
+        for ($i = 1; $i < $wCount; $i++) {
+            if (($window[$i]->workerEndMemBytes ?? 0) > ($window[$i - 1]->workerEndMemBytes ?? 0)) {
+                $positiveEndSteps++;
+            }
+            if (null !== $window[$i]->workerStartMemBytes && null !== $window[$i - 1]->workerStartMemBytes) {
+                $startTransitions++;
+                if ($window[$i]->workerStartMemBytes > $window[$i - 1]->workerStartMemBytes) {
+                    $positiveStartSteps++;
+                }
+            }
+        }
+
+        $wFirst = $window[0];
+        $wLast = $window[$wCount - 1];
+        $endToEndDelta = ($wLast->workerEndMemBytes ?? 0) - ($wFirst->workerEndMemBytes ?? 0);
+        $hasStarts = null !== $wFirst->workerStartMemBytes
+            && null !== $wLast->workerStartMemBytes
+            && $startTransitions === $transitions;
+        $startToStartDelta = $hasStarts
+            ? ($wLast->workerStartMemBytes - $wFirst->workerStartMemBytes)
+            : null;
+        $crossJobBytes = null !== $startToStartDelta
+            ? min($startToStartDelta, $endToEndDelta)
+            : $endToEndDelta;
+        $crossJobPerJob = (int) round($crossJobBytes / $transitions);
+        $estimatedWindowBytes = $crossJobPerJob * $wCount;
+
+        $mostlyGrowingHeap = $positiveEndSteps >= $minPositiveSteps
+            && (!$hasStarts || $positiveStartSteps >= $minPositiveSteps)
+            && $crossJobBytes >= self::MIN_HEAP_GROWTH
+            && max($crossJobBytes, $estimatedWindowBytes) >= self::MIN_PROVEN_HEAP;
+
+        $windowSeries = self::buildClassSeries($window);
+        $monotonicClasses = self::monotonicGrowingClasses($windowSeries, $window);
+
+        if ([] === $monotonicClasses && !$mostlyGrowingHeap) {
+            return null;
+        }
+
+        // If PHP's cyclic GC root buffer stayed empty/non-growing across monotonic heap growth,
+        // no uncollected cyclic garbage exists (pure strong retention such as strings or non-cyclic arrays).
+        $noPendingGcRoots = null !== $wFirst->workerStartGcRoots
+            && null !== $wLast->workerEndGcRoots
+            && $wLast->workerEndGcRoots <= $wFirst->workerStartGcRoots;
+
+        $scopeText = null !== $afterGcCapture
+            ? sprintf('%d jobs after last GC (capture #%d)', $wCount, $afterGcCapture)
+            : sprintf('%d post-warmup jobs', $wCount);
+
+        if ($noPendingGcRoots && $mostlyGrowingHeap) {
+            $reason = [] !== $monotonicClasses
+                ? sprintf(
+                    'Monotonic cross-job growth across %s with zero added PHP GC roots (%s, heap %s, %s/job): strongly retained, not cyclic garbage.',
+                    $scopeText,
+                    self::formatClassSummary($monotonicClasses),
+                    self::signedBytes($crossJobBytes),
+                    self::signedBytes($crossJobPerJob),
+                )
+                : sprintf(
+                    'Monotonic cross-job heap growth (%s across %s, %s/job) with zero added PHP GC roots: strongly retained strings or non-cyclic arrays.',
+                    self::signedBytes($crossJobBytes),
+                    $scopeText,
+                    self::signedBytes($crossJobPerJob),
+                );
+
+            return self::workerResult(
+                pid: $pid,
+                script: $script,
+                app: $app,
+                totalCaptures: $totalCaptures,
+                analyzedJobs: $analyzedJobs,
+                captureRange: $captureRange,
+                verdict: self::VERDICT_PROVEN_LEAK,
+                reason: $reason,
+                startBytes: $startBytes,
+                endBytes: $endBytes,
+                netBytes: $netBytes,
+                heapPerJob: $crossJobPerJob,
+                gcRunsObserved: $gcRunsObserved,
+                warmupBytes: $warmupBytes,
+                truncated: $truncated,
+                leakingClasses: $monotonicClasses,
+            );
+        }
+
+        $reason = [] !== $monotonicClasses
+            ? sprintf(
+                'Monotonic cross-job growth across %s (%s, heap %s), with no PHP GC run since then. Run more jobs or trigger gc_collect_cycles() to prove.',
+                $scopeText,
+                self::formatClassSummary($monotonicClasses),
+                self::signedBytes($crossJobBytes),
+            )
+            : sprintf(
+                'Monotonic cross-job heap growth (%s across %s, %s/job), with no PHP GC run since then. Run more jobs or trigger gc_collect_cycles() to prove.',
+                self::signedBytes($crossJobBytes),
+                $scopeText,
+                self::signedBytes($crossJobPerJob),
+            );
+
+        return self::workerResult(
+            pid: $pid,
+            script: $script,
+            app: $app,
+            totalCaptures: $totalCaptures,
+            analyzedJobs: $analyzedJobs,
+            captureRange: $captureRange,
+            verdict: self::VERDICT_LIKELY_LEAK,
+            reason: $reason,
+            startBytes: $startBytes,
+            endBytes: $endBytes,
+            netBytes: $netBytes,
+            heapPerJob: $crossJobPerJob,
+            gcRunsObserved: $gcRunsObserved,
+            warmupBytes: $warmupBytes,
+            truncated: $truncated,
+            leakingClasses: $monotonicClasses,
+        );
+    }
+
+    /**
+     * Maximum live instance count a class omitted from workerTopClasses could have at the end
+     * of a capture, or null when the object store snapshot itself was truncated.
+     */
+    protected static function omittedClassUpperBound(Profile $job): ?int
+    {
+        if ($job->workerObjectsTruncated) {
+            return null;
+        }
+        if (\count($job->workerTopClasses) < self::TOP_CLASSES_CAP) {
+            return 0;
+        }
+        $counts = array_values($job->workerTopClasses);
+        rsort($counts, \SORT_NUMERIC);
+
+        return $counts[self::TOP_CLASSES_CAP - 1];
+    }
+
+    /**
      * Build per-class live-count and per-job delta timelines across sequential worker jobs.
      *
      * @param list<Profile> $jobs
-     * @return array<string, array{startLive: int, live: array<int, int>, deltas: array<int, int>}>
+     * @return array<string, array{startLive: ?int, live: array<int, int>, deltas: array<int, int>}>
      */
     protected static function buildClassSeries(array $jobs): array
     {
-        /** @var array<string, array{startLive: int, live: array<int, int>, deltas: array<int, int>}> $series */
+        /** @var array<string, array{startLive: ?int, live: array<int, int>, deltas: array<int, int>}> $series */
         $series = [];
+        $job0Upper = [] !== $jobs ? self::omittedClassUpperBound($jobs[0]) : 0;
 
         foreach ($jobs as $idx => $j) {
             $jobDeltas = [];
@@ -481,7 +681,7 @@ class WorkerLeakAnalyzer
                 $cls = $gc['class'];
                 $jobDeltas[$cls] = $gc['delta'];
                 if (!isset($series[$cls])) {
-                    $startLive = 0 === $idx ? max(0, $gc['live'] - $gc['delta']) : 0;
+                    $startLive = 0 === $idx ? max(0, $gc['live'] - $gc['delta']) : $job0Upper;
                     $series[$cls] = ['startLive' => $startLive, 'live' => [], 'deltas' => []];
                 }
                 $series[$cls]['live'][$idx] = $gc['live'];
@@ -490,7 +690,7 @@ class WorkerLeakAnalyzer
             foreach ($j->workerTopClasses as $cls => $live) {
                 if (!isset($series[$cls])) {
                     $delta = $jobDeltas[$cls] ?? 0;
-                    $startLive = 0 === $idx ? max(0, $live - $delta) : 0;
+                    $startLive = 0 === $idx ? max(0, $live - $delta) : $job0Upper;
                     $series[$cls] = ['startLive' => $startLive, 'live' => [], 'deltas' => []];
                 }
                 $series[$cls]['live'][$idx] = max($series[$cls]['live'][$idx] ?? 0, $live);
@@ -503,16 +703,30 @@ class WorkerLeakAnalyzer
     /**
      * Find classes whose live count strictly grew between two post-GC captures.
      *
-     * @param array<string, array{startLive: int, live: array<int, int>, deltas: array<int, int>}> $series
+     * Uses the top-16 cutoff as an upper bound for classes omitted at $fromIdx so a class
+     * entering top_classes after unrelated objects are freed cannot invent fake growth.
+     *
+     * @param array<string, array{startLive: ?int, live: array<int, int>, deltas: array<int, int>}> $series
+     * @param list<Profile>                                                                         $jobs
      * @return list<array{class: string, growth: int, endLive: int, perJob: float}>
      */
-    protected static function classesSurvivingBetween(array $series, int $fromIdx, int $toIdx, int $minGrowth): array
+    protected static function classesSurvivingBetween(array $series, array $jobs, int $fromIdx, int $toIdx, int $minGrowth): array
     {
         $span = max(1, $toIdx - $fromIdx);
+        $fromUpper = self::omittedClassUpperBound($jobs[$fromIdx]);
         $out = [];
         foreach ($series as $cls => $data) {
-            $endLive = $data['live'][$toIdx] ?? 0;
-            $fromLive = $data['live'][$fromIdx] ?? 0;
+            if (!isset($data['live'][$toIdx])) {
+                continue;
+            }
+            $endLive = $data['live'][$toIdx];
+            if (isset($data['live'][$fromIdx])) {
+                $fromLive = $data['live'][$fromIdx];
+            } elseif (null !== $fromUpper) {
+                $fromLive = $fromUpper;
+            } else {
+                continue;
+            }
             $growth = $endLive - $fromLive;
             if ($growth >= $minGrowth) {
                 $out[] = [
@@ -531,7 +745,7 @@ class WorkerLeakAnalyzer
     /**
      * Find classes that survived a single GC run with growth exceeding 1.5x any single job's delta.
      *
-     * @param array<string, array{startLive: int, live: array<int, int>, deltas: array<int, int>}> $series
+     * @param array<string, array{startLive: ?int, live: array<int, int>, deltas: array<int, int>}> $series
      * @return list<array{class: string, growth: int, endLive: int, perJob: float}>
      */
     protected static function classesSurvivingSingleGc(array $series, int $gcIdx): array
@@ -541,7 +755,10 @@ class WorkerLeakAnalyzer
         }
         $out = [];
         foreach ($series as $cls => $data) {
-            $endLive = $data['live'][$gcIdx] ?? 0;
+            if (!isset($data['live'][$gcIdx]) || null === $data['startLive']) {
+                continue;
+            }
+            $endLive = $data['live'][$gcIdx];
             $growth = $endLive - $data['startLive'];
             $maxJobDelta = 0;
             for ($i = 0; $i <= $gcIdx; $i++) {
@@ -568,33 +785,54 @@ class WorkerLeakAnalyzer
     }
 
     /**
-     * Find classes growing monotonically across post-warmup jobs when no GC run occurred yet.
+     * Find classes growing monotonically across job boundaries in a GC-free window.
      *
-     * @param array<string, array{startLive: int, live: array<int, int>, deltas: array<int, int>}> $series
+     * @param array<string, array{startLive: ?int, live: array<int, int>, deltas: array<int, int>}> $series
+     * @param list<Profile>                                                                         $window
      * @return list<array{class: string, growth: int, endLive: int, perJob: float}>
      */
-    protected static function monotonicGrowingClasses(array $series, int $jobCount): array
+    protected static function monotonicGrowingClasses(array $series, array $window): array
     {
+        $jobCount = \count($window);
         if ($jobCount < 3) {
             return [];
         }
+        $transitions = $jobCount - 1;
         $minPositiveJobs = (int) ceil($jobCount * 0.75);
+        $minPositiveSteps = (int) ceil($transitions * 0.75);
+        $firstUpper = self::omittedClassUpperBound($window[0]);
         $out = [];
         foreach ($series as $cls => $data) {
+            if (!isset($data['live'][$jobCount - 1]) || null === $data['startLive']) {
+                continue;
+            }
             $posJobs = 0;
+            $posLiveSteps = 0;
             for ($i = 0; $i < $jobCount; $i++) {
                 if (($data['deltas'][$i] ?? 0) > 0) {
                     $posJobs++;
                 }
+                if ($i > 0 && isset($data['live'][$i], $data['live'][$i - 1]) && $data['live'][$i] > $data['live'][$i - 1]) {
+                    $posLiveSteps++;
+                }
             }
-            $endLive = $data['live'][$jobCount - 1] ?? 0;
+            $endLive = $data['live'][$jobCount - 1];
+            $firstEndLive = $data['live'][0] ?? $firstUpper;
+            if (null === $firstEndLive) {
+                continue;
+            }
+            $crossJobGrowth = $endLive - $firstEndLive;
             $growth = $endLive - $data['startLive'];
-            if ($posJobs >= $minPositiveJobs && $growth >= self::MIN_PROVEN_CLASS_GROWTH) {
+            if ($posJobs >= $minPositiveJobs
+                && $posLiveSteps >= $minPositiveSteps
+                && $crossJobGrowth >= self::MIN_CLASS_GROWTH
+                && $growth >= self::MIN_PROVEN_CLASS_GROWTH
+            ) {
                 $out[] = [
                     'class' => $cls,
                     'growth' => $growth,
                     'endLive' => $endLive,
-                    'perJob' => round($growth / $jobCount, 2),
+                    'perJob' => round($crossJobGrowth / $transitions, 2),
                 ];
             }
         }

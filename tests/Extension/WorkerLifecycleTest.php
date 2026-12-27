@@ -1116,4 +1116,146 @@ PHP);
         $mn2 = ProfileLoader::loadFile($dir.'/mn2.ztp');
         $this->assertSame(0, $mn2->workerDtorLive);
     }
+
+    public function testLeakAnalyzerHandlesPostGcLeaksTransientBuffersAndTop16RankingShifts(): void
+    {
+        $runLeaks = function (string $name, string $phpCode, string $flag = '--fail-on-leak'): array {
+            $outDir = $this->tmpDir().'/leaks-'.$name;
+            mkdir($outDir, 0700, true);
+            $script = $this->tmpDir().'/worker-'.$name.'.php';
+            file_put_contents($script, $phpCode);
+
+            [$rc, , $err] = self::runShell([
+                PHP_BINARY,
+                '-d', 'extension="'.self::extPath().'"',
+                '-d', 'zendtop.worker=1',
+                '-d', 'zendtop.output_dir="'.$outDir.'"',
+                '-d', 'zendtop.sample_rate=1',
+                '-d', 'zendtop.min_wall_ms=0',
+                $script,
+            ]);
+            $this->assertSame(0, $rc, "{$name}: {$err}");
+
+            [$lrc, $lout, $lerr] = self::runShell([
+                PHP_BINARY, self::binPath(), 'leaks', $outDir, '--json', $flag,
+            ]);
+
+            return [$lrc, json_decode($lout, true, 512, \JSON_THROW_ON_ERROR), $lerr];
+        };
+
+        // Issue #39: freeing 16 unrelated classes lets Permanent enter top_classes without any allocation growth.
+        [$rc39, $rep39] = $runLeaks('ranking_shift', <<<'PHP'
+<?php
+class Permanent {}
+for ($i = 0; $i < 20; $i++) {
+    $registry[] = new Permanent();
+}
+for ($i = 0; $i < 16; $i++) {
+    $class = "Batch{$i}";
+    eval("class {$class} {}");
+    for ($j = 0; $j < 21; $j++) {
+        $batch[] = new $class();
+    }
+}
+for ($job = 1; $job <= 5; $job++) {
+    zendtop_start();
+    if (3 === $job) {
+        unset($batch);
+    }
+    $cycle = new stdClass();
+    $cycle->self = $cycle;
+    unset($cycle);
+    gc_collect_cycles();
+    zendtop_stop();
+}
+PHP);
+        $this->assertSame(0, $rc39);
+        $this->assertSame(\ZendTop\Profile\WorkerLeakAnalyzer::VERDICT_GC_COLLECTED, $rep39['workers'][0]['verdict']);
+        $this->assertSame([], $rep39['workers'][0]['leakingClasses']);
+
+        // Issue #38: temporary per-job response buffers freed after zendtop_stop() must stay stable.
+        [$rc38, $rep38] = $runLeaks('transient_response', <<<'PHP'
+<?php
+for ($i = 0; $i < 10; ++$i) {
+    zendtop_start();
+    $response = str_repeat('x', 1048576);
+    zendtop_stop();
+    unset($response);
+}
+PHP);
+        $this->assertSame(0, $rc38);
+        $this->assertSame(\ZendTop\Profile\WorkerLeakAnalyzer::VERDICT_STABLE, $rep38['workers'][0]['verdict']);
+        $this->assertSame(0, $rep38['workers'][0]['netBytes']);
+        $this->assertSame(0, $rep38['workers'][0]['heapPerJob']);
+
+        // Issue #38 analog for objects: transient per-job objects freed between jobs must not trigger monotonic class leak.
+        [$rc38Obj, $rep38Obj] = $runLeaks('transient_objects', <<<'PHP'
+<?php
+class TransientDto {}
+for ($i = 0; $i < 6; ++$i) {
+    zendtop_start();
+    $dtos = [];
+    for ($j = 0; $j < 30; ++$j) {
+        $dtos[] = new TransientDto();
+    }
+    zendtop_stop();
+    unset($dtos);
+}
+PHP, '--fail-on-likely');
+        $this->assertSame(0, $rc38Obj);
+        $this->assertSame(\ZendTop\Profile\WorkerLeakAnalyzer::VERDICT_STABLE, $rep38Obj['workers'][0]['verdict']);
+
+        // Issue #37: sustained retention starting after two early GC runs must fail both --fail-on-likely and --fail-on-leak.
+        [$rc37, $rep37] = $runLeaks('early_gc_then_leak', <<<'PHP'
+<?php
+$keep = [];
+for ($job = 1; $job <= 12; $job++) {
+    zendtop_start("job-{$job}");
+    if ($job >= 4) {
+        $keep[] = str_repeat('x', 1048576);
+    }
+    if (2 === $job || 3 === $job) {
+        $o = new stdClass();
+        $o->self = $o;
+        unset($o);
+        gc_collect_cycles();
+    }
+    zendtop_stop();
+}
+PHP, '--fail-on-likely');
+        $this->assertSame(1, $rc37);
+        $this->assertSame(\ZendTop\Profile\WorkerLeakAnalyzer::VERDICT_PROVEN_LEAK, $rep37['workers'][0]['verdict']);
+        $this->assertGreaterThan(8_000_000, $rep37['workers'][0]['netBytes']);
+
+        // Issue #37 cyclic variant: uncollected cyclic growth after early GCs must at least report likely_leak.
+        [$rc37Cyc, $rep37Cyc] = $runLeaks('early_gc_then_cycles', <<<'PHP'
+<?php
+class CyclicNode {
+    public ?self $other = null;
+    public string $pad;
+    public function __construct() { $this->pad = str_repeat('c', 32768); }
+}
+for ($job = 1; $job <= 10; $job++) {
+    zendtop_start("job-{$job}");
+    if (2 === $job || 3 === $job) {
+        $o = new stdClass();
+        $o->self = $o;
+        unset($o);
+        gc_collect_cycles();
+    }
+    if ($job >= 4) {
+        for ($i = 0; $i < 10; $i++) {
+            $a = new CyclicNode();
+            $b = new CyclicNode();
+            $a->other = $b;
+            $b->other = $a;
+            unset($a, $b);
+        }
+    }
+    zendtop_stop();
+}
+PHP, '--fail-on-likely');
+        $this->assertSame(1, $rc37Cyc);
+        $this->assertSame(\ZendTop\Profile\WorkerLeakAnalyzer::VERDICT_LIKELY_LEAK, $rep37Cyc['workers'][0]['verdict']);
+    }
 }
