@@ -29,6 +29,45 @@ static inline bool zt_explain_obj_is_live(zend_object *obj, uint32_t handle) {
         && !(OBJ_FLAGS(obj) & IS_OBJ_DESTRUCTOR_CALLED);
 }
 
+/*
+ * Monotonic per-connection identity backed by Zend weak references.
+ * When a connection object is destroyed, Zend removes its weakref entry before
+ * its pointer or object handle can be reused by a subsequent connection.
+ */
+static uint32_t zt_explain_conn_id_lookup(zend_object *conn_obj) {
+    if (!conn_obj || !ZTG(explain_conn_ids)) {
+        return 0;
+    }
+    zval *zv = zend_hash_index_find(ZTG(explain_conn_ids), zend_object_to_weakref_key(conn_obj));
+    if (!zv || Z_TYPE_P(zv) != IS_LONG) {
+        return 0;
+    }
+    return (uint32_t)Z_LVAL_P(zv);
+}
+
+static uint32_t zt_explain_conn_id(zend_object *conn_obj) {
+    if (!conn_obj) {
+        return 0;
+    }
+    uint32_t existing = zt_explain_conn_id_lookup(conn_obj);
+    if (existing != 0) {
+        return existing;
+    }
+    if (!ZTG(explain_conn_ids)) {
+        HashTable *ht = (HashTable *)pemalloc(sizeof(HashTable), 1);
+        zend_hash_init(ht, 8, NULL, NULL, 1);
+        ZTG(explain_conn_ids) = ht;
+    }
+    uint32_t id = ++ZTG(explain_conn_seq);
+    if (id == 0) {
+        id = ++ZTG(explain_conn_seq);
+    }
+    zval zv;
+    ZVAL_LONG(&zv, (zend_long)id);
+    zend_weakrefs_hash_add(ZTG(explain_conn_ids), conn_obj, &zv);
+    return id;
+}
+
 static zend_function *zt_explain_find_method(zend_object *obj, const char *base_cls, const char *method, size_t method_len) {
     if (!obj || !obj->ce) {
         return NULL;
@@ -243,11 +282,14 @@ static zt_explain_param_t *zt_explain_clone_params_arr(const zt_explain_param_t 
 }
 
 static void zt_stmt_conn_put(uint32_t stmt_handle, zend_object *conn_obj, uint32_t conn_handle, uint8_t conn_kind) {
-    if (stmt_handle == 0 || !conn_obj || conn_handle == 0) return;
+    if (stmt_handle == 0 || !zt_explain_obj_is_live(conn_obj, conn_handle)) return;
+    uint32_t conn_id = zt_explain_conn_id(conn_obj);
+    if (conn_id == 0) return;
     for (uint32_t i = 0; i < ZTG(stmt_conn_count); i++) {
         if (ZTG(stmt_conns)[i].stmt_handle == stmt_handle) {
             ZTG(stmt_conns)[i].conn_obj = conn_obj;
             ZTG(stmt_conns)[i].conn_handle = conn_handle;
+            ZTG(stmt_conns)[i].conn_id = conn_id;
             ZTG(stmt_conns)[i].conn_kind = conn_kind;
             return;
         }
@@ -259,6 +301,7 @@ static void zt_stmt_conn_put(uint32_t stmt_handle, zend_object *conn_obj, uint32
         ZTG(stmt_conns)[slot].stmt_handle = stmt_handle;
         ZTG(stmt_conns)[slot].conn_obj = conn_obj;
         ZTG(stmt_conns)[slot].conn_handle = conn_handle;
+        ZTG(stmt_conns)[slot].conn_id = conn_id;
         ZTG(stmt_conns)[slot].conn_kind = conn_kind;
         return;
     }
@@ -274,6 +317,7 @@ static void zt_stmt_conn_put(uint32_t stmt_handle, zend_object *conn_obj, uint32
     e->stmt_handle = stmt_handle;
     e->conn_obj = conn_obj;
     e->conn_handle = conn_handle;
+    e->conn_id = conn_id;
     e->conn_kind = conn_kind;
 }
 
@@ -281,7 +325,8 @@ static bool zt_stmt_conn_get(uint32_t stmt_handle, zend_object **out_obj, uint32
     if (stmt_handle == 0) return false;
     for (uint32_t i = 0; i < ZTG(stmt_conn_count); i++) {
         if (ZTG(stmt_conns)[i].stmt_handle == stmt_handle) {
-            if (!zt_explain_obj_is_live(ZTG(stmt_conns)[i].conn_obj, ZTG(stmt_conns)[i].conn_handle)) {
+            if (!zt_explain_obj_is_live(ZTG(stmt_conns)[i].conn_obj, ZTG(stmt_conns)[i].conn_handle)
+                || zt_explain_conn_id_lookup(ZTG(stmt_conns)[i].conn_obj) != ZTG(stmt_conns)[i].conn_id) {
                 return false;
             }
             *out_obj = ZTG(stmt_conns)[i].conn_obj;
@@ -507,6 +552,9 @@ static void zt_explain_free_request_maps(void) {
     ZTG(stmt_bind_count) = 0;
     ZTG(stmt_bind_cap) = 0;
     ZTG(stmt_bind_cursor) = 0;
+
+    zt_weak_set_destroy(&ZTG(explain_conn_ids));
+    ZTG(explain_conn_seq) = 0;
 }
 
 /* ---- Strict Read-Only SQL Gate (fail-closed) ---- */
@@ -941,13 +989,15 @@ static char *zt_sanitize_explain_json(const char *src, size_t len, const char *d
 
 /* ---- Plan Store & Deduplication ---- */
 
-static uint64_t zt_explain_shape_hash(const char *driver, const char *sql, size_t len) {
+static uint64_t zt_explain_shape_hash(uint32_t conn_id, const char *driver, const char *sql, size_t len) {
     size_t red_len = 0;
     /* Preserve double-quoted identifiers on SQLite as well as PostgreSQL so two
      * queries against different quoted tables/columns never share a cached plan. */
     bool preserve_double_quotes = (strcmp(driver, "pgsql") == 0 || strcmp(driver, "sqlite") == 0);
     char *red = zt_redact_sql_ex(sql, len, driver, preserve_double_quotes, &red_len);
     uint64_t h = 14695981039346656037ULL;
+    h = zt_fnv1a_bytes(h, (const char *)&conn_id, sizeof(conn_id));
+    h = zt_fnv1a_bytes(h, "\0", 1);
     h = zt_fnv1a_bytes(h, driver, strlen(driver));
     h = zt_fnv1a_bytes(h, "\0", 1);
     if (red) {
@@ -1667,6 +1717,7 @@ static void zt_explain_enqueue(
     uint64_t shape_hash,
     zend_object *conn_obj,
     uint32_t conn_handle,
+    uint32_t conn_id,
     uint8_t conn_kind,
     const char *driver,
     const char *sql,
@@ -1676,7 +1727,7 @@ static void zt_explain_enqueue(
     const zt_explain_param_t *saved_params,
     uint32_t saved_param_count
 ) {
-    if (!conn_obj || conn_handle == 0 || ZTG(sql_plan_count) >= ZT_MAX_SQL_PLANS) return;
+    if (!conn_obj || conn_handle == 0 || conn_id == 0 || ZTG(sql_plan_count) >= ZT_MAX_SQL_PLANS) return;
     if (zt_explain_find_plan(shape_hash) >= 0 || zt_explain_is_pending(shape_hash)) return;
     if (ZTG(pending_explain_count) >= ZT_MAX_PENDING_EXPLAINS) return;
 
@@ -1697,6 +1748,7 @@ static void zt_explain_enqueue(
     pe->shape_hash = shape_hash;
     pe->conn_obj = conn_obj;
     pe->conn_handle = conn_handle;
+    pe->conn_id = conn_id;
     pe->conn_kind = conn_kind;
     pe->driver = driver;
     pe->sql = sql_dup;
@@ -1729,7 +1781,8 @@ static void zt_explain_drain_conn(zend_object *filter_conn) {
             pe->done = true;
             continue;
         }
-        if (!zt_explain_obj_is_live(pe->conn_obj, pe->conn_handle)) {
+        if (!zt_explain_obj_is_live(pe->conn_obj, pe->conn_handle)
+            || zt_explain_conn_id_lookup(pe->conn_obj) != pe->conn_id) {
             pe->done = true;
             continue;
         }
@@ -1948,7 +2001,12 @@ static void zt_explain_maybe_capture(
         return;
     }
 
-    uint64_t shape_hash = zt_explain_shape_hash(eff_driver, sql_str, trim_len);
+    uint32_t conn_id = zt_explain_conn_id(conn_obj);
+    if (conn_id == 0) {
+        return;
+    }
+
+    uint64_t shape_hash = zt_explain_shape_hash(conn_id, eff_driver, sql_str, trim_len);
     ev->plan_hash = shape_hash;
 
     int32_t existing = zt_explain_find_plan(shape_hash);
@@ -1965,7 +2023,7 @@ static void zt_explain_maybe_capture(
 
     if (must_defer) {
         zt_explain_enqueue(
-            shape_hash, conn_obj, conn_handle, conn_kind, eff_driver,
+            shape_hash, conn_obj, conn_handle, conn_id, conn_kind, eff_driver,
             sql_str, trim_len, is_prepared, direct_params, saved_params, saved_param_count
         );
         return;
@@ -1980,7 +2038,7 @@ static void zt_explain_maybe_capture(
         bool unbuf = !in_tx && strcmp(eff_driver, "mysql") == 0 && !zt_explain_pdo_mysql_is_buffered(conn_obj);
         if (in_tx || unbuf) {
             zt_explain_enqueue(
-                shape_hash, conn_obj, conn_handle, conn_kind, eff_driver,
+                shape_hash, conn_obj, conn_handle, conn_id, conn_kind, eff_driver,
                 sql_str, trim_len, is_prepared, direct_params, saved_params, saved_param_count
             );
         } else {
@@ -1996,7 +2054,7 @@ static void zt_explain_maybe_capture(
             && zend_hash_index_exists(ZTG(mysqli_tx_conns), zend_object_to_weakref_key(conn_obj));
         if (in_tx) {
             zt_explain_enqueue(
-                shape_hash, conn_obj, conn_handle, conn_kind, "mysql",
+                shape_hash, conn_obj, conn_handle, conn_id, conn_kind, "mysql",
                 sql_str, trim_len, is_prepared, direct_params, saved_params, saved_param_count
             );
         } else {
@@ -2008,7 +2066,7 @@ static void zt_explain_maybe_capture(
     } else if (conn_kind == ZT_CONN_PGSQL) {
         if (!zt_explain_pgsql_is_idle(conn_obj)) {
             zt_explain_enqueue(
-                shape_hash, conn_obj, conn_handle, conn_kind, "pgsql",
+                shape_hash, conn_obj, conn_handle, conn_id, conn_kind, "pgsql",
                 sql_str, trim_len, is_prepared, direct_params, saved_params, saved_param_count
             );
         } else {
