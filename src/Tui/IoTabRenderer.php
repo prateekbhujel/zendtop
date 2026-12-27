@@ -149,7 +149,7 @@ class IoTabRenderer
                 $entry = $entries[$idx];
                 $sel = ($idx === $state->sqlCursor);
                 $rowBg = $sel ? Theme::SELECT_BG : Theme::BG;
-                $gutter = $sel ? Ansi::style(Theme::BRAND, $rowBg, true).'▌' : Ansi::bgRgb($rowBg).' ';
+                $gutter = $sel ? Ansi::style(Theme::CRIMSON, $rowBg, true).'▌' : Ansi::bgRgb($rowBg).' ';
                 $textColor = $sel ? Theme::TEXT_BRIGHT : Theme::TEXT;
                 $secColor = $sel ? Theme::TEXT : Theme::MUTED;
 
@@ -157,16 +157,17 @@ class IoTabRenderer
                     /** @var SqlGroup $g */
                     $g = $entry['group'];
                     $planBadge = $g->plan?->primaryBadge() ?? 'PLAN';
+                    $isHotPlan = 'SUBQ' === $planBadge || 'SCAN' === $planBadge;
                     [$flag, $flagColor] = match (true) {
                         SqlGroup::SEVERITY_N_PLUS_ONE === $g->severity && $g->identicalRaw => ['DUP ', Theme::RED],
                         SqlGroup::SEVERITY_N_PLUS_ONE === $g->severity => ['N+1 ', Theme::RED],
                         SqlGroup::SEVERITY_SLOW === $g->severity => ['SLOW', Theme::AMBER],
                         SqlGroup::SEVERITY_DUP === $g->severity => ['DUP ', Theme::PURPLE],
-                        SqlGroup::SEVERITY_PLAN === $g->severity => [str_pad($planBadge, 4), 'SUBQ' === $planBadge ? Theme::RED : Theme::AMBER],
+                        SqlGroup::SEVERITY_PLAN === $g->severity => [str_pad($planBadge, 4), $isHotPlan ? Theme::RED : Theme::AMBER],
                         default => ['OK  ', Theme::GREEN],
                     };
                     $isHot = SqlGroup::SEVERITY_N_PLUS_ONE === $g->severity
-                        || (SqlGroup::SEVERITY_PLAN === $g->severity && 'SUBQ' === $planBadge);
+                        || (SqlGroup::SEVERITY_PLAN === $g->severity && $isHotPlan);
                     $locColor = $sel ? Theme::TEXT_BRIGHT : Theme::TEAL;
                     $cnt = $g->count;
                     $totNs = $g->totalNs;
@@ -269,7 +270,7 @@ class IoTabRenderer
             $detailRows[] = Ansi::style(Theme::MUTED, Theme::BG).'Pattern  '
                 .Ansi::style(SqlGroup::SEVERITY_N_PLUS_ONE === $g->severity ? Theme::RED : (SqlGroup::SEVERITY_PLAN === $g->severity ? Theme::AMBER : Theme::TEXT), Theme::BG).Format::truncate($pattern, max(10, $leftW - 9));
             if (null !== $g->plan) {
-                $planColor = $g->plan->hasSubqueryProblem()
+                $planColor = ($g->plan->hasSubqueryProblem() || $g->plan->hasFullScan())
                     ? Theme::RED
                     : ($g->hasActionablePlan() ? Theme::AMBER : Theme::GREEN);
                 $detailRows[] = Ansi::style(Theme::MUTED, Theme::BG).'Plan     '
@@ -292,10 +293,8 @@ class IoTabRenderer
                 if ($planStepsBudget >= 1) {
                     $detailRows[] = UiBox::sectionHeader('Query Plan', $leftW, $g->plan->driver);
                     foreach (\array_slice($g->plan->steps, 0, $planStepsBudget) as $step) {
-                        $stepColor = (str_contains($step, 'SCAN') || str_contains($step, 'Seq Scan') || str_contains($step, 'ALL ') || str_contains($step, 'SubPlan') || str_contains($step, 'CORRELATED'))
-                            ? Theme::AMBER
-                            : Theme::MUTED;
-                        $detailRows[] = Ansi::style($stepColor, Theme::BG).Format::truncate($step, $leftW);
+                        $stepHot = str_contains($step, 'SCAN') || str_contains($step, 'Seq Scan') || str_contains($step, 'ALL ') || str_contains($step, 'SubPlan') || str_contains($step, 'CORRELATED');
+                        $detailRows[] = Ansi::style($stepHot ? Theme::RED : Theme::MUTED, Theme::BG, $stepHot).Format::truncate($step, $leftW);
                     }
                 }
             }
@@ -316,7 +315,9 @@ class IoTabRenderer
                     $srcLine,
                     $rightW,
                     max(1, $bottomH - 1),
-                    SqlGroup::SEVERITY_N_PLUS_ONE === $g->severity ? Theme::HOT_LINE_BG : Theme::HOT_LINE_AMBER_BG,
+                    (SqlGroup::SEVERITY_N_PLUS_ONE === $g->severity || (null !== $g->plan && ($g->plan->hasFullScan() || $g->plan->hasSubqueryProblem())))
+                        ? Theme::HOT_LINE_BG
+                        : Theme::HOT_LINE_AMBER_BG,
                 ),
             );
         } elseif ('http' === $selected['kind']) {

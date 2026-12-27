@@ -493,9 +493,9 @@ final class ChoiceMenu
             $opt = $this->options[$i];
             $active = $i === $selected;
             $pointer = $active
-                ? Ansi::fgRgb(Theme::BRAND).Ansi::BOLD.'› '.Ansi::RESET
+                ? Ansi::fgRgb(Theme::CRIMSON).Ansi::BOLD.'› '.Ansi::RESET
                 : '  ';
-            $badge = Ansi::fgRgb($active ? Theme::BRAND : Theme::TEAL).Ansi::BOLD.'['.strtoupper(Format::sanitizeText($opt->key)).']'.Ansi::RESET;
+            $badge = Ansi::fgRgb($active ? Theme::CRIMSON : Theme::TEAL).Ansi::BOLD.'['.strtoupper(Format::sanitizeText($opt->key)).']'.Ansi::RESET;
             $labelText = Format::truncate(Format::sanitizeText($opt->label), $labelColW - 1);
             $pad = str_repeat(' ', max(1, $labelColW - Format::strLen($labelText)));
             $label = ($active ? Ansi::fgRgb(Theme::TEXT_BRIGHT).Ansi::BOLD : Ansi::fgRgb(Theme::TEXT)).' '.$labelText.Ansi::RESET.$pad;
@@ -551,7 +551,7 @@ final class ChoiceMenu
             $active = $i === $selected;
             $isChecked = $checked[$i] ?? false;
             $pointer = $active
-                ? Ansi::fgRgb(Theme::BRAND).Ansi::BOLD.'› '.Ansi::RESET
+                ? Ansi::fgRgb(Theme::CRIMSON).Ansi::BOLD.'› '.Ansi::RESET
                 : '  ';
             $keyLabel = Ansi::fgRgb(Theme::MUTED).strtoupper($opt->key).' '.Ansi::RESET;
             $box = $isChecked
@@ -653,7 +653,7 @@ final class ChoiceMenu
         $q = Format::truncate(Format::sanitizeText($question), max(1, $boxW - 5));
         $tag = '' !== $badge ? Format::sanitizeText($badge) : '';
         $border = Ansi::fgRgb(Theme::BORDER_ACTIVE);
-        $head = $border.'╭ '.Ansi::RESET.Ansi::fgRgb(Theme::BRAND).Ansi::BOLD.$q.Ansi::RESET;
+        $head = $border.'╭ '.Ansi::RESET.Ansi::fgRgb(Theme::CRIMSON).Ansi::BOLD.$q.Ansi::RESET;
         $used = 2 + Format::strLen($q);
 
         $rightBlock = '';

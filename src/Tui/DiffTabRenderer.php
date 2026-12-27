@@ -178,7 +178,7 @@ class DiffTabRenderer
             $fn = $fns[$idx];
             $sel = ($idx === $state->diffCursor);
             $rowBg = $sel ? Theme::SELECT_BG : Theme::BG;
-            $gutter = $sel ? Ansi::style(Theme::BRAND, $rowBg, true).'▌' : Ansi::bgRgb($rowBg).' ';
+            $gutter = $sel ? Ansi::style(Theme::CRIMSON, $rowBg, true).'▌' : Ansi::bgRgb($rowBg).' ';
 
             $dNs = $fn->selfDeltaNs();
             $dAlloc = $fn->allocDelta();

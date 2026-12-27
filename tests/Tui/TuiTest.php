@@ -31,7 +31,7 @@ final class TuiTest extends TestCase
         foreach ([AppState::TAB_OVERVIEW, AppState::TAB_FLAME, AppState::TAB_SQL, AppState::TAB_DIFF] as $tab) {
             $state->tab = $tab;
             $frame = DashboardRenderer::renderFrame($state, 128, 32);
-            $this->assertStringContainsString('zendtop', $frame);
+            $this->assertStringContainsString('zendtop', Ansi::strip($frame));
             $this->assertGreaterThan(500, \strlen($frame));
         }
 
@@ -104,13 +104,20 @@ final class TuiTest extends TestCase
 
         Ansi::setTrueColor(false);
         $state->tab = AppState::TAB_OVERVIEW;
-        $frame256 = DashboardRenderer::renderFrame($state, 120, 34);
+        $frame256Overview = DashboardRenderer::renderFrame($state, 120, 34);
+        $state->tab = AppState::TAB_FLAME;
+        $frame256Flame = DashboardRenderer::renderFrame($state, 120, 34);
         Ansi::setTrueColor(true);
 
-        $this->assertStringContainsString("\e[38;5;", $frame256);
-        $this->assertStringContainsString("\e[48;5;", $frame256);
-        $this->assertStringNotContainsString('38;2;', $frame256);
-        $this->assertStringNotContainsString('48;2;', $frame256);
+        // Overview respects the user's terminal background (no solid background fills) while Flame bars use 256-color fills.
+        $this->assertStringContainsString('38;5;', $frame256Overview);
+        $this->assertStringNotContainsString('48;5;', $frame256Overview);
+        $this->assertStringNotContainsString('38;2;', $frame256Overview);
+        $this->assertStringNotContainsString('48;2;', $frame256Overview);
+        $this->assertStringContainsString('38;5;', $frame256Flame);
+        $this->assertStringContainsString('48;5;', $frame256Flame);
+        $this->assertStringNotContainsString('38;2;', $frame256Flame);
+        $this->assertStringNotContainsString('48;2;', $frame256Flame);
 
         $bulkDir = $this->tmpDir().'/bulk-watch';
         mkdir($bulkDir, 0777, true);
@@ -715,5 +722,91 @@ final class TuiTest extends TestCase
         foreach ($rowsMatch as $rm) {
             $this->assertLessThan(81, Ansi::visibleLen($rm[2]), "WatchApp Redis row {$rm[1]} exceeded 80 cols");
         }
+    }
+
+    public function testTransparentBackgroundCrimsonAlertsHttp500AndBracketedWatchDir(): void
+    {
+        $profile = ProfileLoader::fromJson(json_encode([
+            'version' => 1,
+            'meta' => [
+                'script' => 'C:\\srv\\app\\index.php',
+                'http_method' => 'GET',
+                'http_uri' => '/report',
+                'http_status' => 200,
+                'wall_ns' => 12_000_000,
+                'peak_mem_bytes' => 2_000_000,
+                'total_sql' => 2,
+                'total_sql_ns' => 4_000_000,
+            ],
+            'funcs' => [
+                ['id' => 0, 'name' => 'ReportController::show', 'file' => '/app/ReportController.php', 'line' => 10, 'calls' => 1, 'self_ns' => 8_000_000, 'incl_ns' => 12_000_000],
+            ],
+            'nodes' => [
+                ['id' => 0, 'parent' => -1, 'func' => 0, 'calls' => 1, 'self_ns' => 8_000_000, 'incl_ns' => 12_000_000],
+            ],
+            'sql_plans' => [
+                ['driver' => 'sqlite', 'steps' => [['id' => 1, 'parent' => 0, 'detail' => 'SCAN orders']]],
+                ['driver' => 'sqlite', 'steps' => [['id' => 1, 'parent' => 0, 'detail' => 'CORRELATED SCALAR SUBQUERY 1']]],
+            ],
+            'sql' => [
+                ['sql' => 'SELECT id FROM orders WHERE note LIKE ?', 'driver' => 'sqlite', 'ns' => 2_000_000, 'caller' => 'ReportController::show', 'file' => '/app/ReportController.php', 'line' => 14, 'node' => 0, 'plan' => 0],
+                ['sql' => 'SELECT id, (SELECT COUNT(*) FROM items WHERE items.order_id = orders.id) FROM orders', 'driver' => 'sqlite', 'ns' => 2_000_000, 'caller' => 'ReportController::show', 'file' => '/app/ReportController.php', 'line' => 18, 'node' => 0, 'plan' => 1],
+            ],
+        ], \JSON_THROW_ON_ERROR));
+
+        $state = new AppState($profile, ProfileDiff::compare($profile, $profile), 'test');
+        Ansi::setTrueColor(true);
+
+        foreach ([AppState::TAB_OVERVIEW, AppState::TAB_SQL, AppState::TAB_DIFF] as $tab) {
+            $state->tab = $tab;
+            $frame = DashboardRenderer::renderFrame($state, 120, 32);
+            // Respect user's terminal background (no solid 48;2; / 48;5; fills outside flamegraph bars).
+            $this->assertStringNotContainsString('48;2;', $frame, "Tab {$tab} must not emit TrueColor background fills");
+            $this->assertStringNotContainsString('48;5;', $frame, "Tab {$tab} must not emit 256-color background fills");
+            $this->assertStringContainsString('38;2;224;36;60', $frame, "Tab {$tab} should use #e0243c crimson accents");
+            if (AppState::TAB_SQL === $tab) {
+                $this->assertStringContainsString('38;2;224;36;60;49mSCAN', $frame);
+                $this->assertStringContainsString('38;2;224;36;60;49mSUBQ', $frame);
+            }
+        }
+
+        // Flamegraph bars use colored background fills, with crimson selected bar.
+        $state->tab = AppState::TAB_FLAME;
+        $flame = DashboardRenderer::renderFrame($state, 120, 32);
+        $this->assertStringContainsString('48;2;224;36;60', $flame);
+
+        // WatchApp handles bracketed directory names (important on Windows & POSIX), flags HTTP 500 in crimson, and has zero bg fills.
+        $dir = $this->tmpDir().'/app[win]';
+        mkdir($dir, 0700, true);
+        file_put_contents($dir.'/001-err.ztp', json_encode([
+            'version' => 1,
+            'meta' => [
+                'script' => 'C:\\srv\\app\\index.php',
+                'http_method' => 'GET',
+                'http_uri' => '/boom',
+                'http_status' => 500,
+                'wall_ns' => 3_000_000,
+                'peak_mem_bytes' => 1_000_000,
+            ],
+        ], \JSON_THROW_ON_ERROR));
+        file_put_contents($dir.'/002-cli.ztp', json_encode([
+            'version' => 1,
+            'meta' => [
+                'script' => 'C:\\srv\\app\\worker.php',
+                'wall_ns' => 2_000_000,
+                'peak_mem_bytes' => 1_000_000,
+            ],
+        ], \JSON_THROW_ON_ERROR));
+
+        $watch = new WatchApp(self::dummyDriver(), $dir, 'watch', $dir, '');
+        $this->assertSame(2, $watch->pollDirectory());
+        $this->assertSame('worker.php', $watch->profiles[0]->displayScript());
+
+        $watchFrame = $watch->renderFrame(120, 26);
+        $this->assertStringNotContainsString('48;2;', $watchFrame);
+        $this->assertStringNotContainsString('48;5;', $watchFrame);
+        $this->assertStringContainsString('38;2;224;36;60', $watchFrame);
+        $watchPlain = Ansi::strip($watchFrame);
+        $this->assertStringContainsString('ERR 500', $watchPlain);
     }
 }

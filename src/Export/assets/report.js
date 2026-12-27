@@ -53,10 +53,10 @@ window.ZendTopReport = (function () {
       if (name.startsWith('curl_') || name === 'file_get_contents' || name === 'fopen' || name === 'readfile' || name === 'file' || name === 'copy' || name === 'get_headers') return ['#386286','#325a7e'][h%2];
       if (name.startsWith('Redis::') || name.startsWith('RedisCluster::')) return ['#8e7030','#7e642a'][h%2];
       if (name.startsWith('PDO') || name.startsWith('mysqli') || name.startsWith('SQLite3') || name.startsWith('pg_')) return ['#2a6c68','#266266','#30726c'][h%3];
-      if (dimVendor && node.vendor) return document.documentElement.getAttribute('data-theme') === 'light' ? '#c8c4ba' : '#3a3a40';
+      if (dimVendor && node.vendor) return document.documentElement.getAttribute('data-theme') === 'light' ? '#ccc8c2' : '#2f303c';
       if (mode === 'memory') return ['#6c4894','#764e9e','#62448a','#7c5498'][h%4];
-      if (node.internal) return ['#384e6e','#324866','#3e5272'][h%3];
-      return ['#9c542e','#924a32','#a25e2c','#8a4e34','#965830'][h%5];
+      if (node.internal) return ['#364c6b','#304563','#3d5272'][h%3];
+      return ['#9c5633','#914d36','#a36032','#894f39','#965835'][h%5];
     }
 
     const showThemeButton = opts.showThemeButton !== false;
@@ -173,9 +173,10 @@ window.ZendTopReport = (function () {
     const linesEl = container.querySelector('.zt-lines-wrap');
     const wfEl = container.querySelector('.zt-waterfall-wrap');
     let classSort = opts.classSort || 'selfNs';
-    let showAllClasses = false;
+    let classLimit = 15;
     let appOnlyClasses = opts.appOnlyClasses === true;
     const expandedClasses = new Set();
+    let searchTimer = null;
     const searchInput = container.querySelector('.zt-search');
     const searchStatusEl = container.querySelector('.zt-search-status');
     const btnPrev = container.querySelector('.btn-match-prev');
@@ -210,8 +211,11 @@ window.ZendTopReport = (function () {
           ? `<div style="margin-top:3px;font-size:11px;color:var(--teal)">Jumped from ${esc(contextLabel)} (${esc(loc)})</div>`
           : '';
         showNodeDetails(target, extra);
-        if (focusChart && chartEl.scrollIntoView) {
-          container.querySelector('.toolbar').scrollIntoView({ block: 'start' });
+        if (focusChart) {
+          const toolbar = container.querySelector('.toolbar');
+          if (toolbar && toolbar.scrollIntoView) {
+            requestAnimationFrame(() => toolbar.scrollIntoView({ block: 'start' }));
+          }
         }
         return true;
       }
@@ -298,7 +302,7 @@ window.ZendTopReport = (function () {
         { key:'PHP', ns:phpNs, color:'var(--copper)' },
         { key:`SQL (${m.sql ?? 0})`, ns:sqlNs, color:'var(--teal)' },
         { key:`HTTP (${m.http ?? 0})`, ns:httpWall, color:'var(--http)' },
-        { key:`Redis (${m.redis ?? 0})`, ns:redisNs, color:'var(--red)' },
+        { key:`Redis (${m.redis ?? 0})`, ns:redisNs, color:'var(--ember)' },
         { key:`GC (${m.gcRuns ?? 0})`, ns:gcNs, color:'var(--plum)' },
         { key:`Compile (${m.compileCount ?? 0})`, ns:compileNs, color:'var(--ochre)' },
       ].filter(s => s.ns > 0);
@@ -313,7 +317,7 @@ window.ZendTopReport = (function () {
         if (g.severity === 'ok' && !g.dtorNote) continue;
         const planBadge = g.plan && g.plan.badge ? g.plan.badge : 'PLAN';
         const tag = (g.severity === 'n+1' && g.identical) ? 'DUP' : (g.severity === 'plan' ? planBadge : g.severity.toUpperCase());
-        const cls = (g.severity === 'n+1' || (g.severity === 'plan' && planBadge === 'SUBQ')) ? 'flag-n1'
+        const cls = (g.severity === 'n+1' || (g.severity === 'plan' && (planBadge === 'SUBQ' || planBadge === 'SCAN'))) ? 'flag-n1'
           : (g.severity === 'slow' || g.severity === 'plan') ? 'flag-slow'
           : 'flag-dup';
         chips.push({ tag, cls, count: `${g.count}x`, loc: g.loc, caller: g.caller, nodeId: g.nodeId, context: `SQL ${tag} ${g.count}x` });
@@ -639,7 +643,7 @@ window.ZendTopReport = (function () {
       }
       if (d.functions && d.functions.length) {
         const fRows = d.functions.map(f =>
-          `<tr><td class="diff-metric">${esc(f.name)}</td><td class="num" data-label="calls">${f.beforeCalls} &rarr; ${f.afterCalls}</td><td class="num" data-label="self">${fmtNs(f.beforeSelfNs)} &rarr; ${fmtNs(f.afterSelfNs)}</td><td class="num${deltaCls(f.selfDeltaNs)}" data-label="delta"><b>${f.selfDeltaNs >= 0 ? '+' : ''}${fmtNs(f.selfDeltaNs)}</b></td></tr>`
+          `<tr><td class="diff-metric">${esc(f.name)}</td><td class="num" data-label="calls">${f.beforeCalls}&nbsp;&rarr;&nbsp;${f.afterCalls}</td><td class="num" data-label="self">${fmtNs(f.beforeSelfNs)}&nbsp;&rarr;&nbsp;${fmtNs(f.afterSelfNs)}</td><td class="num${deltaCls(f.selfDeltaNs)}" data-label="delta"><b>${f.selfDeltaNs >= 0 ? '+' : ''}${fmtNs(f.selfDeltaNs)}</b></td></tr>`
         ).join('');
         extra += `<div class="section-title"><span>Top Function Deltas</span></div><table class="diff-table"><thead><tr><th>Function</th><th class="num">Calls</th><th class="num">Self Time</th><th class="num">Delta</th></tr></thead><tbody>${fRows}</tbody></table>`;
       }
@@ -655,7 +659,7 @@ window.ZendTopReport = (function () {
         diagEl.innerHTML = '';
         return;
       }
-      const badgeCls = (k, badge) => (k === 'n+1' || k === 'tx_http' || k === 'retention' || (k === 'sql_plan' && badge === 'SUBQ')) ? 'flag-n1'
+      const badgeCls = (k, badge) => (k === 'n+1' || k === 'tx_http' || k === 'retention' || (k === 'sql_plan' && (badge === 'SUBQ' || badge === 'SCAN'))) ? 'flag-n1'
         : (k === 'sql_dup' || k === 'gc') ? 'flag-dup'
         : (k === 'http' || k === 'http_seq') ? 'flag-http'
         : (k === 'sql_slow' || k === 'sql_plan' || k === 'redis' || k === 'session' || k === 'compile') ? 'flag-slow'
@@ -665,8 +669,9 @@ window.ZendTopReport = (function () {
           .map(([k, v]) => `<span>${esc(k)}: <b>${esc(v)}</b></span>`)
           .join('');
         const sqlHtml = d.sql ? `<div class="diag-sql">${esc(d.sql)}</div>` : '';
+        const planBad = d.plan && (d.plan.badge === 'SUBQ' || d.plan.badge === 'SCAN');
         const planHtml = (d.plan && d.plan.steps && d.plan.steps.length)
-          ? `<div class="diag-plan"><div class="diag-plan-head${d.plan.actionable ? (d.plan.badge === 'SUBQ' ? ' is-bad' : ' is-warn') : ' is-ok'}"><span>Query plan (${esc(d.plan.driver || 'sql')})</span><span>${esc(d.plan.headline || '')}</span></div><pre class="plan-tree">${esc(d.plan.steps.join('\n'))}</pre></div>`
+          ? `<div class="diag-plan"><div class="diag-plan-head${d.plan.actionable ? (planBad ? ' is-bad' : ' is-warn') : ' is-ok'}"><span>Query plan (${esc(d.plan.driver || 'sql')})</span><span>${esc(d.plan.headline || '')}</span></div><pre class="plan-tree">${esc(d.plan.steps.join('\n'))}</pre></div>`
           : '';
         const pathHtml = (d.callPath && d.callPath.length)
           ? `<span>${d.callPath.slice(-4).map(esc).join(' &rsaquo; ')}</span>`
@@ -679,8 +684,9 @@ window.ZendTopReport = (function () {
           jumpBtns.push(`<button type="button" class="diag-jump-btn" data-di="${idx}" data-target="self">Show in flamegraph</button>`);
         }
         const jumpHtml = jumpBtns.length ? `<span class="diag-actions">${jumpBtns.join('')}</span>` : '';
-        return `<article class="diag-card">`
-          + `<div class="diag-head"><div class="diag-left"><span class="flag ${badgeCls(d.kind, d.badge)}">${esc(d.badge)}</span><span class="diag-title">${esc(d.title)}</span></div><span class="diag-impact">${esc(d.impact)}</span></div>`
+        const bCls = badgeCls(d.kind, d.badge);
+        return `<article class="diag-card${bCls === 'flag-n1' ? ' is-bad' : ''}">`
+          + `<div class="diag-head"><div class="diag-left"><span class="flag ${bCls}">${esc(d.badge)}</span><span class="diag-title">${esc(d.title)}</span></div><span class="diag-impact">${esc(d.impact)}</span></div>`
           + `<div class="diag-advice">${esc(d.advice)}</div>`
           + `<div class="diag-meta">${metricsHtml}</div>`
           + sqlHtml
@@ -712,7 +718,7 @@ window.ZendTopReport = (function () {
         const rows = sql.map((g, idx) => {
           const planBadge = g.plan && g.plan.badge ? g.plan.badge : 'PLAN';
           const label = (g.severity === 'n+1' && g.identical) ? 'DUP' : (g.severity === 'plan' ? planBadge : g.severity.toUpperCase());
-          const cls = (g.severity === 'n+1' || (g.severity === 'plan' && planBadge === 'SUBQ')) ? 'flag-n1'
+          const cls = (g.severity === 'n+1' || (g.severity === 'plan' && (planBadge === 'SUBQ' || planBadge === 'SCAN'))) ? 'flag-n1'
             : (g.severity === 'slow' || g.severity === 'plan') ? 'flag-slow'
             : g.severity === 'dup' ? 'flag-dup'
             : 'flag-ok';
@@ -721,7 +727,7 @@ window.ZendTopReport = (function () {
           let planHtml = '';
           if (g.plan) {
             const pCls = g.plan.actionable
-              ? (planBadge === 'SUBQ' ? 'is-bad' : 'is-warn')
+              ? ((planBadge === 'SUBQ' || planBadge === 'SCAN') ? 'is-bad' : 'is-warn')
               : ((g.plan.indexesUsed && g.plan.indexesUsed.length) ? 'is-ok' : 'is-neutral');
             const steps = (g.plan.steps && g.plan.steps.length) ? `<pre class="plan-tree">${esc(g.plan.steps.join('\n'))}</pre>` : '';
             planHtml = steps
@@ -839,7 +845,7 @@ window.ZendTopReport = (function () {
         if (classSort === 'calls') return (b.calls - a.calls) || (b.selfNs - a.selfNs);
         return (b.selfNs - a.selfNs) || (Math.abs(b.selfNet) - Math.abs(a.selfNet));
       });
-      const limit = showAllClasses ? sorted.length : Math.min(15, sorted.length);
+      const limit = Math.min(classLimit, sorted.length);
       const visible = sorted.slice(0, limit);
 
       const rowsHtml = visible.length ? visible.map(g => {
@@ -857,8 +863,13 @@ window.ZendTopReport = (function () {
           + `</details>`;
       }).join('') : `<div class="class-empty">No application classes or functions in this capture.</div>`;
 
-      const moreBtn = sorted.length > limit
-        ? `<div class="class-more"><button type="button" class="btn-classes-more">Show all ${sorted.length} groups</button></div>`
+      const remaining = sorted.length - limit;
+      const moreStep = Math.min(100, remaining);
+      const moreBtn = remaining > 0
+        ? `<div class="class-more" style="display:flex;gap:8px;flex-wrap:wrap">`
+          + (remaining > moreStep ? `<button type="button" class="btn-classes-step">Show ${moreStep} more (${remaining} left)</button>` : '')
+          + `<button type="button" class="btn-classes-more">Show all ${sorted.length} groups</button>`
+          + `</div>`
         : '';
 
       const titleCount = appOnlyClasses ? `${sorted.length} app of ${classes.length}` : `${sorted.length}`;
@@ -907,12 +918,20 @@ window.ZendTopReport = (function () {
           classesEl.querySelector('.cls-sort.active').focus({ preventScroll: true });
         });
       });
+      const stepBtn = classesEl.querySelector('.btn-classes-step');
+      if (stepBtn) {
+        stepBtn.addEventListener('click', () => {
+          classLimit = Math.min(sorted.length, limit + 100);
+          renderClasses();
+          classesEl.querySelectorAll('summary')[limit]?.focus({ preventScroll: true });
+        });
+      }
       const more = classesEl.querySelector('.btn-classes-more');
       if (more) {
         more.addEventListener('click', () => {
-          showAllClasses = true;
+          classLimit = sorted.length;
           renderClasses();
-          classesEl.querySelectorAll('summary')[limit]?.focus();
+          classesEl.querySelectorAll('summary')[limit]?.focus({ preventScroll: true });
         });
       }
     }
@@ -952,15 +971,34 @@ window.ZendTopReport = (function () {
     searchInput.addEventListener('input', e => {
       query = e.target.value;
       matchIndex = 0;
-      renderChart();
+      if (searchTimer) clearTimeout(searchTimer);
+      if (!query.trim()) {
+        renderChart();
+        return;
+      }
+      searchTimer = setTimeout(() => {
+        searchTimer = null;
+        renderChart();
+      }, nodes.length > 500 ? 80 : 0);
     });
     searchInput.addEventListener('keydown', e => {
-      if (e.key === 'Enter' && matches.length) {
-        e.preventDefault();
-        const step = e.shiftKey ? -1 : selectedNodeId === matches[matchIndex]?.id ? 1 : 0;
-        jumpToMatch(matchIndex + step, false);
+      if (e.key === 'Enter') {
+        if (searchTimer) {
+          clearTimeout(searchTimer);
+          searchTimer = null;
+          computeMatches();
+        }
+        if (matches.length) {
+          e.preventDefault();
+          const step = e.shiftKey ? -1 : selectedNodeId === matches[matchIndex]?.id ? 1 : 0;
+          jumpToMatch(matchIndex + step, false);
+        }
       } else if (e.key === 'Escape' && query) {
         e.preventDefault();
+        if (searchTimer) {
+          clearTimeout(searchTimer);
+          searchTimer = null;
+        }
         searchInput.value = '';
         query = '';
         matchIndex = -1;
@@ -1023,7 +1061,10 @@ window.ZendTopReport = (function () {
 
     return {
       rerender: () => renderChart(),
-      destroy: () => window.removeEventListener('resize', onResize),
+      destroy: () => {
+        if (searchTimer) clearTimeout(searchTimer);
+        window.removeEventListener('resize', onResize);
+      },
       selectTabByIndex: idx => {
         const btn = tabButtons[idx];
         if (btn) setActiveTab(btn.dataset.tab, false);

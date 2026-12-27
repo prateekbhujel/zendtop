@@ -594,6 +594,7 @@ class Application
         $webUi = null;
         $stopped = false;
         $signalsInstalled = false;
+        $winCtrlHandler = null;
         if (\function_exists('pcntl_signal') && \function_exists('pcntl_async_signals')) {
             pcntl_async_signals(true);
             $onSignal = static function () use (&$stopped): void {
@@ -602,12 +603,17 @@ class Application
             pcntl_signal(\SIGINT, $onSignal);
             pcntl_signal(\SIGTERM, $onSignal);
             $signalsInstalled = true;
+        } elseif ('Windows' === \PHP_OS_FAMILY && \function_exists('sapi_windows_set_ctrl_handler')) {
+            $winCtrlHandler = static function () use (&$stopped): void {
+                $stopped = true;
+            };
+            @sapi_windows_set_ctrl_handler($winCtrlHandler, true);
         }
 
         try {
             // A socket probe can succeed against a different server already on this port.
             $bound = false;
-            $deadline = microtime(true) + 1.5;
+            $deadline = microtime(true) + 3.0;
             while (!$stopped && microtime(true) < $deadline) {
                 $status = proc_get_status($proc);
                 if (!$status['running']) {
@@ -706,6 +712,9 @@ class Application
             if ($signalsInstalled) {
                 pcntl_signal(\SIGINT, \SIG_DFL);
                 pcntl_signal(\SIGTERM, \SIG_DFL);
+            }
+            if (null !== $winCtrlHandler && \function_exists('sapi_windows_set_ctrl_handler')) {
+                @sapi_windows_set_ctrl_handler($winCtrlHandler, false);
             }
             if (null !== $webUi) {
                 $webUi->stop();
@@ -857,16 +866,22 @@ class Application
 
         $stopped = false;
         $signalsInstalled = false;
-        if ($webEnabled && (!stream_isatty(\STDOUT) || !stream_isatty(\STDIN))
-            && \function_exists('pcntl_signal') && \function_exists('pcntl_async_signals')
-        ) {
-            pcntl_async_signals(true);
-            $onSignal = static function () use (&$stopped): void {
-                $stopped = true;
-            };
-            pcntl_signal(\SIGINT, $onSignal);
-            pcntl_signal(\SIGTERM, $onSignal);
-            $signalsInstalled = true;
+        $winCtrlHandler = null;
+        if ($webEnabled && (!stream_isatty(\STDOUT) || !stream_isatty(\STDIN))) {
+            if (\function_exists('pcntl_signal') && \function_exists('pcntl_async_signals')) {
+                pcntl_async_signals(true);
+                $onSignal = static function () use (&$stopped): void {
+                    $stopped = true;
+                };
+                pcntl_signal(\SIGINT, $onSignal);
+                pcntl_signal(\SIGTERM, $onSignal);
+                $signalsInstalled = true;
+            } elseif ('Windows' === \PHP_OS_FAMILY && \function_exists('sapi_windows_set_ctrl_handler')) {
+                $winCtrlHandler = static function () use (&$stopped): void {
+                    $stopped = true;
+                };
+                @sapi_windows_set_ctrl_handler($winCtrlHandler, true);
+            }
         }
 
         try {
@@ -933,6 +948,9 @@ class Application
             if ($signalsInstalled) {
                 pcntl_signal(\SIGINT, \SIG_DFL);
                 pcntl_signal(\SIGTERM, \SIG_DFL);
+            }
+            if (null !== $winCtrlHandler && \function_exists('sapi_windows_set_ctrl_handler')) {
+                @sapi_windows_set_ctrl_handler($winCtrlHandler, false);
             }
             if (null !== $webUi) {
                 $webUi->stop();

@@ -98,9 +98,14 @@
       const lbl = (r.httpLoops > 0 || r.redisLoops > 0) ? `${loops} loop${loops === 1 ? '' : 's'}` : `${loops} N+1`;
       badges.push(`<span class="flag flag-n1">${lbl}</span>`);
     }
+    if (r.isHttp && r.status >= 500) badges.push(`<span class="flag flag-n1">HTTP ${r.status}</span>`);
     if (r.txHttpCount > 0) badges.push(`<span class="flag flag-n1">TX(${r.txHttpCount})</span>`);
-    if (r.sqlPlanIssues > 0) badges.push(`<span class="flag flag-slow">${r.sqlPlanIssues} plan${r.sqlPlanIssues === 1 ? '' : 's'}</span>`);
+    if (r.sqlPlanIssues > 0) {
+      const planCls = (r.sqlFullScans || 0) > 0 ? 'flag-n1' : 'flag-slow';
+      badges.push(`<span class="flag ${planCls}">${r.sqlPlanIssues} plan${r.sqlPlanIssues === 1 ? '' : 's'}</span>`);
+    }
     if (badges.length) return badges.join(' ');
+    if (r.isHttp && r.status >= 400) return `<span class="flag flag-slow">HTTP ${r.status}</span>`;
     if (r.hasSessionFinding) return `<span class="flag flag-slow">SESS</span>`;
     if (r.gcNs >= 5000000) return `<span class="flag flag-dup">GC</span>`;
     if (r.totalHttp > 0) return `<span class="flag flag-http">HTTP(${r.totalHttp})</span>`;
@@ -165,25 +170,32 @@
       return;
     }
     const b = state.pinned.baseline;
-    const html =
-      `<div class="pin-info">`
-      + `<span class="pin-label">Baseline</span>`
-      + `<span class="pin-title">${esc(b.display)}</span>`
-      + `<span class="pin-meta">${b.app ? `[${esc(b.app)}] &middot; ` : ''}${fmtNs(b.wallNs)} &middot; ${b.totalSql} SQL &middot; ${fmtB(b.peakMemBytes)}</span>`
-      + `</div>`
-      + `<div class="pin-actions">`
-      + `<button type="button" class="pin-view-btn">View baseline</button>`
-      + `<button type="button" class="pin-clear-btn">Clear</button>`
-      + `</div>`;
+    const viewingPin = state.view === 'detail' && state.viewMode === 'pinned';
     for (const el of strips) {
+      const isDetailStrip = el === pinStripDetailEl;
+      const viewBtnHtml = (isDetailStrip && viewingPin)
+        ? `<button type="button" class="pin-view-btn" disabled>Viewing baseline</button>`
+        : `<button type="button" class="pin-view-btn">View baseline</button>`;
       el.hidden = false;
-      el.innerHTML = html;
+      el.innerHTML =
+        `<div class="pin-info">`
+        + `<span class="pin-label">Baseline</span>`
+        + `<span class="pin-title">${esc(b.display)}</span>`
+        + `<span class="pin-meta">${b.app ? `[${esc(b.app)}] &middot; ` : ''}${fmtNs(b.wallNs)} &middot; ${b.totalSql} SQL &middot; ${fmtB(b.peakMemBytes)}</span>`
+        + `</div>`
+        + `<div class="pin-actions">`
+        + viewBtnHtml
+        + `<button type="button" class="pin-clear-btn">Clear</button>`
+        + `</div>`;
       if (highlight) {
         el.classList.remove('is-updated');
         void el.offsetWidth;
         el.classList.add('is-updated');
       }
-      el.querySelector('.pin-view-btn').addEventListener('click', () => loadPinnedDetail());
+      const viewBtn = el.querySelector('.pin-view-btn');
+      if (viewBtn && !viewBtn.disabled) {
+        viewBtn.addEventListener('click', () => loadPinnedDetail());
+      }
       el.querySelector('.pin-clear-btn').addEventListener('click', () => clearPin());
     }
     updateDetailButtons();
@@ -196,11 +208,17 @@
       return;
     }
     reqSwitcherEl.hidden = false;
+    const viewingPin = state.viewMode === 'pinned' && Boolean(state.pinned);
+    const trunc = s => s.length > 38 ? s.slice(0, 37) + '…' : s;
     reqSwitcherEl.innerHTML = state.requests.map(r => {
-      const label = `${r.isHttp && r.status ? r.status + ' ' : ''}${r.duplicateSecond ? '#' + r.seq + ' ' : ''}${r.display} (${fmtNs(r.wallNs)})`;
-      return `<option value="${esc(r.id)}" ${r.id === state.selectedId ? 'selected' : ''}>${esc(label)}</option>`;
+      const label = `${r.isHttp && r.status ? r.status + ' ' : ''}${r.duplicateSecond ? '#' + r.seq + ' ' : ''}${trunc(r.display)} (${fmtNs(r.wallNs)})`;
+      const isSelected = !viewingPin && r.id === state.selectedId;
+      return `<option value="${esc(r.id)}" ${isSelected ? 'selected' : ''}>${esc(label)}</option>`;
     }).join('');
-    if (state.selectedId && !state.requests.some(r => r.id === state.selectedId)) {
+    if (viewingPin) {
+      const b = state.pinned.baseline;
+      reqSwitcherEl.insertAdjacentHTML('afterbegin', `<option value="" selected>Baseline: ${esc(trunc(b.display))} (${fmtNs(b.wallNs)})</option>`);
+    } else if (state.selectedId && !state.requests.some(r => r.id === state.selectedId)) {
       reqSwitcherEl.insertAdjacentHTML('afterbegin', `<option value="" selected>Snapshot (removed from list)</option>`);
     }
   }
@@ -575,7 +593,7 @@
   btnPoll.addEventListener('click', () => {
     state.polling = !state.polling;
     btnPoll.textContent = state.polling ? 'Pause' : 'Resume';
-    btnPoll.setAttribute('aria-pressed', state.polling ? 'true' : 'false');
+    btnPoll.setAttribute('aria-pressed', state.polling ? 'false' : 'true');
     ++state.pollSeq;
     state.fetching = false;
     showConnection(true);

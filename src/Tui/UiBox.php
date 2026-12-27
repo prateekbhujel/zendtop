@@ -11,9 +11,9 @@ final class UiBox
     /**
      * Full-width hairline horizontal divider (`─`).
      *
-     * @param array{0: int, 1: int, 2: int} $bg
+     * @param array{0: int, 1: int, 2: int}|null $bg
      */
-    public static function rule(int $width, array $bg = Theme::BG): string
+    public static function rule(int $width, ?array $bg = Theme::BG): string
     {
         return Ansi::style(Theme::BORDER, $bg).str_repeat('─', max(1, $width)).Ansi::RESET;
     }
@@ -21,16 +21,16 @@ final class UiBox
     /**
      * Frameless section header: `TITLE ───────────────────────── right`
      *
-     * @param array{0: int, 1: int, 2: int} $titleRgb
-     * @param array{0: int, 1: int, 2: int} $bg
+     * @param array{0: int, 1: int, 2: int}|null $titleRgb
+     * @param array{0: int, 1: int, 2: int}|null $bg
      */
     public static function sectionHeader(
         string $title,
         int $width,
         ?string $right = null,
-        array $titleRgb = Theme::MUTED,
+        ?array $titleRgb = Theme::MUTED,
         ?string $rightAnsi = null,
-        array $bg = Theme::BG,
+        ?array $bg = Theme::BG,
     ): string {
         $width = max(8, $width);
         $rule = Ansi::style(Theme::BORDER, $bg);
