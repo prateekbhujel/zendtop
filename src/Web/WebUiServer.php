@@ -91,6 +91,7 @@ final class WebUiServer
         }
 
         $signalsInstalled = false;
+        $winCtrlHandler = null;
         if (\function_exists('pcntl_signal') && \function_exists('pcntl_async_signals')) {
             pcntl_async_signals(true);
             $onSig = function (): void {
@@ -99,6 +100,11 @@ final class WebUiServer
             pcntl_signal(\SIGINT, $onSig);
             pcntl_signal(\SIGTERM, $onSig);
             $signalsInstalled = true;
+        } elseif ('Windows' === \PHP_OS_FAMILY && \function_exists('sapi_windows_set_ctrl_handler')) {
+            $winCtrlHandler = function (): void {
+                $this->stopped = true;
+            };
+            @sapi_windows_set_ctrl_handler($winCtrlHandler, true);
         }
 
         $stdinWatch = null;
@@ -151,6 +157,9 @@ final class WebUiServer
             if ($signalsInstalled) {
                 pcntl_signal(\SIGINT, \SIG_DFL);
                 pcntl_signal(\SIGTERM, \SIG_DFL);
+            }
+            if (null !== $winCtrlHandler && \function_exists('sapi_windows_set_ctrl_handler')) {
+                @sapi_windows_set_ctrl_handler($winCtrlHandler, false);
             }
             $this->close();
         }
@@ -440,7 +449,8 @@ final class WebUiServer
             if ('HEAD' === $m[1]) {
                 $response['body'] = '';
             }
-            $this->writeResponse($client, $response);
+            $acceptsGzip = str_contains(strtolower($headers['accept-encoding'] ?? ''), 'gzip');
+            $this->writeResponse($client, $response, $acceptsGzip && 'HEAD' !== $m[1]);
         } catch (\Throwable) {
             $drainBeforeClose = true;
             $this->writeResponse($client, $this->jsonError(500, 'Internal Server Error', 'Internal error.'));
@@ -471,10 +481,19 @@ final class WebUiServer
      * @param resource $client
      * @param array{status: int, reason: string, contentType: string, body: string, allow?: string, nonce?: string} $res
      */
-    private function writeResponse(mixed $client, array $res): void
+    private function writeResponse(mixed $client, array $res, bool $allowGzip = false): void
     {
         $scripts = isset($res['nonce']) ? "'nonce-{$res['nonce']}'" : "'none'";
-        $len = \strlen($res['body']);
+        $body = $res['body'];
+        $compressed = false;
+        if ($allowGzip && \strlen($body) >= 4096 && \function_exists('gzencode')) {
+            $gz = @gzencode($body, 1);
+            if (\is_string($gz) && \strlen($gz) < \strlen($body)) {
+                $body = $gz;
+                $compressed = true;
+            }
+        }
+        $len = \strlen($body);
         $headers = [
             "HTTP/1.1 {$res['status']} {$res['reason']}",
             "Content-Type: {$res['contentType']}",
@@ -486,10 +505,14 @@ final class WebUiServer
             'Cache-Control: no-store',
             'Connection: close',
         ];
+        if ($compressed) {
+            $headers[] = 'Content-Encoding: gzip';
+            $headers[] = 'Vary: Accept-Encoding';
+        }
         if (isset($res['allow'])) {
             $headers[] = 'Allow: '.$res['allow'];
         }
-        $payload = implode("\r\n", $headers)."\r\n\r\n".$res['body'];
+        $payload = implode("\r\n", $headers)."\r\n\r\n".$body;
         $total = \strlen($payload);
         $written = 0;
         while ($written < $total) {

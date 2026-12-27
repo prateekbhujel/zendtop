@@ -664,7 +664,8 @@ final class WebUiTest extends TestCase
 
     public function testServeWithWebFlagServesOrdersSeparateFromViewerAndShutsDownCleanly(): void
     {
-        if ('Windows' === \PHP_OS_FAMILY || !\function_exists('pcntl_signal') || !\function_exists('posix_kill')) {
+        $isWindows = 'Windows' === \PHP_OS_FAMILY;
+        if (!$isWindows && (!\function_exists('pcntl_signal') || !\function_exists('posix_kill'))) {
             $this->markTestSkipped('POSIX SIGTERM shutdown check');
         }
 
@@ -683,7 +684,7 @@ final class WebUiTest extends TestCase
         $stderr = $this->tmpDir().'/serve-web.stderr';
         $proc = proc_open(
             [PHP_BINARY, self::binPath(), 'serve', '--port='.$appPort, '--web='.$webPort, self::rootDir().'/examples/demo_web.php'],
-            [0 => ['file', '/dev/null', 'r'], 1 => ['file', $stdout, 'w'], 2 => ['file', $stderr, 'w']],
+            [0 => ['file', self::nullDevice(), 'r'], 1 => ['file', $stdout, 'w'], 2 => ['file', $stderr, 'w']],
             $pipes,
             self::rootDir(),
             array_merge(getenv(), ['ZENDTOP_NO_BROWSER' => '1']),
@@ -692,7 +693,7 @@ final class WebUiTest extends TestCase
 
         $watchDir = null;
         try {
-            $deadline = microtime(true) + 5.0;
+            $deadline = microtime(true) + ($isWindows ? 10.0 : 5.0);
             $ready = false;
             while (microtime(true) < $deadline) {
                 $outStr = is_file($stdout) ? (string) file_get_contents($stdout) : '';
@@ -715,7 +716,7 @@ final class WebUiTest extends TestCase
 
             // Poll web UI /api/requests until both captures appear.
             $requests = [];
-            $pollDeadline = microtime(true) + 3.0;
+            $pollDeadline = microtime(true) + ($isWindows ? 6.0 : 3.0);
             while (microtime(true) < $pollDeadline) {
                 $raw = @file_get_contents("http://127.0.0.1:{$webPort}/api/requests");
                 if (\is_string($raw)) {
@@ -754,32 +755,50 @@ final class WebUiTest extends TestCase
             $this->assertSame(607, $cmpResp['report']['diff']['beforeSql']);
             $this->assertSame(9, $cmpResp['report']['diff']['afterSql']);
         } finally {
-            $st = proc_get_status($proc);
-            if (!empty($st['pid'])) {
-                posix_kill((int) $st['pid'], \SIGTERM);
+            if ($isWindows) {
+                self::terminateProcess($proc);
+            } else {
+                $st = proc_get_status($proc);
+                if (!empty($st['pid'])) {
+                    posix_kill((int) $st['pid'], \SIGTERM);
+                }
+                $exitDeadline = microtime(true) + 3.0;
+                while (microtime(true) < $exitDeadline && proc_get_status($proc)['running']) {
+                    usleep(50_000);
+                }
+                @proc_close($proc);
             }
-            $exitDeadline = microtime(true) + 3.0;
-            while (microtime(true) < $exitDeadline && proc_get_status($proc)['running']) {
-                usleep(50_000);
-            }
-            @proc_close($proc);
         }
 
-        // Verify temp dir removed and BOTH app and web UI ports are completely released.
+        // Verify temp dir removed on graceful POSIX SIGTERM (on Windows taskkill /F skips finally, so clean up).
         if (null !== $watchDir) {
             clearstatcache(true, $watchDir);
-            $this->assertDirectoryDoesNotExist($watchDir);
+            if ($isWindows) {
+                self::removeDir($watchDir);
+            } else {
+                $this->assertDirectoryDoesNotExist($watchDir);
+            }
         }
         foreach ([$appPort, $webPort] as $p) {
-            $rebind = @stream_socket_server("tcp://127.0.0.1:{$p}", $e1, $e2);
-            $this->assertTrue(\is_resource($rebind), "Port {$p} still occupied after SIGTERM: {$e2}");
+            $rebind = false;
+            $bindErr = '';
+            $rebindDeadline = microtime(true) + ($isWindows ? 2.0 : 0.5);
+            while (microtime(true) < $rebindDeadline) {
+                $rebind = @stream_socket_server("tcp://127.0.0.1:{$p}", $e1, $bindErr);
+                if (\is_resource($rebind)) {
+                    break;
+                }
+                usleep(50_000);
+            }
+            $this->assertTrue(\is_resource($rebind), "Port {$p} still occupied after shutdown: {$bindErr}");
             fclose($rebind);
         }
     }
 
     public function testWatchWithWebFlagFiltersAppsAndReleasesPortOnSigterm(): void
     {
-        if ('Windows' === \PHP_OS_FAMILY || !\function_exists('pcntl_signal') || !\function_exists('posix_kill')) {
+        $isWindows = 'Windows' === \PHP_OS_FAMILY;
+        if (!$isWindows && (!\function_exists('pcntl_signal') || !\function_exists('posix_kill'))) {
             $this->markTestSkipped('POSIX SIGTERM shutdown check');
         }
 
@@ -801,7 +820,7 @@ final class WebUiTest extends TestCase
         $stderr = $this->tmpDir().'/watch-web.stderr';
         $proc = proc_open(
             [PHP_BINARY, self::binPath(), 'watch', '--web='.$webPort, "api={$apiDir}", "billing={$billDir}"],
-            [0 => ['file', '/dev/null', 'r'], 1 => ['file', $stdout, 'w'], 2 => ['file', $stderr, 'w']],
+            [0 => ['file', self::nullDevice(), 'r'], 1 => ['file', $stdout, 'w'], 2 => ['file', $stderr, 'w']],
             $pipes,
             self::rootDir(),
             array_merge(getenv(), ['ZENDTOP_NO_BROWSER' => '1']),
@@ -809,7 +828,7 @@ final class WebUiTest extends TestCase
         $this->assertTrue(\is_resource($proc));
 
         try {
-            $deadline = microtime(true) + 4.0;
+            $deadline = microtime(true) + ($isWindows ? 10.0 : 4.0);
             $ready = false;
             while (microtime(true) < $deadline) {
                 $outStr = is_file($stdout) ? (string) file_get_contents($stdout) : '';
@@ -828,19 +847,32 @@ final class WebUiTest extends TestCase
             $this->assertSame('api', $onlyApi['requests'][0]['app']);
             $this->assertSame('api.php', $onlyApi['requests'][0]['display']);
         } finally {
-            $st = proc_get_status($proc);
-            if (!empty($st['pid'])) {
-                posix_kill((int) $st['pid'], \SIGTERM);
+            if ($isWindows) {
+                self::terminateProcess($proc);
+            } else {
+                $st = proc_get_status($proc);
+                if (!empty($st['pid'])) {
+                    posix_kill((int) $st['pid'], \SIGTERM);
+                }
+                $exitDeadline = microtime(true) + 3.0;
+                while (microtime(true) < $exitDeadline && proc_get_status($proc)['running']) {
+                    usleep(50_000);
+                }
+                @proc_close($proc);
             }
-            $exitDeadline = microtime(true) + 3.0;
-            while (microtime(true) < $exitDeadline && proc_get_status($proc)['running']) {
-                usleep(50_000);
-            }
-            @proc_close($proc);
         }
 
-        $rebind = @stream_socket_server("tcp://127.0.0.1:{$webPort}", $e1, $e2);
-        $this->assertTrue(\is_resource($rebind), "Watch web port {$webPort} still occupied after SIGTERM: {$e2}");
+        $rebind = false;
+        $bindErr = '';
+        $rebindDeadline = microtime(true) + ($isWindows ? 2.0 : 0.5);
+        while (microtime(true) < $rebindDeadline) {
+            $rebind = @stream_socket_server("tcp://127.0.0.1:{$webPort}", $e1, $bindErr);
+            if (\is_resource($rebind)) {
+                break;
+            }
+            usleep(50_000);
+        }
+        $this->assertTrue(\is_resource($rebind), "Watch web port {$webPort} still occupied after shutdown: {$bindErr}");
         fclose($rebind);
     }
 
@@ -1064,5 +1096,59 @@ PHP);
         $this->assertStringContainsString('scripts/build-ext.sh', $inst);
         $this->assertStringContainsString('llms.txt', $inst);
         $this->assertStringContainsString('skills', $inst);
+    }
+
+    public function testObsidianThemeGzipCompressionAndStressTestContracts(): void
+    {
+        $dir = $this->tmpDir().'/obsidian-gzip';
+        mkdir($dir, 0700, true);
+
+        $funcs = [];
+        $nodes = [];
+        for ($i = 0; $i < 120; $i++) {
+            $funcs[] = ['id' => $i, 'name' => "App\\Service\\Handler{$i}::run", 'file' => "/app/Handler{$i}.php", 'line' => 12, 'calls' => 2, 'self_ns' => 50_000, 'incl_ns' => 100_000];
+            $nodes[] = ['id' => $i, 'parent' => $i === 0 ? -1 : 0, 'func' => $i, 'calls' => 2, 'self_ns' => 50_000, 'incl_ns' => 100_000];
+        }
+        file_put_contents($dir.'/large.ztp', json_encode([
+            'version' => 1,
+            'meta' => ['script' => 'index.php', 'http_method' => 'GET', 'http_uri' => '/orders', 'http_status' => 200, 'wall_ns' => 15_000_000, 'peak_mem_bytes' => 2_000_000, 'total_sql' => 1, 'total_sql_ns' => 2_000_000],
+            'funcs' => $funcs,
+            'nodes' => $nodes,
+            'sql_plans' => [['driver' => 'sqlite', 'steps' => [['id' => 1, 'parent' => 0, 'detail' => 'SCAN orders']]]],
+            'sql' => [['sql' => 'SELECT id FROM orders WHERE title LIKE ?', 'driver' => 'sqlite', 'ns' => 2_000_000, 'caller' => 'App\\Service\\Handler0::run', 'file' => '/app/Handler0.php', 'line' => 18, 'node' => 0, 'plan' => 0]],
+        ], \JSON_THROW_ON_ERROR));
+
+        $store = new CaptureStore($dir);
+        $list = $store->listRequests();
+        $this->assertSame(1, $list['requests'][0]['sqlFullScans']);
+
+        $proc = WebUiProcess::start(self::rootDir(), $dir, 'watch', 'obsidian-test', null, 0, false);
+        try {
+            $port = $proc->port();
+            $reqCtx = stream_context_create(['http' => ['timeout' => 3]]);
+            $html = (string) file_get_contents("http://127.0.0.1:{$port}/", false, $reqCtx);
+
+            // Obsidian dark + light theme tokens and UI interaction contracts.
+            foreach (['--bg:#0a0a0d', '--panel:#111116', '--accent:#e0243c', '--bg:#fbfaf9', '--accent:#c41a31', 'aria-pressed="false">Pause', 'Viewing baseline', 'Show ${moreStep} more', 'HTTP ${r.status}'] as $token) {
+                $this->assertStringContainsString($token, $html);
+            }
+
+            if (\function_exists('gzdecode')) {
+                $reqs = json_decode((string) file_get_contents("http://127.0.0.1:{$port}/api/requests", false, $reqCtx), true, 512, \JSON_THROW_ON_ERROR);
+                $id = $reqs['requests'][0]['id'];
+                $gzCtx = stream_context_create(['http' => ['header' => "Accept-Encoding: gzip\r\n", 'timeout' => 3]]);
+                $gzBody = (string) file_get_contents("http://127.0.0.1:{$port}/api/capture/{$id}", false, $gzCtx);
+                $hdrs = implode("\n", $http_response_header ?? []);
+                $this->assertStringContainsString('Content-Encoding: gzip', $hdrs);
+                $this->assertStringContainsString('Vary: Accept-Encoding', $hdrs);
+                $decoded = gzdecode($gzBody);
+                $this->assertTrue(\is_string($decoded));
+                $this->assertLessThan(\strlen($decoded), \strlen($gzBody));
+                $parsed = json_decode($decoded, true, 512, \JSON_THROW_ON_ERROR);
+                $this->assertCount(120, $parsed['report']['nodes']);
+            }
+        } finally {
+            $proc->stop();
+        }
     }
 }

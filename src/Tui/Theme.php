@@ -6,47 +6,60 @@ namespace ZendTop\Tui;
 
 final class Theme
 {
-    /** @var array{0: int, 1: int, 2: int} */
-    public const BG = [19, 19, 21];
-    /** @var array{0: int, 1: int, 2: int} */
-    public const SURFACE = [24, 24, 27];
-    /** @var array{0: int, 1: int, 2: int} */
-    public const BAR_BG = [28, 28, 31];
-    /** @var array{0: int, 1: int, 2: int} */
-    public const SELECT_BG = [43, 42, 47];
-    /** @var array{0: int, 1: int, 2: int} */
-    public const BORDER = [62, 62, 68];
-    /** @var array{0: int, 1: int, 2: int} */
-    public const BORDER_ACTIVE = [110, 108, 114];
+    /** Default terminal background (respects dark, light, and transparent themes). */
+    public const BG = null;
+    public const SURFACE = null;
+    public const BAR_BG = null;
+    public const SELECT_BG = null;
 
-    /** @var array{0: int, 1: int, 2: int} */
-    public const TEXT = [224, 222, 216];
-    /** @var array{0: int, 1: int, 2: int} */
-    public const TEXT_BRIGHT = [244, 242, 236];
-    /** @var array{0: int, 1: int, 2: int} */
-    public const MUTED = [148, 146, 140];
-    /** @var array{0: int, 1: int, 2: int} */
-    public const SUBTLE = [104, 103, 108];
+    /** Default terminal foreground (normal and bold emphasis) for dark + light readability. */
+    public const TEXT = null;
+    /** @var array{0: int, 1: int, 2: int} Sentinel rendered as bold default terminal foreground (\e[1;39m). */
+    public const TEXT_BRIGHT = [-1, -1, -1];
 
-    /** @var array{0: int, 1: int, 2: int} */
-    public const BRAND = [224, 142, 74];
-    /** @var array{0: int, 1: int, 2: int} */
-    public const ACCENT = [224, 142, 74];
-    /** @var array{0: int, 1: int, 2: int} */
-    public const TEAL = [96, 174, 168];
-    /** @var array{0: int, 1: int, 2: int} */
-    public const HTTP = [116, 164, 202];
-    /** @var array{0: int, 1: int, 2: int} */
-    public const AMBER = [214, 170, 86];
-    /** @var array{0: int, 1: int, 2: int} */
-    public const PURPLE = [174, 136, 200];
-    /** @var array{0: int, 1: int, 2: int} */
-    public const GREEN = [116, 184, 132];
-    /** @var array{0: int, 1: int, 2: int} */
-    public const RED = [222, 98, 92];
+    /** @var array{0: int, 1: int, 2: int} Text painted inside colored flamegraph bars. */
+    public const BAR_TEXT = [245, 243, 248];
+    /** @var array{0: int, 1: int, 2: int} Text painted inside dimmed vendor flamegraph bars. */
+    public const BAR_VENDOR_TEXT = [210, 208, 218];
+    /** @var array{0: int, 1: int, 2: int} High-contrast white text on crimson/teal bar fills. */
+    public const BAR_ALERT_TEXT = [255, 255, 255];
 
+    /** @var array{0: int, 1: int, 2: int} Balanced neutral hairlines and secondary text (dark + light). */
+    public const BORDER = [104, 102, 116];
     /** @var array{0: int, 1: int, 2: int} */
-    public const HOT_LINE_BG = [54, 30, 30];
+    public const BORDER_ACTIVE = [120, 118, 132];
     /** @var array{0: int, 1: int, 2: int} */
-    public const HOT_LINE_AMBER_BG = [48, 39, 26];
+    public const MUTED = [120, 118, 132];
+    /** @var array{0: int, 1: int, 2: int} */
+    public const SUBTLE = [112, 110, 124];
+
+    /** @var array{0: int, 1: int, 2: int} Crimson (#e0243c): alerts ([SUBQ], [SCAN], [N+1]), brand top, active focus. */
+    public const CRIMSON = [224, 36, 60];
+    /** @var array{0: int, 1: int, 2: int} */
+    public const RED = [224, 36, 60];
+
+    /** @var array{0: int, 1: int, 2: int} Warm ember accent for primary non-alert highlights and app bars. */
+    public const BRAND = [198, 92, 36];
+    /** @var array{0: int, 1: int, 2: int} */
+    public const ACCENT = [198, 92, 36];
+    /** @var array{0: int, 1: int, 2: int} */
+    public const TEAL = [28, 138, 132];
+    /** @var array{0: int, 1: int, 2: int} */
+    public const HTTP = [54, 126, 194];
+    /** @var array{0: int, 1: int, 2: int} */
+    public const AMBER = [176, 118, 18];
+    /** @var array{0: int, 1: int, 2: int} */
+    public const PURPLE = [148, 96, 194];
+    /** @var array{0: int, 1: int, 2: int} */
+    public const GREEN = [36, 142, 78];
+
+    /** @var array{0: int, 1: int, 2: int} Balanced syntax highlight colors readable on dark and light backgrounds. */
+    public const SYN_STRING = [52, 138, 82];
+    /** @var array{0: int, 1: int, 2: int} */
+    public const SYN_VAR = [54, 126, 194];
+
+    /** @var array{0: int, 1: int, 2: int} Accent foreground used to mark hot source lines without dark box fills. */
+    public const HOT_LINE_BG = self::CRIMSON;
+    /** @var array{0: int, 1: int, 2: int} */
+    public const HOT_LINE_AMBER_BG = self::BRAND;
 }

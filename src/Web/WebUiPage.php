@@ -40,7 +40,7 @@ class WebUiPage
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='5' fill='%23141415'/%3E%3Crect x='4' y='5' width='7' height='3.5' rx='1' fill='%23eba365'/%3E%3Crect x='4' y='10.25' width='11.5' height='3.5' rx='1' fill='%23eba365'/%3E%3Crect x='4' y='15.5' width='16' height='3.5' rx='1' fill='%23eba365'/%3E%3C/svg%3E">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect x='2' y='2' width='60' height='60' rx='12' fill='%230d0e11' stroke='%23262830' stroke-width='2'/%3E%3Crect x='12' y='14' width='40' height='9' rx='2' fill='%23e0243c'/%3E%3Crect x='12' y='27' width='28' height='9' rx='2' fill='%23e05b38'/%3E%3Crect x='43' y='27' width='9' height='9' rx='2' fill='%232d3039'/%3E%3Crect x='12' y='40' width='18' height='9' rx='2' fill='%23d98236'/%3E%3Crect x='33' y='40' width='11' height='9' rx='2' fill='%232d3039'/%3E%3C/svg%3E">
 <title>{{TITLE}}</title>
 <style>
 {{SHARED_CSS}}
@@ -51,13 +51,13 @@ class WebUiPage
 <header class="shell-bar">
   <div class="shell-inner">
     <div class="shell-left">
-      <button id="btn-brand" type="button" class="brand-btn">zendtop {{MODE}}</button>
+      <button id="btn-brand" type="button" class="brand-btn"><span>zend<span class="brand-accent">top</span> {{MODE}}</span></button>
       <span id="live-pill" class="live-pill">&#9679; live</span>
       {{TARGET_SPAN}}
     </div>
     <div class="shell-right">
       {{APP_LINK}}
-      <button id="btn-poll" type="button" aria-pressed="true">Pause</button>
+      <button id="btn-poll" type="button" aria-pressed="false">Pause</button>
       <button id="btn-refresh" type="button">Refresh</button>
       <button id="btn-theme" type="button">Light / Dark</button>
     </div>

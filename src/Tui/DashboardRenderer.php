@@ -99,7 +99,7 @@ class DashboardRenderer
             if ($r === $mid) {
                 $t = Format::truncate($msg1, $cols);
                 $pad = max(0, intdiv($cols - Format::strLen($t), 2));
-                $text = str_repeat(' ', $pad).Ansi::style(Theme::BRAND, Theme::BG, true).$t;
+                $text = str_repeat(' ', $pad).Ansi::style(Theme::CRIMSON, Theme::BG, true).$t;
             } elseif ($r === $mid + 1) {
                 $t = Format::truncate($msg2, $cols);
                 $pad = max(0, intdiv($cols - Format::strLen($t), 2));
@@ -124,7 +124,8 @@ class DashboardRenderer
         $ioAlerts = $p->nPlusOneCount() + $p->httpNPlusOneCount() + $p->redisLoopCount() + $planOnly;
         $ioLabel = ($p->totalHttp > 0 || $p->totalRedis > 0) ? 'I/O' : 'SQL';
 
-        $left = Ansi::style(Theme::BRAND, $bg, true).' zendtop '
+        $left = ' '.Ansi::style(Theme::TEXT_BRIGHT, $bg, true).'zend'
+            .Ansi::style(Theme::CRIMSON, $bg, true).'top '
             .Ansi::style(Theme::BORDER, $bg).'│ ';
 
         $tabs = [
@@ -139,7 +140,7 @@ class DashboardRenderer
         foreach ($tabs as $id => [$num, $label, $badge]) {
             $active = ($state->tab === $id);
             if ($active) {
-                $left .= Ansi::style(Theme::BRAND, $bg, true).'▸ '
+                $left .= Ansi::style(Theme::CRIMSON, $bg, true).'▸ '
                     .Ansi::style(Theme::TEXT_BRIGHT, $bg, true).$num.' '.$label;
                 if (null !== $badge) {
                     $left .= ' '.Ansi::style(Theme::RED, $bg, true).'('.$badge.')';
@@ -156,7 +157,7 @@ class DashboardRenderer
         }
 
         $searchPart = '' !== $state->searchQuery
-            ? Ansi::style(Theme::BRAND, $bg, true).'/'.Format::truncate($state->searchQuery, 14).Ansi::style(Theme::MUTED, $bg).' · '
+            ? Ansi::style(Theme::CRIMSON, $bg, true).'/'.Format::truncate($state->searchQuery, 14).Ansi::style(Theme::MUTED, $bg).' · '
             : '';
 
         $script = $p->displayScript();
@@ -223,7 +224,8 @@ class DashboardRenderer
         }
         $planIssues = $p->sqlPlanIssueCount();
         if ($planIssues > 0) {
-            $items[] = Ansi::style(Theme::AMBER, Theme::BG, true).$planIssues.($planIssues === 1 ? ' plan' : ' plans');
+            $planRgb = $p->sqlFullScanCount() > 0 ? Theme::RED : Theme::AMBER;
+            $items[] = Ansi::style($planRgb, Theme::BG, true).$planIssues.($planIssues === 1 ? ' plan' : ' plans');
         }
         $items[] = Ansi::style(Theme::MUTED, Theme::BG).'peak '.Ansi::style(Theme::TEXT, Theme::BG).self::compactBytes($p->peakMemBytes);
         if ($p->cpuNs > 0) {
@@ -379,7 +381,7 @@ class DashboardRenderer
             foreach ($diagList as $idx => $d) {
                 $sel = ($idx === $state->overviewCursor);
                 $rowBg = $sel ? Theme::SELECT_BG : Theme::BG;
-                $gutter = $sel ? Ansi::style(Theme::BRAND, $rowBg, true).'▌' : Ansi::bgRgb($rowBg).' ';
+                $gutter = $sel ? Ansi::style(Theme::CRIMSON, $rowBg, true).'▌' : Ansi::bgRgb($rowBg).' ';
                 $badgeColor = self::diagColor($d->kind, $d->badge);
                 $badge = Ansi::style($badgeColor, $rowBg, true).Ansi::pad($d->badge, 4);
                 $impactW = min(15, max(9, Format::strLen($d->impact)));
@@ -458,7 +460,7 @@ class DashboardRenderer
             $f = $funcs[$idx];
             $sel = ($idx === $selectedFuncIdx);
             $rowBg = $sel ? Theme::SELECT_BG : Theme::BG;
-            $gutter = $sel ? Ansi::style(Theme::BRAND, $rowBg, true).'▌' : Ansi::bgRgb($rowBg).' ';
+            $gutter = $sel ? Ansi::style(Theme::CRIMSON, $rowBg, true).'▌' : Ansi::bgRgb($rowBg).' ';
 
             $metricVal = abs(self::funcSortMetric($f, $state->sortBy));
             $ratio = $metricVal / $maxMetric;
@@ -545,7 +547,8 @@ class DashboardRenderer
                 }
                 $footerLines[] = UiBox::sectionHeader('Query Plan', $width, $diag->sqlPlan->driver);
                 foreach (\array_slice($diag->sqlPlan->steps, 0, $compactH ? 2 : 3) as $step) {
-                    $footerLines[] = Ansi::style(Theme::AMBER, Theme::BG).Format::truncate($step, $width);
+                    $stepHot = str_contains($step, 'SCAN') || str_contains($step, 'Seq Scan') || str_contains($step, 'ALL ') || str_contains($step, 'SubPlan') || str_contains($step, 'CORRELATED');
+                    $footerLines[] = Ansi::style($stepHot ? Theme::RED : Theme::AMBER, Theme::BG, $stepHot).Format::truncate($step, $width);
                 }
             }
             if (null !== $diag->sqlQuery) {
@@ -761,14 +764,14 @@ class DashboardRenderer
                 $drawW = max(1, $span->width - $gapAfter);
 
                 if ($isSelected) {
-                    $bg = Theme::BRAND;
-                    $fg = Theme::BG;
+                    $bg = Theme::CRIMSON;
+                    $fg = Theme::BAR_ALERT_TEXT;
                 } elseif ($isMatch) {
                     $bg = Theme::TEAL;
-                    $fg = Theme::BG;
+                    $fg = Theme::BAR_ALERT_TEXT;
                 } else {
                     $bg = Ansi::flameColor($span->node->func->name, $state->metricMode, $span->node->func->internal, $isVendor);
-                    $fg = $isVendor ? [184, 184, 188] : Theme::TEXT_BRIGHT;
+                    $fg = $isVendor ? Theme::BAR_VENDOR_TEXT : Theme::BAR_TEXT;
                 }
 
                 $pct = sprintf(' %.0f%%', $span->ratio * 100);
@@ -832,7 +835,7 @@ class DashboardRenderer
 
         $rows = [];
         $rows[] = UiBox::sectionHeader('Frame', $width, $node->func->shortLocation(), Theme::TEXT_BRIGHT);
-        $rows[] = Ansi::style(Theme::BRAND, Theme::BG, true).'▸ '
+        $rows[] = Ansi::style(Theme::CRIMSON, Theme::BG, true).'▸ '
             .Ansi::style(Theme::TEXT_BRIGHT, Theme::BG, true).Format::truncate($cleanName, max(10, $width - 2));
 
         $compact = $height <= 10;
@@ -933,9 +936,9 @@ class DashboardRenderer
         $bg = Theme::BAR_BG;
 
         if ($state->searching) {
-            $line = Ansi::style(Theme::BRAND, $bg, true).' / '
+            $line = Ansi::style(Theme::CRIMSON, $bg, true).' / '
                 .Ansi::style(Theme::TEXT_BRIGHT, $bg).$state->searchQuery
-                .Ansi::style(Theme::BRAND, $bg).'▌'
+                .Ansi::style(Theme::CRIMSON, $bg).'▌'
                 .Ansi::style(Theme::MUTED, $bg).'   enter apply · esc clear';
 
             return Ansi::fitAnsi($line, $cols, $bg);
@@ -1120,15 +1123,14 @@ class DashboardRenderer
         $codeW = max(10, $width - 8);
         foreach (\array_slice($snippet, 0, $maxRows) as $entry) {
             $isHot = $entry['highlight'];
-            $bg = $isHot ? $highlightBg : Theme::BG;
-            $marker = $isHot ? Ansi::style(Theme::BRAND, $bg, true).'▸' : Ansi::bgRgb($bg).' ';
+            $marker = $isHot ? Ansi::style($highlightBg, Theme::BG, true).'▸' : Ansi::bgRgb(Theme::BG).' ';
             $lnStr = sprintf('%4d', $entry['line']);
             $code = Format::truncate($entry['code'], $codeW);
 
             $rows[] = $marker
-                .Ansi::style($isHot ? Theme::TEXT_BRIGHT : Theme::SUBTLE, $bg, $isHot).$lnStr
-                .Ansi::style(Theme::BORDER, $bg).' │ '
-                .Syntax::phpLine($code, $bg);
+                .Ansi::style($isHot ? $highlightBg : Theme::SUBTLE, Theme::BG, $isHot).$lnStr
+                .Ansi::style(Theme::BORDER, Theme::BG).' │ '
+                .Syntax::phpLine($code, Theme::BG, $isHot);
         }
 
         return $rows;
@@ -1156,19 +1158,20 @@ class DashboardRenderer
         $items = $isMem
             ? [
                 [[116, 78, 156], 'alloc'],
-                [[58, 58, 64], 'vendor'],
+                [[47, 48, 60], 'vendor'],
                 [[42, 108, 104], 'sql'],
                 [[120, 82, 148], 'gc'],
-                [Theme::BRAND, 'selected'],
+                [Theme::CRIMSON, 'selected'],
             ]
             : [
-                [[156, 84, 46], 'app'],
-                [[58, 58, 64], 'vendor'],
+                [[156, 86, 51], 'app'],
+                [[47, 48, 60], 'vendor'],
                 [[42, 108, 104], 'sql'],
                 [[56, 98, 134], 'http'],
                 [[120, 82, 148], 'gc'],
                 [[142, 112, 48], 'cmp'],
-                [[56, 78, 110], 'php'],
+                [[54, 76, 107], 'php'],
+                [Theme::CRIMSON, 'selected'],
             ];
 
         $out = '';
@@ -1184,7 +1187,7 @@ class DashboardRenderer
     {
         return match ($kind) {
             Diagnostic::KIND_N_PLUS_ONE, Diagnostic::KIND_SQL_DUP, Diagnostic::KIND_TX_HTTP => Theme::RED,
-            Diagnostic::KIND_SQL_PLAN => 'SUBQ' === $badge ? Theme::RED : Theme::AMBER,
+            Diagnostic::KIND_SQL_PLAN => ('SUBQ' === $badge || 'SCAN' === $badge) ? Theme::RED : Theme::AMBER,
             Diagnostic::KIND_SQL_SLOW => Theme::TEAL,
             Diagnostic::KIND_HTTP, Diagnostic::KIND_HTTP_SEQ => Theme::HTTP,
             Diagnostic::KIND_REDIS, Diagnostic::KIND_SESSION, Diagnostic::KIND_COMPILE => Theme::AMBER,

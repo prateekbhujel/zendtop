@@ -162,8 +162,13 @@ final class WatchApp
             if (!is_dir($dir)) {
                 continue;
             }
-            foreach (glob(rtrim($dir, '/\\').'/*.ztp') ?: [] as $f) {
-                if (!isset($fileApps[$f])) {
+            $base = rtrim($dir, '/\\').\DIRECTORY_SEPARATOR;
+            foreach (@scandir($dir, \SCANDIR_SORT_NONE) ?: [] as $name) {
+                if (!str_ends_with($name, '.ztp') || '.' === $name[0]) {
+                    continue;
+                }
+                $f = $base.$name;
+                if (is_file($f) && !isset($fileApps[$f])) {
                     $fileApps[$f] = $target['app'];
                 }
             }
@@ -419,7 +424,9 @@ final class WatchApp
     {
         $bg = Theme::BAR_BG;
         $maxTarget = max(14, $cols - 42);
-        $left = Ansi::style(Theme::BRAND, $bg, true).' zendtop '.$this->modeTitle.' '
+        $left = ' '.Ansi::style(Theme::TEXT_BRIGHT, $bg, true).'zend'
+            .Ansi::style(Theme::CRIMSON, $bg, true).'top '
+            .Ansi::style(Theme::MUTED, $bg).$this->modeTitle.' '
             .Ansi::style(Theme::BORDER, $bg).'│ '
             .Ansi::style(Theme::GREEN, $bg, true).'● live '
             .Ansi::style(Theme::TEXT_BRIGHT, $bg).Format::truncate($this->targetLabel, $maxTarget).' ';
@@ -580,7 +587,7 @@ final class WatchApp
                 $sel = ($idx === $this->cursor);
                 $isBase = ($this->baseline === $p);
                 $rowBg = $sel ? Theme::SELECT_BG : Theme::BG;
-                $gutter = $sel ? Ansi::style(Theme::BRAND, $rowBg, true).'▌' : ($isBase ? Ansi::style(Theme::AMBER, $rowBg, true).'B' : Ansi::bgRgb($rowBg).' ');
+                $gutter = $sel ? Ansi::style(Theme::CRIMSON, $rowBg, true).'▌' : ($isBase ? Ansi::style(Theme::AMBER, $rowBg, true).'B' : Ansi::bgRgb($rowBg).' ');
 
                 $timeStr = $p->startedAt > 0 ? date('H:i:s', $p->startedAt) : '--:--:--';
                 $status = $p->isHttp() ? (string) ($p->httpStatus ?: 200) : 'CLI';
@@ -602,8 +609,13 @@ final class WatchApp
                     $issueCell = Ansi::style(Theme::RED, $rowBg, true).Ansi::pad(sprintf(($p->httpLoops > 0 || $p->redisLoops > 0) ? 'Loop(%d)' : 'N+1(%d)', $loops), $issW);
                 } elseif ($p->txHttpCount > 0) {
                     $issueCell = Ansi::style(Theme::RED, $rowBg, true).Ansi::pad('TX('.$p->txHttpCount.')', $issW);
+                } elseif ($p->isHttp() && $p->httpStatus >= 500) {
+                    $issueCell = Ansi::style(Theme::RED, $rowBg, true).Ansi::pad('ERR '.$p->httpStatus, $issW);
                 } elseif ($p->sqlPlanIssues > 0) {
-                    $issueCell = Ansi::style(Theme::AMBER, $rowBg, true).Ansi::pad('Plan('.$p->sqlPlanIssues.')', $issW);
+                    $planRgb = $p->sqlFullScans > 0 ? Theme::RED : Theme::AMBER;
+                    $issueCell = Ansi::style($planRgb, $rowBg, true).Ansi::pad('Plan('.$p->sqlPlanIssues.')', $issW);
+                } elseif ($p->isHttp() && $p->httpStatus >= 400) {
+                    $issueCell = Ansi::style(Theme::AMBER, $rowBg, true).Ansi::pad('HTTP '.$p->httpStatus, $issW);
                 } elseif ($p->hasSessionFinding) {
                     $issueCell = Ansi::style(Theme::AMBER, $rowBg, true).Ansi::pad('SESS', $issW);
                 } elseif ($p->gcNs >= 5_000_000) {

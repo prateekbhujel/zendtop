@@ -43,6 +43,7 @@ final readonly class WatchEntry
         public int $totalRedisNs = 0,
         public int $redisLoops = 0,
         public int $sqlPlanIssues = 0,
+        public int $sqlFullScans = 0,
     ) {}
 
     public static function fromProfile(Profile $p, string $fallbackApp = ''): self
@@ -83,6 +84,7 @@ final readonly class WatchEntry
             totalRedisNs: $p->totalRedisNs,
             redisLoops: $p->redisLoopCount(),
             sqlPlanIssues: $p->sqlPlanIssueCount(),
+            sqlFullScans: $p->sqlFullScanCount(),
         );
     }
 
@@ -95,7 +97,9 @@ final readonly class WatchEntry
             return $this->httpMethod.' '.$this->httpUri;
         }
 
-        return '' !== $this->script ? basename($this->script) : Format::sanitizeText(basename($this->sourcePath));
+        return '' !== $this->script
+            ? basename(str_replace('\\', '/', $this->script))
+            : Format::sanitizeText(basename(str_replace('\\', '/', $this->sourcePath)));
     }
 
     public function isHttp(): bool

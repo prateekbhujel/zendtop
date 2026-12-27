@@ -88,29 +88,55 @@ final class Ansi
         return "\e[48;2;{$r};{$g};{$b}m";
     }
 
-    /** @param array{0: int, 1: int, 2: int} $rgb */
-    public static function fgRgb(array $rgb): string
+    /** @param array{0: int, 1: int, 2: int}|null $rgb */
+    public static function fgRgb(?array $rgb): string
     {
+        if (null === $rgb) {
+            return "\e[22;39m";
+        }
+        if ($rgb[0] < 0) {
+            return "\e[1;39m";
+        }
+
         return self::fg($rgb[0], $rgb[1], $rgb[2]);
     }
 
-    /** @param array{0: int, 1: int, 2: int} $rgb */
-    public static function bgRgb(array $rgb): string
+    /** @param array{0: int, 1: int, 2: int}|null $rgb */
+    public static function bgRgb(?array $rgb): string
     {
+        if (null === $rgb) {
+            return "\e[49m";
+        }
+
         return self::bg($rgb[0], $rgb[1], $rgb[2]);
     }
 
     /**
-     * @param array{0: int, 1: int, 2: int} $fg
-     * @param array{0: int, 1: int, 2: int} $bg
+     * @param array{0: int, 1: int, 2: int}|null $fg
+     * @param array{0: int, 1: int, 2: int}|null $bg
      */
-    public static function style(array $fg, array $bg, bool $bold = false): string
+    public static function style(?array $fg, ?array $bg = null, bool $bold = false): string
     {
-        if (!self::$trueColor) {
-            return ($bold ? self::BOLD : '')."\e[38;5;".self::rgbTo256($fg[0], $fg[1], $fg[2]).';48;5;'.self::rgbTo256($bg[0], $bg[1], $bg[2]).'m';
+        $isBrightDefault = null !== $fg && $fg[0] < 0;
+        $weight = ($bold || $isBrightDefault) ? '1' : '22';
+
+        if (null === $fg || $isBrightDefault) {
+            $fgPart = '39';
+        } elseif (!self::$trueColor) {
+            $fgPart = '38;5;'.self::rgbTo256($fg[0], $fg[1], $fg[2]);
+        } else {
+            $fgPart = "38;2;{$fg[0]};{$fg[1]};{$fg[2]}";
         }
 
-        return ($bold ? self::BOLD : '')."\e[38;2;{$fg[0]};{$fg[1]};{$fg[2]};48;2;{$bg[0]};{$bg[1]};{$bg[2]}m";
+        if (null === $bg) {
+            $bgPart = '49';
+        } elseif (!self::$trueColor) {
+            $bgPart = '48;5;'.self::rgbTo256($bg[0], $bg[1], $bg[2]);
+        } else {
+            $bgPart = "48;2;{$bg[0]};{$bg[1]};{$bg[2]}";
+        }
+
+        return "\e[{$weight};{$fgPart};{$bgPart}m";
     }
 
     /**
@@ -157,9 +183,9 @@ final class Ansi
 
         if ($isVendor) {
             $palette = [
-                [56, 56, 62],
-                [62, 62, 68],
-                [52, 53, 58],
+                [47, 48, 60],
+                [54, 55, 68],
+                [42, 43, 54],
             ];
 
             return $palette[$h % \count($palette)];
@@ -178,20 +204,20 @@ final class Ansi
 
         if ($isInternal) {
             $palette = [
-                [56, 78, 110],
-                [50, 72, 102],
-                [62, 82, 114],
+                [54, 76, 107],
+                [48, 69, 99],
+                [61, 82, 114],
             ];
 
             return $palette[$h % \count($palette)];
         }
 
         $palette = [
-            [156, 84, 46],
-            [146, 74, 50],
-            [162, 94, 44],
-            [138, 78, 52],
-            [150, 88, 48],
+            [156, 86, 51],
+            [145, 77, 54],
+            [163, 96, 50],
+            [137, 79, 57],
+            [150, 88, 53],
         ];
 
         return $palette[$h % \count($palette)];
@@ -279,9 +305,9 @@ final class Ansi
     /**
      * Pads or clips an ANSI string to exact $width visible cells using $bg for trailing fill.
      *
-     * @param array{0: int, 1: int, 2: int} $bg
+     * @param array{0: int, 1: int, 2: int}|null $bg
      */
-    public static function fitAnsi(string $ansiText, int $width, array $bg = Theme::BG): string
+    public static function fitAnsi(string $ansiText, int $width, ?array $bg = Theme::BG): string
     {
         if ($width <= 0) {
             return '';
@@ -301,10 +327,10 @@ final class Ansi
     /**
      * Thin horizontal progress bar using `━` filled + `─` track.
      *
-     * @param array{0: int, 1: int, 2: int} $fillRgb
-     * @param array{0: int, 1: int, 2: int} $bg
+     * @param array{0: int, 1: int, 2: int}      $fillRgb
+     * @param array{0: int, 1: int, 2: int}|null $bg
      */
-    public static function slimBar(float $ratio, int $width, array $fillRgb, array $bg = Theme::BG): string
+    public static function slimBar(float $ratio, int $width, array $fillRgb, ?array $bg = Theme::BG): string
     {
         $width = max(1, $width);
         $ratio = max(0.0, min(1.0, $ratio));
