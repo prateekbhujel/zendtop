@@ -161,6 +161,7 @@ class ScaleCommand
                 }
 
                 $enableExplain = !$noExplain && '0' !== trim((string) getenv('ZENDTOP_EXPLAIN'));
+                $nullDev = 'Windows' === \PHP_OS_FAMILY ? 'NUL' : '/dev/null';
 
                 foreach ($sizes as $n) {
                     $outFile = $tmpDir."/n-{$n}.ztp";
@@ -182,9 +183,10 @@ class ScaleCommand
                         $env['ZENDTOP_INTERNALS'] = implode(',', $extraInternals);
                     }
 
+                    // Discard stdout directly so a full stderr pipe cannot block the child.
                     $proc = proc_open(
                         $profCmd,
-                        [0 => \STDIN, 1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
+                        [0 => \STDIN, 1 => ['file', $nullDev, 'w'], 2 => ['pipe', 'w']],
                         $pipes,
                         getcwd() ?: null,
                         $env,
@@ -194,9 +196,7 @@ class ScaleCommand
 
                         return 1;
                     }
-                    stream_get_contents($pipes[1]);
                     $stderr = (string) stream_get_contents($pipes[2]);
-                    fclose($pipes[1]);
                     fclose($pipes[2]);
                     $rc = proc_close($proc);
                     if (0 !== $rc) {

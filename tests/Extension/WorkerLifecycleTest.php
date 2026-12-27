@@ -17,6 +17,195 @@ use ZendTop\Tui\WatchEntry;
 
 final class WorkerLifecycleTest extends TestCase
 {
+    public function testForkCapturesOnlyNewWorkInEachChild(): void
+    {
+        if (!\function_exists('pcntl_fork') || !\function_exists('pcntl_waitpid') || !\extension_loaded('pdo_sqlite')) {
+            $this->markTestSkipped('Requires pcntl and pdo_sqlite');
+        }
+
+        $dir = $this->tmpDir();
+        $script = <<<'PHP'
+function query(int $id): void {
+    (new PDO('sqlite::memory:'))->query("SELECT $id");
+}
+function dispatchJobs(): void {
+    query(1);
+    foreach ([2, 3, 0] as $job) {
+        $pid = pcntl_fork();
+        if ($pid < 0) exit(1);
+        if ($pid === 0) {
+            if ($job) query($job);
+            exit(0);
+        }
+        pcntl_waitpid($pid, $status);
+        if ($status !== 0) exit(2);
+    }
+    query(4);
+}
+dispatchJobs();
+PHP;
+        [$code, , $err] = self::runShell([
+            PHP_BINARY, '-d', 'extension="'.self::extPath().'"', '-d', 'zendtop.output_dir="'.$dir.'"',
+            '-d', 'zendtop.all_internals=1', '-r', $script,
+        ]);
+        $this->assertSame(0, $code, $err);
+        $files = glob($dir.'/*.ztp');
+        $this->assertCount(4, $files);
+        $queries = [];
+        foreach ($files as $file) {
+            $queries[] = implode(',', array_column(ProfileLoader::loadFile($file)->sqlEvents, 'sql'));
+        }
+        sort($queries);
+        $this->assertSame(['', 'SELECT 1,SELECT 4', 'SELECT 2', 'SELECT 3'], $queries);
+        $this->assertSame(4, ProfileLoader::mergeFilesToFile($files, $dir.'/merged.ztp'));
+        $merged = ProfileLoader::loadFile($dir.'/merged.ztp');
+        $this->assertSame(4, $merged->totalSql);
+        $calls = array_column($merged->funcs, 'calls', 'name');
+        $this->assertSame(1, $calls['dispatchJobs']);
+        $this->assertSame(4, $calls['query']);
+    }
+
+    public function testForkReservesExplicitOutputForParentAndAcceptsWorkerOverride(): void
+    {
+        if (!\function_exists('pcntl_fork') || !\function_exists('pcntl_waitpid')) {
+            $this->markTestSkipped('Requires pcntl');
+        }
+
+        $script = <<<'PHP'
+function parentOnly() {}
+function childOnly() {}
+$worker = (bool)ini_get('zendtop.worker');
+if ($worker) {
+    zendtop_start('warmup');
+    $survivor = new class {
+        public function __construct() {}
+        public function __destruct() {}
+    };
+    zendtop_discard();
+    zendtop_start('job');
+}
+parentOnly();
+$pid = pcntl_fork();
+unset($survivor);
+if ($pid < 0) exit(1);
+if ($pid === 0) {
+    childOnly();
+    if ($worker && zendtop_stop($argv[2]) !== $argv[2]) exit(2);
+    exit(0);
+}
+pcntl_waitpid($pid, $status);
+if ($status !== 0 || file_exists($argv[1])) exit(3);
+if ($worker && zendtop_stop() !== $argv[1]) exit(4);
+echo $pid;
+PHP;
+        $childFile = $this->tmpDir().'/child.ztp';
+        foreach ([0, 1] as $worker) {
+            $parentFile = $this->tmpDir()."/parent-{$worker}.ztp";
+            [$code, $pid, $err] = self::runShell([
+                PHP_BINARY, '-d', 'extension="'.self::extPath().'"', '-d', 'zendtop.output="'.$parentFile.'"',
+                '-d', 'zendtop.worker='.$worker, '-r', $script, '--', $parentFile, $childFile,
+            ]);
+            $this->assertSame(0, $code, $err);
+            $parent = ProfileLoader::loadFile($parentFile);
+            $this->assertContains('parentOnly', array_column($parent->funcs, 'name'));
+            $this->assertNotContains('childOnly', array_column($parent->funcs, 'name'));
+            if ($worker) {
+                $child = ProfileLoader::loadFile($childFile);
+                $this->assertSame((int) $pid, $child->workerPid);
+                $this->assertSame('job', $child->label);
+                $this->assertSame(1, $child->workerCapture);
+                $this->assertSame(2, $parent->workerCapture);
+                $this->assertSame(1, $parent->workerDtorCalls[1]->firstCtorCapture);
+                $this->assertNull($child->workerDtorCalls[1]->firstCtorCapture);
+                $this->assertContains('childOnly', array_column($child->funcs, 'name'));
+                $this->assertNotContains('parentOnly', array_column($child->funcs, 'name'));
+            }
+        }
+    }
+
+    public function testForkBetweenJobsDoesNotReuseParentWorkerFile(): void
+    {
+        if (!\function_exists('pcntl_fork') || !\function_exists('pcntl_waitpid')) {
+            $this->markTestSkipped('Requires pcntl');
+        }
+
+        $script = <<<'PHP'
+zendtop_start('parent');
+zendtop_stop();
+$pid = pcntl_fork();
+if ($pid < 0) exit(1);
+if ($pid === 0) {
+    zendtop_start('inherited');
+    if (zendtop_stop() !== null) exit(2);
+    zendtop_start('explicit', $argv[1]);
+    if (zendtop_stop() !== $argv[1]) exit(3);
+    if ($argv[2] === 'env') {
+        putenv("ZENDTOP_OUT=$argv[1].new");
+        zendtop_start('changed');
+        if (zendtop_stop() !== $argv[1].'.new') exit(4);
+    }
+    exit(0);
+}
+pcntl_waitpid($pid, $status);
+if ($status !== 0) exit(5);
+PHP;
+        foreach (['ini', 'env'] as $mode) {
+            $parent = $this->tmpDir()."/parent-{$mode}.ztp";
+            $child = $this->tmpDir()."/child-{$mode}.ztp";
+            [$code, , $err] = self::runShell([
+                PHP_BINARY, '-d', 'extension="'.self::extPath().'"', '-d', 'zendtop.worker=1',
+                '-d', 'zendtop.output="'.('ini' === $mode ? $parent : '').'"', '-r', $script, '--', $child, $mode,
+            ], ['ZENDTOP_OUT' => 'env' === $mode ? $parent : '', 'ZENDTOP_OUT_DIR' => '']);
+            $this->assertSame('parent', ProfileLoader::loadFile($parent)->label);
+            $this->assertSame(0, $code, $err);
+            $this->assertSame('explicit', ProfileLoader::loadFile($child)->label);
+            if ('env' === $mode) {
+                $this->assertSame('changed', ProfileLoader::loadFile($child.'.new')->label);
+            }
+        }
+    }
+
+    public function testForkRestartsSampleOnlyTickerWithoutInheritingParentSamples(): void
+    {
+        if (!\function_exists('pcntl_fork') || !\function_exists('pcntl_waitpid')) {
+            $this->markTestSkipped('Requires pcntl');
+        }
+
+        $dir = $this->tmpDir();
+        $script = <<<'PHP'
+function parentHot() {
+    for ($i = 0; $i < 30; ++$i) usleep(1000);
+}
+function childHot() {
+    for ($i = 0; $i < 30; ++$i) usleep(1000);
+}
+parentHot();
+$pid = pcntl_fork();
+if ($pid < 0) exit(1);
+if ($pid === 0) {
+    childHot();
+    exit(0);
+}
+pcntl_waitpid($pid, $status);
+if ($status !== 0) exit(2);
+echo $pid;
+PHP;
+        [$code, $pid, $err] = self::runShell([
+            PHP_BINARY, '-d', 'extension="'.self::extPath().'"', '-d', 'zendtop.output_dir="'.$dir.'"',
+            '-d', 'zendtop.sample_only=1', '-d', 'zendtop.sample_interval_ms=1', '-r', $script,
+        ]);
+        $this->assertSame(0, $code, $err);
+        $files = glob($dir.'/*.ztp');
+        $this->assertCount(2, $files);
+        foreach ($files as $file) {
+            $profile = ProfileLoader::loadFile($file);
+            $child = str_contains(basename($file), "-{$pid}-");
+            $sampled = array_column($profile->lineSamples, 'func');
+            $this->assertContains($child ? 'childHot' : 'parentHot', $sampled);
+            $this->assertNotContains($child ? 'parentHot' : 'childHot', $sampled);
+        }
+    }
+
     public function testWorkerApiLeavesAutomaticProfilesAlone(): void
     {
         $out = $this->tmpDir().'/automatic.ztp';

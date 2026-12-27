@@ -104,6 +104,126 @@ PHP);
         $this->assertStringNotContainsString('"sample"', $html);
     }
 
+    public function testExplainDoesNotConstructExtraApplicationStatements(): void
+    {
+        $out = $this->tmpDir().'/audit.ztp';
+        [$code, $stdout, $err] = self::runShell([
+            PHP_BINARY, '-d', 'extension="'.self::extPath().'"', '-d', 'zendtop.explain=1',
+            '-d', 'zendtop.output="'.$out.'"', '-r', <<<'PHP'
+class AuditedStatement extends PDOStatement {
+    protected function __construct(PDO $db) {
+        $db->exec('INSERT INTO audit DEFAULT VALUES');
+    }
+}
+$db = new PDO('sqlite::memory:');
+$db->exec('CREATE TABLE audit (id INTEGER PRIMARY KEY)');
+$db->setAttribute(PDO::ATTR_STATEMENT_CLASS, [AuditedStatement::class, [$db]]);
+$direct = $db->query('SELECT 1');
+$prepared = $db->prepare('SELECT id FROM audit WHERE id = ?');
+$prepared->execute([2]);
+echo $direct::class, ' ', $prepared::class, ' ', $prepared->fetchColumn(), ' ';
+echo $db->getAttribute(PDO::ATTR_STATEMENT_CLASS)[0], ' ';
+$db->setAttribute(PDO::ATTR_STATEMENT_CLASS, [PDOStatement::class]);
+echo $db->query('SELECT COUNT(*) FROM audit')->fetchColumn();
+PHP,
+        ]);
+        $this->assertSame(0, $code, $err);
+        $this->assertSame('AuditedStatement AuditedStatement 2 AuditedStatement 2', $stdout);
+        $this->assertCount(3, ProfileLoader::loadFile($out)->sqlPlans);
+    }
+
+    public function testExplainDoesNotConvertApplicationParametersTwice(): void
+    {
+        $out = $this->tmpDir().'/params.ztp';
+        [$code, $stdout, $err] = self::runShell([
+            PHP_BINARY, '-d', 'extension="'.self::extPath().'"', '-d', 'zendtop.explain=1',
+            '-d', 'zendtop.output="'.$out.'"', '-r', <<<'PHP'
+$id = new class {
+    public int $calls = 0;
+    public function __toString(): string {
+        ++$this->calls;
+        return '42';
+    }
+};
+$db = new PDO('sqlite::memory:');
+$stmt = $db->prepare('SELECT :id');
+$stmt->execute(['id' => $id]);
+echo $stmt->fetchColumn(), ' ', $id->calls;
+$scalar = $db->prepare('SELECT ? AS scalar_id');
+$scalar->execute([42]);
+PHP,
+        ]);
+        $this->assertSame(0, $code, $err);
+        $this->assertSame('42 1', $stdout);
+        $profile = ProfileLoader::loadFile($out);
+        $this->assertCount(2, $profile->sqlEvents);
+        $this->assertNull($profile->sqlEvents[0]->planId);
+        $this->assertNotNull($profile->sqlEvents[1]->planId);
+    }
+
+    public function testFailedPostgresExplainDoesNotRetryWithApplicationStatementClass(): void
+    {
+        if (!getenv('ZENDTOP_TEST_PG_DSN') || !\extension_loaded('pdo_pgsql')) {
+            $this->markTestSkipped('Requires pdo_pgsql and ZENDTOP_TEST_PG_DSN');
+        }
+
+        $out = $this->tmpDir().'/fallback.ztp';
+        [$code, $stdout, $err] = self::runShell([
+            PHP_BINARY, '-d', 'extension="'.self::extPath().'"', '-d', 'zendtop.explain=1',
+            '-d', 'zendtop.output="'.$out.'"', '-r', <<<'PHP'
+class AuditedStatement extends PDOStatement {
+    public static int $destroyed = 0;
+    public function __destruct() { ++self::$destroyed; }
+}
+$db = new PDO(getenv('ZENDTOP_TEST_PG_DSN'));
+$db->setAttribute(PDO::ATTR_STATEMENT_CLASS, [AuditedStatement::class]);
+// The placeholder captured at bind time is not a UUID. Only the real execute succeeds.
+$stmt = $db->prepare('SELECT CAST(:id AS uuid)');
+$stmt->bindParam(':id', $id);
+$id = '12345678-1122-3344-5566-77889900aabb';
+$stmt->execute();
+echo $stmt->fetchColumn(), ' ';
+unset($stmt, $db);
+echo AuditedStatement::$destroyed;
+PHP,
+        ]);
+        $this->assertSame(0, $code, $err);
+        $this->assertSame('12345678-1122-3344-5566-77889900aabb 1', $stdout);
+    }
+
+    public function testDeferredExplainPreservesUncaughtApplicationExceptions(): void
+    {
+        if (!getenv('ZENDTOP_TEST_PG_DSN') || !\extension_loaded('pdo_pgsql')) {
+            $this->markTestSkipped('Requires pdo_pgsql and ZENDTOP_TEST_PG_DSN');
+        }
+
+        $script = $this->tmpDir().'/exception.php';
+        file_put_contents($script, <<<'PHP'
+<?php
+$db = new PDO(getenv('ZENDTOP_TEST_PG_DSN'));
+set_exception_handler(static function (Throwable $e): void {
+    echo $e->getMessage();
+    exit(73);
+});
+$db->beginTransaction();
+$db->query('SELECT 42')->fetchColumn();
+if ('commit' === $argv[1]) {
+    $db->commit();
+}
+throw new RuntimeException('Order processing failed');
+PHP);
+        foreach (['open', 'commit'] as $state) {
+            $out = $this->tmpDir().'/'.$state.'.ztp';
+            [$code, $stdout, $err] = self::runShell([
+                PHP_BINARY, '-d', 'extension="'.self::extPath().'"', '-d', 'zendtop.explain=1',
+                '-d', 'zendtop.output="'.$out.'"', $script, $state,
+            ]);
+            $this->assertSame(73, $code, $state.' '.$err);
+            $this->assertSame('Order processing failed', $stdout);
+            $this->assertCount('commit' === $state ? 1 : 0, ProfileLoader::loadFile($out)->sqlPlans);
+        }
+    }
+
     public function testInvalidUtf8BytesInSqlProduceValidProfile(): void
     {
         $script = $this->tmpDir().'/bad_utf8.php';

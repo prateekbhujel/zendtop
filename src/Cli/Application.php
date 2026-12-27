@@ -331,6 +331,8 @@ class Application
         }
         $iniLines[] = 'zendtop.output=""';
         $iniLines[] = self::iniSetting('zendtop.output_dir', $runDir);
+        // The private run directory needs every process's capture until the merge.
+        $iniLines[] = 'zendtop.max_files=0';
         $iniLines[] = 'zendtop.trigger=""';
         $iniLines[] = 'zendtop.explain='.($enableExplain ? '1' : '0');
         array_push($iniLines, ...self::CAPTURE_SETTINGS);

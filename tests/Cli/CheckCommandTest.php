@@ -95,14 +95,56 @@ final class CheckCommandTest extends TestCase
         $this->assertStringContainsString('zendtop check [PASS]', $impOut);
     }
 
-    private function capture(string $name, array $sql = [], array $http = [], array $meta = []): string
+    private function capture(string $name, array $sql = [], array $http = [], array $meta = [], array $plans = []): string
     {
         $path = $this->tmpDir().'/'.$name.'.ztp';
         file_put_contents($path, json_encode([
             'version' => 1, 'meta' => $meta + ['wall_ns' => 1000], 'sql' => $sql, 'http' => $http,
+            'sql_plans' => $plans,
         ], \JSON_THROW_ON_ERROR));
 
         return $path;
+    }
+
+    public function testFullScanCheckNeedsAPlanForEveryReadInOneGroup(): void
+    {
+        $check = [PHP_BINARY, self::binPath(), 'check', '--no-full-scans'];
+        $plans = [['driver' => 'sqlite', 'steps' => [['detail' => 'SEARCH orders USING INTEGER PRIMARY KEY (rowid=?)']]]];
+        $lookup = ['driver' => 'sqlite', 'sql' => 'SELECT * FROM orders WHERE "id" = ?', 'plan' => 0];
+        $write = ['driver' => 'sqlite', 'sql' => 'INSERT INTO orders (id) VALUES (?)'];
+        $complete = $this->capture('complete', [$write, $lookup, $lookup], plans: $plans);
+        [$code, $text] = self::runShell([...$check, $complete]);
+        $this->assertSame(0, $code, $text);
+
+        // After the plan cap, a different column can normalize into the same group as the indexed lookup.
+        $unplanned = ['driver' => 'sqlite', 'sql' => '/* trace */ SELECT * FROM orders WHERE "email" = ?'];
+        $partial = $this->capture('partial', [$lookup, $unplanned], plans: $plans);
+        [$code, $text] = self::runShell([...$check, $partial]);
+        $this->assertSame(1, $code, $text);
+        $this->assertStringContainsString('incomplete', $text);
+    }
+
+    public function testFullScanCheckKeepsKnownScansWhenAnotherPlanCannotBeResolved(): void
+    {
+        $file = $this->capture('scanned', [
+            ['sql' => 'SELECT * FROM orders WHERE email = ?', 'plan' => 0],
+            ['sql' => 'WITH active AS (SELECT * FROM users) SELECT * FROM active', 'plan' => 1],
+        ], plans: [['driver' => 'sqlite', 'steps' => [['detail' => 'SCAN orders']]]]);
+        [$code, $text] = self::runShell([PHP_BINARY, self::binPath(), 'check', $file, '--no-full-scans']);
+        $this->assertSame(1, $code, $text);
+        $this->assertStringContainsString('incomplete', $text);
+        $this->assertStringContainsString('[SCAN] full table scan on orders', $text);
+    }
+
+    public function testFullScanCheckFailsWhenSqlEventsAreMissing(): void
+    {
+        $check = [PHP_BINARY, self::binPath(), 'check', '--no-full-scans'];
+        [$code, $out] = self::runShell([...$check, $this->capture('dropped', meta: ['sql_dropped' => 1])]);
+        $this->assertSame(1, $code, $out);
+        $this->assertStringContainsString('incomplete', $out);
+        [$code, $out] = self::runShell([...$check, $this->capture('missing', meta: ['total_sql' => 1])]);
+        $this->assertSame(1, $code, $out);
+        $this->assertStringContainsString('incomplete', $out);
     }
 
     public function testReplacingOneLoopWithAnotherFailsEvenWhenTheTotalFalls(): void

@@ -9,6 +9,7 @@ A query that runs in 15 microseconds on 50 local rows can take down production a
 `zendtop run`, `serve`, and `scale` run read-only database `EXPLAIN` automatically (SQLite, MySQL, PostgreSQL) with zero extra flags. Pass `--no-explain` to turn it off.
 
 - Only read-only `SELECT` and `WITH` queries are explained (`EXPLAIN ANALYZE` is never run).
+- When a parameter array contains an object, Zendtop records the query but skips running another statement that could call the object's `__toString()` again.
 - Open transactions, unbuffered cursors, and async queries are deferred safely, literals in plan conditions are scrubbed before writing, and `EXPLAIN` time is subtracted from profile wall time.
 - In `--summary`, TUI Overview/SQL, and Web UI Findings, look for `SUBQ`, `SCAN`, or `SORT` badges, inspect the indented database execution plan, and jump straight to the PHP caller line.
 
@@ -123,6 +124,8 @@ zendtop run --summary -- vendor/bin/phpunit tests/Feature/OrdersTest.php
 ```
 
 Child PHP processes inherit profiling settings automatically and merge into one profile. Untracked internal PHP functions roll into their caller's self time; pass `--internals=ob_*,preg_match` to isolate specific internals without `--all-internals` overhead.
+
+With `pcntl_fork()`, each child records only work done after the fork. Use `zendtop run` to merge those captures or set `zendtop.output_dir` to keep separate files. A fixed `zendtop.output` filename belongs to the parent.
 
 ## Local browser UI and offline HTML reports
 
