@@ -601,4 +601,150 @@ PHP);
             self::terminateProcess($srv);
         }
     }
+
+    public function testExplainKeepsEventTimestampsWithinWallTime(): void
+    {
+        $script = $this->tmpDir().'/timeline.php';
+        $out = $this->tmpDir().'/timeline.ztp';
+        file_put_contents($script, <<<'PHP'
+<?php
+$db = new PDO('sqlite::memory:');
+for ($i = 0; $i < 31; ++$i) {
+    $db->query("SELECT 1 AS col{$i}")->fetchColumn();
+}
+$db->query('SELECT 42')->fetchColumn();
+PHP);
+
+        for ($run = 0; $run < 3; ++$run) {
+            [$rc, , $err] = self::runShell([
+                PHP_BINARY, self::binPath(), 'run', '--summary', '-o', $out, '--', PHP_BINARY, $script,
+            ]);
+            $this->assertSame(0, $rc, $err);
+
+            $profile = ProfileLoader::loadFile($out);
+            $this->assertCount(32, $profile->sqlEvents);
+            $this->assertCount(32, $profile->sqlPlans);
+
+            $prevStart = 0;
+            foreach ($profile->sqlEvents as $ev) {
+                $this->assertNotNull($ev->startNs);
+                $this->assertGreaterThanOrEqual($prevStart, $ev->startNs);
+                $this->assertLessThanOrEqual($profile->wallNs, $ev->startNs + $ev->ns);
+                $prevStart = $ev->startNs;
+            }
+        }
+    }
+
+    public function testExplainPlanCacheDistinguishesLikeWildcardsAndFailsClosedOnOpaqueParams(): void
+    {
+        $setup = <<<'PHP'
+$db = new PDO('sqlite::memory:');
+$db->exec("CREATE TABLE products(id INTEGER PRIMARY KEY, name TEXT COLLATE NOCASE);
+           CREATE INDEX names ON products(name)");
+$db->exec("INSERT INTO products WITH RECURSIVE nums(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM nums WHERE i < 500)
+           SELECT i, 'sku-' || i FROM nums");
+PHP;
+
+        // Prepared LIKE: both prefix-then-suffix and suffix-then-prefix must catch the full scan.
+        foreach (['prefix_first' => ['sku-1%', '%-1'], 'suffix_first' => ['%-1', 'sku-1%']] as $label => $patterns) {
+            $script = $this->tmpDir()."/{$label}.php";
+            $out = $this->tmpDir()."/{$label}.ztp";
+            $patExport = var_export($patterns, true);
+            file_put_contents($script, "<?php\n{$setup}\n\$st = \$db->prepare('SELECT id FROM products WHERE name LIKE ?');\nforeach ({$patExport} as \$p) { \$st->execute([\$p]); \$st->fetchAll(); }\n");
+
+            [$rc, , $err] = self::runShell([PHP_BINARY, self::binPath(), 'run', '--summary', '-o', $out, '--', PHP_BINARY, $script]);
+            $this->assertSame(0, $rc, $err);
+            $profile = ProfileLoader::loadFile($out);
+            $this->assertCount(2, $profile->sqlPlans, $label);
+
+            [$chkRc, $chkOut] = self::runShell([PHP_BINARY, self::binPath(), 'check', $out, '--no-full-scans']);
+            $this->assertSame(1, $chkRc, "{$label}: {$chkOut}");
+            $this->assertStringContainsString('[SCAN] full table scan on products', $chkOut);
+        }
+
+        // Prefix-only patterns reuse a single cached indexed plan and pass --no-full-scans.
+        $prefixOnly = $this->tmpDir().'/prefix_only.php';
+        $prefixOut = $this->tmpDir().'/prefix_only.ztp';
+        file_put_contents($prefixOnly, "<?php\n{$setup}\n\$st = \$db->prepare('SELECT id FROM products WHERE name LIKE ?');\nforeach (['sku-1%', 'sku-2%', 'sku-3%'] as \$p) { \$st->execute([\$p]); \$st->fetchAll(); }\n");
+        [$rcP, , $errP] = self::runShell([PHP_BINARY, self::binPath(), 'run', '--summary', '-o', $prefixOut, '--', PHP_BINARY, $prefixOnly]);
+        $this->assertSame(0, $rcP, $errP);
+        $this->assertCount(1, ProfileLoader::loadFile($prefixOut)->sqlPlans);
+        [$chkP, $chkPOut] = self::runShell([PHP_BINARY, self::binPath(), 'check', $prefixOut, '--no-full-scans']);
+        $this->assertSame(0, $chkP, $chkPOut);
+
+        // Inline literal LIKE queries with prefix then leading wildcard must also get distinct plans.
+        $litScript = $this->tmpDir().'/literal_like.php';
+        $litOut = $this->tmpDir().'/literal_like.ztp';
+        file_put_contents($litScript, "<?php\n{$setup}\n\$db->query(\"SELECT id FROM products WHERE name LIKE 'sku-1%'\")->fetchAll();\n\$db->query(\"SELECT id FROM products WHERE name LIKE '%-1'\")->fetchAll();\n");
+        [$rcL, , $errL] = self::runShell([PHP_BINARY, self::binPath(), 'run', '--summary', '-o', $litOut, '--', PHP_BINARY, $litScript]);
+        $this->assertSame(0, $rcL, $errL);
+        $this->assertCount(2, ProfileLoader::loadFile($litOut)->sqlPlans);
+        [$chkL, $chkLOut] = self::runShell([PHP_BINARY, self::binPath(), 'check', $litOut, '--no-full-scans']);
+        $this->assertSame(1, $chkL, $chkLOut);
+
+        // Reference-bound bindParam() on LIKE and Stringable object parameters must fail closed instead of borrowing a cached SEARCH plan.
+        $bpScript = $this->tmpDir().'/bindparam_like.php';
+        $bpOut = $this->tmpDir().'/bindparam_like.ztp';
+        file_put_contents($bpScript, "<?php\n{$setup}\n\$st = \$db->prepare('SELECT id FROM products WHERE name LIKE ?');\n\$pat = 'sku-1%';\n\$st->bindParam(1, \$pat);\n\$st->execute(); \$st->fetchAll();\n\$pat = '%-1';\n\$st->execute(); \$st->fetchAll();\n");
+        [$rcB, , $errB] = self::runShell([PHP_BINARY, self::binPath(), 'run', '--summary', '-o', $bpOut, '--', PHP_BINARY, $bpScript]);
+        $this->assertSame(0, $rcB, $errB);
+        [$chkB, $chkBOut] = self::runShell([PHP_BINARY, self::binPath(), 'check', $bpOut, '--no-full-scans']);
+        $this->assertSame(1, $chkB, $chkBOut);
+        $this->assertStringContainsString('incomplete', $chkBOut);
+
+        $objScript = $this->tmpDir().'/obj_like.php';
+        $objOut = $this->tmpDir().'/obj_like.ztp';
+        file_put_contents($objScript, "<?php\n{$setup}\n\$st = \$db->prepare('SELECT id FROM products WHERE name LIKE ?');\n\$st->execute(['sku-1%']); \$st->fetchAll();\n\$obj = new class { public int \$n = 0; public function __toString(): string { ++\$this->n; return '%-1'; } };\n\$st->execute([\$obj]); \$st->fetchAll();\necho 'CALLS=', \$obj->n;\n");
+        [$rcO, $outO, $errO] = self::runShell([PHP_BINARY, self::binPath(), 'run', '--summary', '-o', $objOut, '--', PHP_BINARY, $objScript]);
+        $this->assertSame(0, $rcO, $errO);
+        $this->assertStringContainsString('CALLS=1', $outO);
+        [$chkO, $chkOOut] = self::runShell([PHP_BINARY, self::binPath(), 'check', $objOut, '--no-full-scans']);
+        $this->assertSame(1, $chkO, $chkOOut);
+        $this->assertStringContainsString('incomplete', $chkOOut);
+    }
+
+    public function testMysqlExplainPreservesApplicationShowWarnings(): void
+    {
+        if (!getenv('ZENDTOP_TEST_MYSQL_DSN') || !\extension_loaded('pdo_mysql')) {
+            $this->markTestSkipped('Requires pdo_mysql and ZENDTOP_TEST_MYSQL_DSN');
+        }
+
+        $script = $this->tmpDir().'/mysql_warnings.php';
+        $out = $this->tmpDir().'/mysql_warnings.ztp';
+        file_put_contents($script, <<<'PHP'
+<?php
+$db = new PDO(
+    (string) getenv('ZENDTOP_TEST_MYSQL_DSN'),
+    (string) (getenv('ZENDTOP_TEST_MYSQL_USER') ?: 'root'),
+    (string) (getenv('ZENDTOP_TEST_MYSQL_PASSWORD') ?: ''),
+);
+$results = [];
+foreach (['SELECT 42', "SELECT CAST('wrong' AS UNSIGNED)", "SELECT CAST('wrong' AS UNSIGNED)"] as $query) {
+    $db->query($query)->fetchAll();
+    $results[] = $db->query('SHOW WARNINGS')->fetchAll(PDO::FETCH_COLUMN, 1);
+}
+$db->beginTransaction();
+$db->query('SELECT 1')->fetchAll();
+$db->commit();
+$results[] = $db->query('SHOW WARNINGS')->fetchAll(PDO::FETCH_COLUMN, 1);
+echo 'WARNINGS=', json_encode($results);
+exit(0);
+PHP);
+
+        [$rc, $stdout, $err] = self::runShell([
+            PHP_BINARY, self::binPath(), 'run', '--summary', '-o', $out, '--', PHP_BINARY, $script,
+        ]);
+        $this->assertSame(0, $rc, $err);
+        $this->assertStringContainsString('WARNINGS=[[],[1292],[1292],[]]', $stdout);
+
+        $profile = ProfileLoader::loadFile($out);
+        $this->assertCount(2, $profile->sqlPlans);
+        foreach ($profile->sqlEvents as $ev) {
+            $this->assertNotNull($ev->startNs);
+            $this->assertLessThanOrEqual($profile->wallNs, $ev->startNs + $ev->ns);
+        }
+
+        [$chkRc, $chkOut] = self::runShell([PHP_BINARY, self::binPath(), 'check', $out, '--no-full-scans']);
+        $this->assertSame(0, $chkRc, $chkOut);
+    }
 }

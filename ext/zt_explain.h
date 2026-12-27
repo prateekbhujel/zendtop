@@ -435,6 +435,7 @@ static void zt_stmt_bind_record_pdo(uint32_t stmt_handle, zval *key, zval *val, 
             p->sval = NULL;
             p->sval_len = 0;
             p->pdo_type = pdo_type;
+            p->is_bind_param = is_bind_param;
             zt_explain_param_from_zval(p, val);
             if (is_bind_param) {
                 zt_explain_param_fill_placeholder(p, pdo_type);
@@ -456,6 +457,7 @@ static void zt_stmt_bind_record_pdo(uint32_t stmt_handle, zval *key, zval *val, 
         p->name_len = p->name ? Z_STRLEN_P(key) : 0;
     }
     p->pdo_type = pdo_type;
+    p->is_bind_param = is_bind_param;
     zt_explain_param_from_zval(p, val);
     if (is_bind_param) {
         zt_explain_param_fill_placeholder(p, pdo_type);
@@ -486,6 +488,7 @@ static void zt_stmt_bind_record_mysqli(uint32_t stmt_handle, zend_execute_data *
     for (uint32_t i = 0; i < count; i++) {
         zt_explain_param_t *p = &e->params[e->param_count++];
         p->is_named = false;
+        p->is_bind_param = true;
         p->index = (int64_t)(i + 1);
         zt_explain_param_from_zval(p, ZEND_CALL_ARG(ex, first_val_arg + i));
         /* bind_param binds by reference; if variable is null at bind time, use a typed non-null placeholder. */
@@ -989,7 +992,305 @@ static char *zt_sanitize_explain_json(const char *src, size_t len, const char *d
 
 /* ---- Plan Store & Deduplication ---- */
 
-static uint64_t zt_explain_shape_hash(uint32_t conn_id, const char *driver, const char *sql, size_t len) {
+#define ZT_SQL_PAT_LIKE 1U
+#define ZT_SQL_PAT_GLOB 2U
+
+static uint8_t zt_sql_pattern_flags(const char *sql, size_t len, const char *driver) {
+    bool pgsql = strcmp(driver, "pgsql") == 0;
+    bool sqlite = strcmp(driver, "sqlite") == 0;
+    bool mysql = strcmp(driver, "mysql") == 0;
+    uint8_t flags = 0;
+    size_t i = 0;
+
+    while (i < len) {
+        unsigned char c = (unsigned char)sql[i];
+        if ((c == '-' && i + 1 < len && sql[i + 1] == '-') || (mysql && c == '#')) {
+            i += (c == '-') ? 2 : 1;
+            while (i < len && sql[i] != '\n' && sql[i] != '\r') i++;
+            continue;
+        }
+        if (c == '/' && i + 1 < len && sql[i + 1] == '*') {
+            i += 2;
+            size_t depth = 1;
+            while (depth > 0 && i < len) {
+                if (i + 1 < len && sql[i] == '*' && sql[i + 1] == '/') {
+                    depth--;
+                    i += 2;
+                } else if (pgsql && i + 1 < len && sql[i] == '/' && sql[i + 1] == '*') {
+                    depth++;
+                    i += 2;
+                } else {
+                    i++;
+                }
+            }
+            continue;
+        }
+        if (c == '\'' || c == '"') {
+            char q = (char)c;
+            i++;
+            while (i < len) {
+                if (!sqlite && sql[i] == '\\' && i + 1 < len) {
+                    i += 2;
+                    continue;
+                }
+                if (sql[i] == q) {
+                    i++;
+                    if (i < len && sql[i] == q) {
+                        i++;
+                        continue;
+                    }
+                    break;
+                }
+                i++;
+            }
+            continue;
+        }
+        if (c == '`' || (sqlite && c == '[')) {
+            char q = (c == '[') ? ']' : '`';
+            i++;
+            while (i < len) {
+                if (sql[i] == q) {
+                    i++;
+                    if (q == '`' && i < len && sql[i] == '`') {
+                        i++;
+                        continue;
+                    }
+                    break;
+                }
+                i++;
+            }
+            continue;
+        }
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_') {
+            size_t start = i;
+            i++;
+            while (i < len && zt_is_ident_char((unsigned char)sql[i])) i++;
+            size_t wlen = i - start;
+            const char *w = sql + start;
+            if (zt_explain_word_eq(w, wlen, "LIKE")
+                || zt_explain_word_eq(w, wlen, "ILIKE")
+                || zt_explain_word_eq(w, wlen, "SIMILAR")
+                || zt_explain_word_eq(w, wlen, "REGEXP")
+                || zt_explain_word_eq(w, wlen, "RLIKE")
+            ) {
+                flags |= ZT_SQL_PAT_LIKE;
+            } else if (zt_explain_word_eq(w, wlen, "GLOB")) {
+                flags |= ZT_SQL_PAT_GLOB;
+            }
+            continue;
+        }
+        i++;
+    }
+    return flags;
+}
+
+static char zt_explain_str_pattern_tag(const char *s, size_t len, uint8_t pat_flags) {
+    if (!pat_flags) {
+        return 'S';
+    }
+    if (len == 0) {
+        return 'E';
+    }
+    unsigned char c0 = (unsigned char)s[0];
+    bool has_like = (pat_flags & ZT_SQL_PAT_LIKE) != 0;
+    bool has_glob = (pat_flags & ZT_SQL_PAT_GLOB) != 0;
+    if ((has_like && (c0 == '%' || c0 == '_'))
+        || (has_glob && (c0 == '*' || c0 == '?' || c0 == '['))
+        || c0 == 0xff
+    ) {
+        return 'W';
+    }
+    for (size_t i = 1; i < len; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if ((has_like && (c == '%' || c == '_'))
+            || (has_glob && (c == '*' || c == '?' || c == '['))
+        ) {
+            return 'P';
+        }
+    }
+    return 'S';
+}
+
+/* Classify inline string literals when a query uses LIKE/GLOB/etc., so
+ * `LIKE 'sku-1%'` and `LIKE '%-1'` never share a cached plan. */
+static uint64_t zt_explain_hash_literal_patterns(
+    uint64_t h,
+    const char *sql,
+    size_t len,
+    const char *driver,
+    uint8_t pat_flags
+) {
+    if (!pat_flags) {
+        return h;
+    }
+    bool pgsql = strcmp(driver, "pgsql") == 0;
+    bool sqlite = strcmp(driver, "sqlite") == 0;
+    bool mysql = strcmp(driver, "mysql") == 0;
+    bool has_like = (pat_flags & ZT_SQL_PAT_LIKE) != 0;
+    bool has_glob = (pat_flags & ZT_SQL_PAT_GLOB) != 0;
+
+    h = zt_fnv1a_bytes(h, "\x02", 1);
+    size_t i = 0;
+    while (i < len) {
+        unsigned char c = (unsigned char)sql[i];
+        if ((c == '-' && i + 1 < len && sql[i + 1] == '-') || (mysql && c == '#')) {
+            i += (c == '-') ? 2 : 1;
+            while (i < len && sql[i] != '\n' && sql[i] != '\r') i++;
+            continue;
+        }
+        if (c == '/' && i + 1 < len && sql[i + 1] == '*') {
+            i += 2;
+            size_t depth = 1;
+            while (depth > 0 && i < len) {
+                if (i + 1 < len && sql[i] == '*' && sql[i + 1] == '/') {
+                    depth--;
+                    i += 2;
+                } else if (pgsql && i + 1 < len && sql[i] == '/' && sql[i + 1] == '*') {
+                    depth++;
+                    i += 2;
+                } else {
+                    i++;
+                }
+            }
+            continue;
+        }
+        if (c == '\'' || (mysql && c == '"')) {
+            char q = (char)c;
+            i++;
+            bool empty = true;
+            bool leading_wild = false;
+            bool any_wild = false;
+            while (i < len) {
+                unsigned char ch;
+                if (!sqlite && sql[i] == '\\' && i + 1 < len) {
+                    ch = (unsigned char)sql[i + 1];
+                    i += 2;
+                } else if (sql[i] == q) {
+                    i++;
+                    if (i < len && sql[i] == q) {
+                        ch = (unsigned char)q;
+                        i++;
+                    } else {
+                        break;
+                    }
+                } else {
+                    ch = (unsigned char)sql[i++];
+                }
+                bool is_wild = (has_like && (ch == '%' || ch == '_'))
+                    || (has_glob && (ch == '*' || ch == '?' || ch == '['));
+                if (empty) {
+                    empty = false;
+                    if (is_wild || ch == 0xff) leading_wild = true;
+                } else if (is_wild) {
+                    any_wild = true;
+                }
+            }
+            char tag = empty ? 'E' : (leading_wild ? 'W' : (any_wild ? 'P' : 'S'));
+            h = zt_fnv1a_bytes(h, &tag, 1);
+            continue;
+        }
+        if (c == '"' || c == '`' || (sqlite && c == '[')) {
+            char q = (c == '[') ? ']' : (char)c;
+            i++;
+            while (i < len) {
+                if (sql[i] == q) {
+                    i++;
+                    if (q != ']' && i < len && sql[i] == q) {
+                        i++;
+                        continue;
+                    }
+                    break;
+                }
+                i++;
+            }
+            continue;
+        }
+        i++;
+    }
+    return h;
+}
+
+static uint64_t zt_explain_hash_params(
+    uint64_t h,
+    zval *direct_params,
+    const zt_explain_param_t *saved_params,
+    uint32_t saved_param_count,
+    uint8_t pat_flags
+) {
+    if (direct_params && Z_TYPE_P(direct_params) == IS_ARRAY) {
+        HashTable *ht = Z_ARRVAL_P(direct_params);
+        uint32_t n = zend_hash_num_elements(ht);
+        h = zt_fnv1a_bytes(h, "\x01", 1);
+        h = zt_fnv1a_bytes(h, (const char *)&n, sizeof(n));
+        zend_ulong num_key;
+        zend_string *str_key;
+        zval *val;
+        ZEND_HASH_FOREACH_KEY_VAL(ht, num_key, str_key, val) {
+            if (str_key) {
+                const char *kn = ZSTR_VAL(str_key);
+                size_t kl = ZSTR_LEN(str_key);
+                if (kl > 0 && kn[0] == ':') { kn++; kl--; }
+                h = zt_fnv1a_bytes(h, "K", 1);
+                h = zt_fnv1a_bytes(h, kn, kl);
+            } else {
+                uint64_t idx = (uint64_t)num_key;
+                h = zt_fnv1a_bytes(h, "I", 1);
+                h = zt_fnv1a_bytes(h, (const char *)&idx, sizeof(idx));
+            }
+            ZVAL_DEREF(val);
+            char tag = 'N';
+            switch (Z_TYPE_P(val)) {
+                case IS_NULL:   tag = 'N'; break;
+                case IS_TRUE:   tag = 'T'; break;
+                case IS_FALSE:  tag = 'F'; break;
+                case IS_LONG:
+                case IS_DOUBLE: tag = '#'; break;
+                case IS_STRING: tag = zt_explain_str_pattern_tag(Z_STRVAL_P(val), Z_STRLEN_P(val), pat_flags); break;
+                default:        tag = '?'; break;
+            }
+            h = zt_fnv1a_bytes(h, &tag, 1);
+        } ZEND_HASH_FOREACH_END();
+    } else if (saved_params && saved_param_count > 0) {
+        h = zt_fnv1a_bytes(h, "\x01", 1);
+        h = zt_fnv1a_bytes(h, (const char *)&saved_param_count, sizeof(saved_param_count));
+        for (uint32_t i = 0; i < saved_param_count; i++) {
+            const zt_explain_param_t *p = &saved_params[i];
+            if (p->is_named && p->name) {
+                const char *kn = p->name;
+                size_t kl = p->name_len;
+                if (kl > 0 && kn[0] == ':') { kn++; kl--; }
+                h = zt_fnv1a_bytes(h, "K", 1);
+                h = zt_fnv1a_bytes(h, kn, kl);
+            } else {
+                uint64_t idx = p->index > 0 ? (uint64_t)(p->index - 1) : 0;
+                h = zt_fnv1a_bytes(h, "I", 1);
+                h = zt_fnv1a_bytes(h, (const char *)&idx, sizeof(idx));
+            }
+            char tag = 'N';
+            switch (p->val_type) {
+                case 0: tag = 'N'; break;
+                case 1: tag = p->lval ? 'T' : 'F'; break;
+                case 2:
+                case 3: tag = '#'; break;
+                case 4: tag = zt_explain_str_pattern_tag(p->sval ? p->sval : "", p->sval_len, pat_flags); break;
+                default: tag = 'N'; break;
+            }
+            h = zt_fnv1a_bytes(h, &tag, 1);
+        }
+    }
+    return h;
+}
+
+static uint64_t zt_explain_shape_hash(
+    uint32_t conn_id,
+    const char *driver,
+    const char *sql,
+    size_t len,
+    uint8_t pat_flags,
+    zval *direct_params,
+    const zt_explain_param_t *saved_params,
+    uint32_t saved_param_count
+) {
     size_t red_len = 0;
     /* Preserve double-quoted identifiers on SQLite as well as PostgreSQL so two
      * queries against different quoted tables/columns never share a cached plan. */
@@ -1021,6 +1322,8 @@ static uint64_t zt_explain_shape_hash(uint32_t conn_id, const char *driver, cons
     } else {
         h = zt_fnv1a_bytes(h, sql, len);
     }
+    h = zt_explain_hash_literal_patterns(h, sql, len, driver, pat_flags);
+    h = zt_explain_hash_params(h, direct_params, saved_params, saved_param_count, pat_flags);
     return h ? h : 1ULL;
 }
 
@@ -1785,10 +2088,19 @@ static void zt_explain_drain_conn(zend_object *filter_conn) {
     if (!ZTG(explain_enabled) || ZTG(in_explain) || ZTG(pending_explain_count) == 0) {
         return;
     }
-    /* At {main} exit the exception belongs to the application. The EXPLAIN
-     * guard may only clear exceptions raised by the profiler itself. */
-    if (EG(exception) || !EG(objects_store).object_buckets) {
+    if (!EG(objects_store).object_buckets) {
         return;
+    }
+    /* At {main} exit a real exception belongs to the application. Only UnwindExit /
+     * GracefulExit from exit() may be temporarily saved and restored to drain plans
+     * while {main}'s DB connections are still alive. */
+    bool saved_exit_unwind = false;
+    if (EG(exception)) {
+        if (filter_conn != NULL || (!zend_is_unwind_exit(EG(exception)) && !zend_is_graceful_exit(EG(exception)))) {
+            return;
+        }
+        zend_exception_save();
+        saved_exit_unwind = true;
     }
 
     zt_explain_guard_t guard;
@@ -1808,6 +2120,10 @@ static void zt_explain_drain_conn(zend_object *filter_conn) {
             continue;
         }
         if (pe->conn_kind == ZT_CONN_PDO) {
+            /* Never drain MySQL PDO mid-request (e.g. on commit/rollback) so SHOW WARNINGS stays untouched. */
+            if (filter_conn && strcmp(pe->driver, "mysql") == 0) {
+                continue;
+            }
             if (strcmp(pe->driver, "sqlite") != 0 && zt_explain_pdo_in_tx(pe->conn_obj)) {
                 continue;
             }
@@ -1841,6 +2157,9 @@ static void zt_explain_drain_conn(zend_object *filter_conn) {
     }
 
     zt_explain_guard_leave(&guard);
+    if (saved_exit_unwind) {
+        zend_exception_restore();
+    }
 }
 
 /* ---- Main Entry Point Called From zt_handle_sql ---- */
@@ -2016,6 +2335,11 @@ static void zt_explain_maybe_capture(
         eff_driver = zt_explain_pdo_driver_fallback(conn_obj);
         zt_explain_guard_leave(&dg);
     }
+    /* Always defer MySQL PDO EXPLAINs just like mysqli so EXPLAIN's Note 1003 never
+     * replaces application warnings visible via SHOW WARNINGS / @@warning_count. */
+    if (conn_kind == ZT_CONN_PDO && strcmp(eff_driver, "mysql") == 0) {
+        must_defer = true;
+    }
 
     size_t trim_len = 0;
     if (!zt_sql_is_safe_to_explain(sql_str, sql_len, eff_driver, &trim_len)) {
@@ -2027,7 +2351,32 @@ static void zt_explain_maybe_capture(
         return;
     }
 
-    uint64_t shape_hash = zt_explain_shape_hash(conn_id, eff_driver, sql_str, trim_len);
+    /* Replaying a parameter object can run application code in __toString().
+     * Keep the SQL event, but fail closed before cache lookup so an opaque object
+     * cannot borrow a cached plan from a different scalar value. */
+    if (direct_params) {
+        zval *param;
+        ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(direct_params), param) {
+            ZVAL_DEREF(param);
+            if (Z_TYPE_P(param) > IS_STRING) return;
+        } ZEND_HASH_FOREACH_END();
+    }
+
+    uint8_t pat_flags = zt_sql_pattern_flags(sql_str, trim_len, eff_driver);
+    if (pat_flags != 0 && !direct_params && saved_params && saved_param_count > 0) {
+        for (uint32_t i = 0; i < saved_param_count; i++) {
+            if (saved_params[i].is_bind_param) {
+                /* bindParam() binds by reference, so the snapshot captured at bind time
+                 * may no longer reflect the pattern executed here. Fail closed. */
+                return;
+            }
+        }
+    }
+
+    uint64_t shape_hash = zt_explain_shape_hash(
+        conn_id, eff_driver, sql_str, trim_len, pat_flags,
+        direct_params, saved_params, saved_param_count
+    );
     ev->plan_hash = shape_hash;
 
     int32_t existing = zt_explain_find_plan(shape_hash);
@@ -2040,16 +2389,6 @@ static void zt_explain_maybe_capture(
     }
     if (zt_explain_is_pending(shape_hash)) {
         return;
-    }
-
-    /* Replaying a parameter object can run application code in __toString().
-     * Keep the SQL event, but only pass scalar values and NULL to the driver. */
-    if (direct_params) {
-        zval *param;
-        ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(direct_params), param) {
-            ZVAL_DEREF(param);
-            if (Z_TYPE_P(param) > IS_STRING) return;
-        } ZEND_HASH_FOREACH_END();
     }
 
     if (must_defer) {

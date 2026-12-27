@@ -188,6 +188,13 @@ class SqlPlanAnalyzer
 
         self::walkMysqlNode($decoded['query_block'], $ctx, 0, false, false);
 
+        if ([] === $ctx['steps'] && \is_string($decoded['query_block']['message'] ?? null)) {
+            $msg = trim(Format::sanitizeText($decoded['query_block']['message']));
+            if ('' !== $msg) {
+                $ctx['steps'][] = $msg;
+            }
+        }
+
         if ([] === $ctx['steps']) {
             return null;
         }
