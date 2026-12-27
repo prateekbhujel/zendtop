@@ -108,6 +108,15 @@ abstract class TestCase
         }
     }
 
+    public static function assertLessThanOrEqual(int|float $expected, int|float $actual, string $message = ''): void
+    {
+        self::$assertionCount++;
+        if (!($actual <= $expected)) {
+            $detail = sprintf('Failed asserting that %s is <= %s.', (string) $actual, (string) $expected);
+            self::fail('' !== $message ? "{$message} ({$detail})" : $detail);
+        }
+    }
+
     /** @param array<mixed>|\Countable $haystack */
     public static function assertCount(int $expectedCount, array|\Countable $haystack, string $message = ''): void
     {

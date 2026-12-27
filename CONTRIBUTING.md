@@ -19,7 +19,7 @@ composer install
 composer test
 ```
 
-To include the PostgreSQL regression tests, enable `pdo_pgsql` and set `ZENDTOP_TEST_PG_DSN` to a test database such as `pgsql:dbname=zendtop_test`. The tests use read-only queries and need no tables.
+To include the PostgreSQL regression tests, enable `pdo_pgsql` and set `ZENDTOP_TEST_PG_DSN` to a test database such as `pgsql:dbname=zendtop_test`. To include the MySQL regression tests, enable `pdo_mysql` and set `ZENDTOP_TEST_MYSQL_DSN` (plus optional `ZENDTOP_TEST_MYSQL_USER` and `ZENDTOP_TEST_MYSQL_PASSWORD`). The tests use read-only queries and need no tables.
 
 ## Layout
 

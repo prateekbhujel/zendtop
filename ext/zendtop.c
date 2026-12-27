@@ -261,6 +261,7 @@ typedef struct {
     uint32_t last_child_func_id;
     uint32_t last_child_node_id;
     uint64_t start_ns;
+    uint64_t explain_ns_at_entry;
     uint64_t child_ns;
     uint64_t paused_at_entry;
     uint64_t child_alloc;
@@ -391,6 +392,7 @@ typedef struct {
     char *sval;
     size_t sval_len;
     int64_t pdo_type;
+    bool is_bind_param;
 } zt_explain_param_t;
 
 typedef struct {
@@ -2262,6 +2264,7 @@ static bool zt_push_frame(uint32_t func_id, void *marker, bool is_gen_resume) {
     frame->last_child_func_id = UINT32_MAX;
     frame->last_child_node_id = UINT32_MAX;
     frame->start_ns = zt_now_ns();
+    frame->explain_ns_at_entry = ZTG(explain_ns);
     frame->child_ns = 0;
     frame->paused_at_entry = st->paused_ns;
     frame->child_alloc = 0;
@@ -4410,6 +4413,7 @@ static zend_never_inline void zendtop_user_fcall_begin(zend_execute_data *execut
     frame->last_child_func_id = UINT32_MAX;
     frame->last_child_node_id = UINT32_MAX;
     frame->start_ns = zt_now_ns();
+    frame->explain_ns_at_entry = ZTG(explain_ns);
     frame->child_ns = 0;
     frame->paused_at_entry = st->paused_ns;
     frame->child_alloc = 0;
@@ -4531,7 +4535,10 @@ static void zendtop_fcall_end(zend_execute_data *execute_data, zval *retval) {
     }
 
     zt_func_t *f = &ZTG(funcs)[frame->func_id];
-    uint64_t start_offset_ns = frame->start_ns - ZTG(request_start_ns);
+    uint64_t raw_start_offset = frame->start_ns >= ZTG(request_start_ns)
+        ? (frame->start_ns - ZTG(request_start_ns)) : 0;
+    uint64_t start_offset_ns = raw_start_offset >= frame->explain_ns_at_entry
+        ? (raw_start_offset - frame->explain_ns_at_entry) : 0;
     uint64_t incl_alloc = frame->self_alloc_acc + frame->child_alloc;
     if (UNEXPECTED(f->sql_kind != ZT_SQL_NONE)) {
         zt_handle_sql(execute_data, retval, f->sql_kind, start_offset_ns, elapsed, incl_alloc);
