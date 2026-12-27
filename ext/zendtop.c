@@ -397,6 +397,7 @@ typedef struct {
     uint32_t stmt_handle;
     zend_object *conn_obj;
     uint32_t conn_handle;
+    uint32_t conn_id;
     uint8_t conn_kind;
 } zt_stmt_conn_entry_t;
 
@@ -410,6 +411,7 @@ typedef struct {
     uint64_t shape_hash;
     zend_object *conn_obj;
     uint32_t conn_handle;
+    uint32_t conn_id;
     uint8_t conn_kind;
     const char *driver;
     char *sql;
@@ -722,6 +724,8 @@ ZEND_BEGIN_MODULE_GLOBALS(zendtop)
     uint32_t stmt_bind_count;
     uint32_t stmt_bind_cap;
     uint32_t stmt_bind_cursor;
+    HashTable *explain_conn_ids;
+    uint32_t explain_conn_seq;
     uint64_t sampler_last_ns;
     uint64_t sampler_total_samples;
     uint64_t sampler_dropped;
@@ -7038,6 +7042,8 @@ static PHP_RINIT_FUNCTION(zendtop) {
     ZTG(stmt_bind_count) = 0;
     ZTG(stmt_bind_cap) = 0;
     ZTG(stmt_bind_cursor) = 0;
+    ZTG(explain_conn_ids) = NULL;
+    ZTG(explain_conn_seq) = 0;
     {
         bool exp = ZTG(ini_explain);
         if (!exp && !has_ini_scope) {

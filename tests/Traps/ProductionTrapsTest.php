@@ -1473,4 +1473,120 @@ PHP);
         $this->assertStringContainsString('[FAIL] SQL full scans', $chkOut2);
         $this->assertStringContainsString('users', $chkOut2);
     }
+
+    public function testTrap13ExplainPlanCacheKeysPerDatabaseConnection(): void
+    {
+        $workDir = $this->tmpDir().'/trap13_per_conn_explain';
+        mkdir($workDir, 0700, true);
+
+        // 1. Two concurrent PDO SQLite connections running the exact same SQL from the same helper:
+        //    $db1 has an index on email, $db2 does not. Repeated queries on $db1 still reuse $db1's plan,
+        //    while $db2 must get its own plan and fail --no-full-scans.
+        $twoConns = $workDir.'/two_conns.php';
+        file_put_contents($twoConns, <<<'PHP'
+<?php
+function findUser(PDO $pdo, string $email): array {
+    $st = $pdo->prepare('SELECT * FROM "users" WHERE "email" = ?');
+    $st->execute([$email]);
+    return $st->fetchAll();
+}
+
+$db1 = new PDO('sqlite::memory:');
+$db1->exec('CREATE TABLE "users" ("id" INTEGER PRIMARY KEY, "email" TEXT)');
+$db1->exec('CREATE INDEX "idx_users_email" ON "users" ("email")');
+$db1->exec('INSERT INTO "users" ("email") VALUES (\'a@test.local\'), (\'b@test.local\')');
+
+$db2 = new PDO('sqlite::memory:');
+$db2->exec('CREATE TABLE "users" ("id" INTEGER PRIMARY KEY, "email" TEXT)');
+$db2->exec('INSERT INTO "users" ("email") VALUES (\'a@test.local\')');
+
+// Two calls on $db1 (should share 1 cached plan) + one call on $db2 (must capture a 2nd plan).
+findUser($db1, 'a@test.local');
+findUser($db1, 'b@test.local');
+findUser($db2, 'a@test.local');
+PHP);
+
+        $twoZtp = $workDir.'/two_conns.ztp';
+        [$rc1, $out1, $err1] = self::runShell([
+            PHP_BINARY, self::binPath(), 'run', '--summary', '-o', $twoZtp, '--', PHP_BINARY, $twoConns,
+        ]);
+        $this->assertSame(0, $rc1, $err1.$out1);
+
+        $p1 = ProfileLoader::loadFile($twoZtp);
+        $this->assertCount(2, $p1->sqlPlans, 'Two connections running the same query must get 2 plans (while repeated queries on db1 share 1)');
+        $this->assertSame(1, $p1->sqlFullScanCount());
+        $this->assertStringContainsString('[SCAN]', $out1);
+
+        [$chkRc1, $chkOut1] = self::runShell([PHP_BINARY, self::binPath(), 'check', $twoZtp, '--no-full-scans']);
+        $this->assertSame(1, $chkRc1, $chkOut1);
+        $this->assertStringContainsString('[FAIL] SQL full scans', $chkOut1);
+
+        // 2. Sequential PDO SQLite connections where $db1 is destroyed before $db2 is opened
+        //    so PHP reuses the exact same zend_object* / handle slot.
+        $recycled = $workDir.'/recycled_conn.php';
+        file_put_contents($recycled, <<<'PHP'
+<?php
+$db = new PDO('sqlite::memory:');
+$db->exec('CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT)');
+$db->exec('CREATE INDEX idx_users_email ON users (email)');
+$db->exec("INSERT INTO users (email) VALUES ('a@test.local')");
+$db->query("SELECT * FROM users WHERE email = 'a@test.local'")->fetchAll();
+$db = null;
+gc_collect_cycles();
+
+$db = new PDO('sqlite::memory:');
+$db->exec('CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT)');
+$db->exec("INSERT INTO users (email) VALUES ('b@test.local')");
+$db->query("SELECT * FROM users WHERE email = 'b@test.local'")->fetchAll();
+PHP);
+
+        $recycledZtp = $workDir.'/recycled_conn.ztp';
+        [$rc2, $out2, $err2] = self::runShell([
+            PHP_BINARY, self::binPath(), 'run', '--summary', '-o', $recycledZtp, '--', PHP_BINARY, $recycled,
+        ]);
+        $this->assertSame(0, $rc2, $err2.$out2);
+
+        $p2 = ProfileLoader::loadFile($recycledZtp);
+        $this->assertCount(2, $p2->sqlPlans, 'Closing db1 and opening db2 in the recycled object handle must still produce distinct plans');
+        $this->assertSame(1, $p2->sqlFullScanCount());
+
+        [$chkRc2, $chkOut2] = self::runShell([PHP_BINARY, self::binPath(), 'check', $recycledZtp, '--no-full-scans']);
+        $this->assertSame(1, $chkRc2, $chkOut2);
+        $this->assertStringContainsString('[FAIL] SQL full scans', $chkOut2);
+
+        // 3. Two SQLite3 native connections (sequentially recycled) must also stay distinct.
+        if (\class_exists(\SQLite3::class)) {
+            $sq3 = $workDir.'/sqlite3_recycled.php';
+            file_put_contents($sq3, <<<'PHP'
+<?php
+$db = new SQLite3(':memory:');
+$db->exec('CREATE TABLE items (id INTEGER PRIMARY KEY, sku TEXT)');
+$db->exec('CREATE INDEX idx_items_sku ON items (sku)');
+$db->exec("INSERT INTO items (sku) VALUES ('A1')");
+$db->query("SELECT * FROM items WHERE sku = 'A1'")->fetchArray();
+$db->close();
+$db = null;
+gc_collect_cycles();
+
+$db = new SQLite3(':memory:');
+$db->exec('CREATE TABLE items (id INTEGER PRIMARY KEY, sku TEXT)');
+$db->exec("INSERT INTO items (sku) VALUES ('B2')");
+$db->query("SELECT * FROM items WHERE sku = 'B2'")->fetchArray();
+$db->close();
+PHP);
+
+            $sq3Ztp = $workDir.'/sqlite3_recycled.ztp';
+            [$rc3, $out3, $err3] = self::runShell([
+                PHP_BINARY, self::binPath(), 'run', '--summary', '-o', $sq3Ztp, '--', PHP_BINARY, $sq3,
+            ]);
+            $this->assertSame(0, $rc3, $err3.$out3);
+
+            $p3 = ProfileLoader::loadFile($sq3Ztp);
+            $this->assertCount(2, $p3->sqlPlans, 'Recycled SQLite3 connections must capture independent plans');
+            $this->assertSame(1, $p3->sqlFullScanCount());
+
+            [$chkRc3, $chkOut3] = self::runShell([PHP_BINARY, self::binPath(), 'check', $sq3Ztp, '--no-full-scans']);
+            $this->assertSame(1, $chkRc3, $chkOut3);
+        }
+    }
 }
