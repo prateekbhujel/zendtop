@@ -346,6 +346,144 @@ PHP;
         $this->assertStringContainsString('job failed', $err);
     }
 
+    public function testRunPreservesExplicitEmptyPhpIniScanDir(): void
+    {
+        $script = $this->tmpDir().'/scan_files.php';
+        file_put_contents($script, '<?php echo "SCANNED=" . json_encode(php_ini_scanned_files() ?: "") . "\n";');
+
+        $parseScanned = static function (string $out): array {
+            if (1 !== preg_match('/SCANNED=(".*")/', $out, $m)) {
+                return [];
+            }
+            $raw = json_decode($m[1], true, 512, \JSON_THROW_ON_ERROR);
+            if (!\is_string($raw) || '' === trim($raw)) {
+                return [];
+            }
+
+            return array_values(array_filter(array_map('trim', explode(',', $raw)), static fn (string $s): bool => '' !== $s));
+        };
+
+        $runWithCurrentEnv = static function (array $cmd, ?array $env = null): array {
+            $proc = proc_open($cmd, [0 => ['file', self::nullDevice(), 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes, null, $env);
+            $out = (string) stream_get_contents($pipes[1]);
+            $err = (string) stream_get_contents($pipes[2]);
+            fclose($pipes[1]);
+            fclose($pipes[2]);
+
+            return [proc_close($proc), $out, $err];
+        };
+
+        // Explicit empty PHP_INI_SCAN_DIR must scan ONLY zendtop's temporary 99-zendtop.ini.
+        // Note: PHP's proc_open() omits empty values from explicit $env arrays, so inherit via putenv().
+        if ('Windows' !== \PHP_OS_FAMILY) {
+            $prevScan = getenv('PHP_INI_SCAN_DIR');
+            putenv('PHP_INI_SCAN_DIR=');
+            try {
+                [$rcEmpty, $outEmpty, $errEmpty] = $runWithCurrentEnv([
+                    PHP_BINARY, self::binPath(), 'run', '--summary', '--', PHP_BINARY, $script,
+                ]);
+            } finally {
+                putenv(false === $prevScan ? 'PHP_INI_SCAN_DIR' : 'PHP_INI_SCAN_DIR='.$prevScan);
+            }
+            $this->assertSame(0, $rcEmpty, $errEmpty);
+            $scannedEmpty = $parseScanned($outEmpty);
+            $this->assertCount(1, $scannedEmpty, 'Expected only 99-zendtop.ini, got: '.implode(', ', $scannedEmpty));
+            $this->assertSame('99-zendtop.ini', basename($scannedEmpty[0]));
+        }
+
+        // Explicit non-empty PHP_INI_SCAN_DIR keeps that directory plus 99-zendtop.ini without system conf.d.
+        $customDir = $this->tmpDir().'/custom-ini';
+        mkdir($customDir, 0700, true);
+        file_put_contents($customDir.'/10-custom.ini', "; test marker\n");
+        [$rcCustom, $outCustom, $errCustom] = self::runShell(
+            [PHP_BINARY, self::binPath(), 'run', '--summary', '--', PHP_BINARY, $script],
+            ['PHP_INI_SCAN_DIR' => $customDir],
+        );
+        $this->assertSame(0, $rcCustom, $errCustom);
+        $scannedCustom = array_map('basename', $parseScanned($outCustom));
+        $this->assertSame(['10-custom.ini', '99-zendtop.ini'], $scannedCustom);
+
+        // Unset PHP_INI_SCAN_DIR still preserves PHP's compiled-in default scan directory.
+        $unsetEnv = getenv();
+        foreach (array_keys($unsetEnv) as $k) {
+            if (0 === strcasecmp((string) $k, 'PHP_INI_SCAN_DIR')) {
+                unset($unsetEnv[$k]);
+            }
+        }
+        [$rcPlain, $outPlain] = $runWithCurrentEnv([PHP_BINARY, $script], $unsetEnv);
+        $this->assertSame(0, $rcPlain);
+        $defaultScanned = $parseScanned($outPlain);
+        if ([] !== $defaultScanned) {
+            [$rcUnset, $outUnset, $errUnset] = $runWithCurrentEnv(
+                [PHP_BINARY, self::binPath(), 'run', '--summary', '--', PHP_BINARY, $script],
+                $unsetEnv,
+            );
+            $this->assertSame(0, $rcUnset, $errUnset);
+            $scannedUnset = $parseScanned($outUnset);
+            $this->assertGreaterThan(\count($defaultScanned), \count($scannedUnset));
+            $this->assertContains($defaultScanned[0], $scannedUnset);
+        }
+    }
+
+    public function testScaleCapturesSubprocessWorkAndFlagsIntermediateSpikes(): void
+    {
+        // Issue #41: scale must propagate INI capture to PHP subprocesses and merge child profiles.
+        $childScript = $this->tmpDir().'/scale_child.php';
+        file_put_contents($childScript, <<<'PHP'
+<?php
+if ($argc === 2) {
+    $cmd = [PHP_BINARY, __FILE__, $argv[1], 'child'];
+    exit(proc_close(proc_open($cmd, [STDIN, STDOUT, STDERR], $pipes)));
+}
+$db = new PDO('sqlite::memory:');
+$n = (int) $argv[1];
+for ($i = 0; $i < $n * $n; ++$i) {
+    $db->query("SELECT $i");
+}
+PHP);
+
+        [$rcSub, $outSub, $errSub] = self::runShell([
+            PHP_BINARY, self::binPath(), 'scale', '--sizes=10,20,40', '--json', '--no-quadratic', '--max-sql-order=constant',
+            '--', PHP_BINARY, $childScript, '{n}',
+        ]);
+        $this->assertSame(1, $rcSub, $errSub.$outSub);
+        $subReport = json_decode($outSub, true, 512, \JSON_THROW_ON_ERROR);
+        $this->assertSame([100, 400, 1600], $subReport['totals']['sql']['values']);
+        $this->assertSame(\ZendTop\Profile\ScalingAnalyzer::ORDER_QUADRATIC, $subReport['totals']['sql']['order']);
+        $this->assertFalse($subReport['passed']);
+
+        // Issue #42: intermediate spikes that drop back to the starting count must be irregular, never O(1).
+        $spike = \ZendTop\Profile\ScalingAnalyzer::classifySeries([1, 1000, 2000], [1, 1000, 1], 'count', 5);
+        $this->assertSame(\ZendTop\Profile\ScalingAnalyzer::ORDER_IRREGULAR, $spike['order']);
+        $spikeSmallEnd = \ZendTop\Profile\ScalingAnalyzer::classifySeries([1, 1000, 2000], [10, 1000, 11], 'count', 5);
+        $this->assertSame(\ZendTop\Profile\ScalingAnalyzer::ORDER_IRREGULAR, $spikeSmallEnd['order']);
+        $flat = \ZendTop\Profile\ScalingAnalyzer::classifySeries([1, 1000, 2000], [5, 5, 5], 'count', 5);
+        $this->assertSame(\ZendTop\Profile\ScalingAnalyzer::ORDER_CONSTANT, $flat['order']);
+        $byteJitter = \ZendTop\Profile\ScalingAnalyzer::classifySeries([10, 50, 200], [10_000_000, 10_400_000, 10_000_000], 'bytes', 131_072);
+        $this->assertSame(\ZendTop\Profile\ScalingAnalyzer::ORDER_CONSTANT, $byteJitter['order']);
+
+        $thresholdScript = $this->tmpDir().'/threshold.php';
+        file_put_contents($thresholdScript, <<<'PHP'
+<?php
+$n = (int) $argv[1];
+$count = $n < 1024 ? $n : (int) ($argv[2] ?? 1);
+$db = new PDO('sqlite::memory:');
+for ($i = 0; $i < $count; ++$i) {
+    $db->query('SELECT 1')->fetchColumn();
+}
+PHP);
+        foreach ([1, 6] as $batchCount) {
+            [$rcSpike, $outSpike, $errSpike] = self::runShell([
+                PHP_BINARY, self::binPath(), 'scale', '--sizes=1,1000,2000', '--json', '--max-sql-order=constant',
+                '--', PHP_BINARY, $thresholdScript, '{n}', (string) $batchCount,
+            ]);
+            $this->assertSame(1, $rcSpike, $errSpike.$outSpike);
+            $rep = json_decode($outSpike, true, 512, \JSON_THROW_ON_ERROR);
+            $this->assertSame([1, 1000, $batchCount], $rep['totals']['sql']['values']);
+            $this->assertSame(\ZendTop\Profile\ScalingAnalyzer::ORDER_IRREGULAR, $rep['totals']['sql']['order']);
+        }
+    }
+
     public function testSubcommandHelpFlagsPrintUsageAndExitZero(): void
     {
         foreach (['run', 'serve', 'watch', 'view', 'diff', 'html', 'bench'] as $cmd) {

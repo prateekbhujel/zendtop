@@ -125,7 +125,13 @@ class Profile
         public readonly int $sampleDropped = 0,
         public readonly array $lineSamples = [],
         public readonly array $sqlPlans = [],
+        public readonly bool $partialSampleOnly = false,
     ) {}
+
+    public function hasUntracedProcesses(): bool
+    {
+        return $this->sampleOnly || $this->partialSampleOnly;
+    }
 
     public function hasSessionFinding(): bool
     {

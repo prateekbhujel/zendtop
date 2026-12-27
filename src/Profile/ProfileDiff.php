@@ -19,14 +19,23 @@ final readonly class ProfileDiff
         public Profile $after,
         public array $functions,
     ) {
+        $untraced = $before->hasUntracedProcesses() || $after->hasUntracedProcesses();
         $changed = $before->sampleOnly !== $after->sampleOnly
+            || $before->partialSampleOnly !== $after->partialSampleOnly
+            || $untraced
             || $before->internalsMode !== $after->internalsMode
             || ('custom' === $before->internalsMode && self::patterns($before) !== self::patterns($after));
-        $this->tracingNote = $changed
-            ? ($before->sampleOnly !== $after->sampleOnly
-                ? 'One profile used sample-only mode (I/O and exact call counts are not traced).'
-                : 'Tracing settings differ. Call counts and self time may shift.')
-            : null;
+        if ($before->partialSampleOnly || $after->partialSampleOnly) {
+            $this->tracingNote = 'At least one profile includes sample-only processes (I/O and exact call counts are incomplete).';
+        } elseif ($before->sampleOnly !== $after->sampleOnly) {
+            $this->tracingNote = 'One profile used sample-only mode (I/O and exact call counts are not traced).';
+        } elseif ($before->sampleOnly && $after->sampleOnly) {
+            $this->tracingNote = 'Both profiles used sample-only mode (I/O and exact call counts are not traced).';
+        } elseif ($changed) {
+            $this->tracingNote = 'Tracing settings differ. Call counts and self time may shift.';
+        } else {
+            $this->tracingNote = null;
+        }
         $this->workChanges = self::workChanges($before, $after);
     }
 
@@ -34,7 +43,7 @@ final readonly class ProfileDiff
     private static function workChanges(Profile $before, Profile $after): array
     {
         foreach ([$before, $after] as $profile) {
-            if ($profile->sampleOnly
+            if ($profile->hasUntracedProcesses()
                 || $profile->sqlDropped || $profile->httpDropped || $profile->redisDropped || $profile->nodesDropped
                 || $profile->totalSql !== \count($profile->sqlEvents)
                 || $profile->totalHttp !== \count($profile->httpEvents)

@@ -76,6 +76,9 @@ class SummaryPrinter
             $parts[] = 'Procs: '.$p->processes;
         }
         fwrite(\STDOUT, '  '.implode(' | ', $parts)."\n");
+        if ($p->partialSampleOnly) {
+            fwrite(\STDOUT, "  Partial capture. At least one process ran in sample-only mode (SQL, HTTP, Redis, and call counts are incomplete).\n");
+        }
         if ($p->sqlDropped || $p->httpDropped || $p->redisDropped || $p->nodesDropped) {
             $suffix = $p->nodesDropped ? " and {$p->nodesDropped} call nodes" : '';
             if ($p->redisDropped > 0) {

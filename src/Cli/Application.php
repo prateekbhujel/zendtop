@@ -307,14 +307,6 @@ class Application
         }
 
         $runDir = sys_get_temp_dir().\DIRECTORY_SEPARATOR.'zendtop-run-'.getmypid().'-'.bin2hex(random_bytes(4));
-        $iniDir = $runDir.\DIRECTORY_SEPARATOR.'ini';
-        if (!@mkdir($iniDir, 0700, true)) {
-            fwrite(\STDERR, "Cannot create temporary directory {$iniDir}.\n");
-            self::removeDirRecursive($runDir);
-
-            return 1;
-        }
-
         $tempFile = false;
         if (null === $outPath) {
             $outPath = $runDir.\DIRECTORY_SEPARATOR.'merged.ztp';
@@ -322,76 +314,24 @@ class Application
         }
 
         $enableExplain = !$sampleOnly && !$noExplain && '0' !== trim((string) getenv('ZENDTOP_EXPLAIN'));
-
-        // Write a temporary scan-dir INI so BOTH the parent command AND spawned PHP child
-        // processes (e.g. `php artisan test` -> `vendor/bin/phpunit`) inherit zendtop cleanly.
-        $iniLines = [];
-        if (!$preloaded) {
-            $iniLines[] = self::iniSetting('extension', $extPath);
-        }
-        $iniLines[] = 'zendtop.output=""';
-        $iniLines[] = self::iniSetting('zendtop.output_dir', $runDir);
-        // The private run directory needs every process's capture until the merge.
-        $iniLines[] = 'zendtop.max_files=0';
-        $iniLines[] = 'zendtop.trigger=""';
-        $iniLines[] = 'zendtop.explain='.($enableExplain ? '1' : '0');
-        array_push($iniLines, ...self::CAPTURE_SETTINGS);
-        if ($allInternals) {
-            $iniLines[] = 'zendtop.all_internals=1';
-        }
-        if ('' !== $internalsSpec) {
-            $iniLines[] = self::iniSetting('zendtop.internals', $internalsSpec);
-        }
-        if ($sampleMs > 0) {
-            $iniLines[] = 'zendtop.sample_interval_ms='.$sampleMs;
-        }
-        if ($sampleOnly) {
-            $iniLines[] = 'zendtop.sample_only=1';
-        }
-        $ini = implode("\n", $iniLines)."\n";
-        if (\strlen($ini) !== @file_put_contents($iniDir.\DIRECTORY_SEPARATOR.'99-zendtop.ini', $ini)) {
-            fwrite(\STDERR, "Cannot write temporary PHP configuration in {$iniDir}.\n");
+        $prepared = $this->prepareProcessCapture(
+            $cmdTokens,
+            $runDir,
+            $preloaded,
+            $extPath,
+            $enableExplain,
+            $allInternals,
+            $internalsSpec,
+            $sampleMs,
+            $sampleOnly,
+        );
+        if (null === $prepared) {
             self::removeDirRecursive($runDir);
 
             return 1;
         }
-
-        $execCmd = $this->buildRunCommand(
-            $cmdTokens,
-            $usesNoIni ? $extPath : null,
-            $usesNoIni ? $runDir : null,
-            $usesNoIni && $allInternals,
-            $usesNoIni ? $internalsSpec : '',
-            $usesNoIni ? $sampleMs : 0,
-            $usesNoIni && $sampleOnly,
-            $usesNoIni ? $enableExplain : null,
-        );
-
-        $env = getenv();
-        unset($env['ZENDTOP_OUT'], $env['ZENDTOP_TRIGGER'], $env['ZENDTOP_INTERNALS'], $env['ZENDTOP_ALL_INTERNALS'], $env['ZENDTOP_SAMPLE_MS'], $env['ZENDTOP_SAMPLE_ONLY'], $env['ZENDTOP_EXPLAIN']);
-        $env['ZENDTOP_OUT_DIR'] = $runDir;
-        $existingScan = $env['PHP_INI_SCAN_DIR'] ?? null;
-        if (\is_string($existingScan) && '' !== $existingScan) {
-            $env['PHP_INI_SCAN_DIR'] = $existingScan.\PATH_SEPARATOR.$iniDir;
-        } else {
-            // Leading PATH_SEPARATOR preserves PHP's compiled-in PHP_CONFIG_FILE_SCAN_DIR
-            $env['PHP_INI_SCAN_DIR'] = \PATH_SEPARATOR.$iniDir;
-        }
-        if ($allInternals) {
-            $env['ZENDTOP_ALL_INTERNALS'] = '1';
-        }
-        if ('' !== $internalsSpec) {
-            $env['ZENDTOP_INTERNALS'] = self::sanitizeIniValue($internalsSpec);
-        }
-        if ($sampleMs > 0) {
-            $env['ZENDTOP_SAMPLE_MS'] = (string) $sampleMs;
-        }
-        if ($sampleOnly) {
-            $env['ZENDTOP_SAMPLE_ONLY'] = '1';
-        }
-        if ($enableExplain) {
-            $env['ZENDTOP_EXPLAIN'] = '1';
-        }
+        $execCmd = $prepared['cmd'];
+        $env = $prepared['env'];
 
         try {
             $t0 = hrtime(true);
@@ -2271,6 +2211,115 @@ PHP;
     }
 
     /**
+     * Prepares a temporary scan-dir INI and environment so both the parent command
+     * and spawned PHP subprocesses inherit zendtop configuration.
+     *
+     * @param list<string>          $cmdTokens
+     * @param array<string, string> $extraEnv
+     * @return array{cmd: list<string>, env: array<string, string>}|null
+     */
+    public function prepareProcessCapture(
+        array $cmdTokens,
+        string $runDir,
+        bool $preloaded,
+        ?string $extPath,
+        bool $enableExplain,
+        bool $allInternals = false,
+        string $internalsSpec = '',
+        int $sampleMs = 0,
+        bool $sampleOnly = false,
+        array $extraEnv = [],
+    ): ?array {
+        $iniDir = $runDir.\DIRECTORY_SEPARATOR.'ini';
+        if (!@mkdir($iniDir, 0700, true)) {
+            fwrite(\STDERR, "Cannot create temporary directory {$iniDir}.\n");
+
+            return null;
+        }
+
+        $iniLines = [];
+        if (!$preloaded && null !== $extPath) {
+            $iniLines[] = self::iniSetting('extension', $extPath);
+        }
+        $iniLines[] = 'zendtop.output=""';
+        $iniLines[] = self::iniSetting('zendtop.output_dir', $runDir);
+        // Keep every process's capture until the merge completes.
+        $iniLines[] = 'zendtop.max_files=0';
+        $iniLines[] = 'zendtop.trigger=""';
+        $iniLines[] = 'zendtop.explain='.($enableExplain ? '1' : '0');
+        array_push($iniLines, ...self::CAPTURE_SETTINGS);
+        if ($allInternals) {
+            $iniLines[] = 'zendtop.all_internals=1';
+        }
+        if ('' !== $internalsSpec) {
+            $iniLines[] = self::iniSetting('zendtop.internals', $internalsSpec);
+        }
+        if ($sampleMs > 0) {
+            $iniLines[] = 'zendtop.sample_interval_ms='.$sampleMs;
+        }
+        if ($sampleOnly) {
+            $iniLines[] = 'zendtop.sample_only=1';
+        }
+        $ini = implode("\n", $iniLines)."\n";
+        if (\strlen($ini) !== @file_put_contents($iniDir.\DIRECTORY_SEPARATOR.'99-zendtop.ini', $ini)) {
+            fwrite(\STDERR, "Cannot write temporary PHP configuration in {$iniDir}.\n");
+
+            return null;
+        }
+
+        $usesNoIni = self::hasNoIniFlag($cmdTokens);
+        $execCmd = $this->buildRunCommand(
+            $cmdTokens,
+            $usesNoIni ? $extPath : null,
+            $usesNoIni ? $runDir : null,
+            $usesNoIni && $allInternals,
+            $usesNoIni ? $internalsSpec : '',
+            $usesNoIni ? $sampleMs : 0,
+            $usesNoIni && $sampleOnly,
+            $usesNoIni ? $enableExplain : null,
+        );
+
+        $env = getenv();
+        unset($env['ZENDTOP_OUT'], $env['ZENDTOP_TRIGGER'], $env['ZENDTOP_INTERNALS'], $env['ZENDTOP_ALL_INTERNALS'], $env['ZENDTOP_SAMPLE_MS'], $env['ZENDTOP_SAMPLE_ONLY'], $env['ZENDTOP_EXPLAIN']);
+        $env['ZENDTOP_OUT_DIR'] = $runDir;
+        $existingScan = getenv('PHP_INI_SCAN_DIR');
+        foreach (array_keys($env) as $envKey) {
+            if (0 === strcasecmp((string) $envKey, 'PHP_INI_SCAN_DIR')) {
+                unset($env[$envKey]);
+            }
+        }
+        if (false === $existingScan) {
+            // Unset: leading PATH_SEPARATOR preserves PHP's compiled-in PHP_CONFIG_FILE_SCAN_DIR.
+            $env['PHP_INI_SCAN_DIR'] = \PATH_SEPARATOR.$iniDir;
+        } elseif ('' === $existingScan) {
+            // Explicitly empty: scan only zendtop's temporary configuration.
+            $env['PHP_INI_SCAN_DIR'] = $iniDir;
+        } else {
+            $env['PHP_INI_SCAN_DIR'] = $existingScan.\PATH_SEPARATOR.$iniDir;
+        }
+        if ($allInternals) {
+            $env['ZENDTOP_ALL_INTERNALS'] = '1';
+        }
+        if ('' !== $internalsSpec) {
+            $env['ZENDTOP_INTERNALS'] = self::sanitizeIniValue($internalsSpec);
+        }
+        if ($sampleMs > 0) {
+            $env['ZENDTOP_SAMPLE_MS'] = (string) $sampleMs;
+        }
+        if ($sampleOnly) {
+            $env['ZENDTOP_SAMPLE_ONLY'] = '1';
+        }
+        if ($enableExplain) {
+            $env['ZENDTOP_EXPLAIN'] = '1';
+        }
+        foreach ($extraEnv as $k => $v) {
+            $env[$k] = $v;
+        }
+
+        return ['cmd' => $execCmd, 'env' => $env];
+    }
+
+    /**
      * @param list<string> $cmd
      * @return list<string>
      */
@@ -2295,10 +2344,16 @@ PHP;
             $flags[] = '-d';
             $flags[] = self::iniSetting('zendtop.output_dir', $outDir);
             $flags[] = '-d';
+            $flags[] = 'zendtop.max_files=0';
+            $flags[] = '-d';
             $flags[] = 'zendtop.trigger=';
             if (null !== $explain) {
                 $flags[] = '-d';
                 $flags[] = 'zendtop.explain='.($explain ? '1' : '0');
+            }
+            foreach (self::CAPTURE_SETTINGS as $setting) {
+                $flags[] = '-d';
+                $flags[] = $setting;
             }
             if ($allInternals) {
                 $flags[] = '-d';
@@ -2376,7 +2431,7 @@ PHP;
         return false;
     }
 
-    protected static function removeDirRecursive(string $dir): void
+    public static function removeDirRecursive(string $dir): void
     {
         if (!is_dir($dir)) {
             return;
