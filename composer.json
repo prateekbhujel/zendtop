@@ -1,6 +1,6 @@
 {
     "name": "prateekbhujel/zendtop",
-    "description": "PHP profiler for the terminal. Trace repeated queries and HTTP calls to their source and catch regressions in CI.",
+    "description": "A stupidly fast C profiler for PHP. Zero setup.",
     "type": "library",
     "keywords": ["php", "profiler", "flamegraph", "zend-observer", "sql", "n-plus-one", "tui", "performance", "cli"],
     "homepage": "https://github.com/prateekbhujel/zendtop",
