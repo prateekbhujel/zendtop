@@ -6,6 +6,7 @@ namespace ZendTop\Profile;
 
 use ZendTop\Export\MarkdownDiffExporter;
 use ZendTop\Format;
+use ZendTop\Sql\QueryNormalizer;
 
 final class ProfileChecker
 {
@@ -121,17 +122,15 @@ final class ProfileChecker
         $targetHttp = $target->totalHttp + $target->httpDropped;
 
         if (!empty($rules['no_full_scans'])) {
+            $scanPartial = $missingIo || $target->sqlDropped > 0
+                || $target->totalSql !== \count($target->sqlEvents)
+                || self::hasMissingReadPlan($target);
             $scanGroups = [];
-            $hasExplainableSelect = false;
             foreach ($target->sqlGroups() as $g) {
-                if (1 === preg_match('/^\s*(?:SELECT|WITH)\b/i', $g->normalizedSql)) {
-                    $hasExplainableSelect = true;
-                }
                 if ($g->hasActionablePlan() && null !== $g->plan && ($g->plan->hasFullScan() || $g->plan->hasSubqueryProblem())) {
                     $scanGroups[] = $g;
                 }
             }
-            $scanPartial = $missingIo || ($hasExplainableSelect && [] === $target->sqlPlans);
             $checks[] = [
                 'name' => 'SQL full scans',
                 'passed' => !$scanPartial && [] === $scanGroups,
@@ -483,6 +482,22 @@ final class ProfileChecker
             'actual' => $incomplete ? $incompleteLabel : $actual,
             'limit' => $limit,
         ];
+    }
+
+    private static function hasMissingReadPlan(Profile $profile): bool
+    {
+        // One group can mix indexed lookups with reads that reached the plan cap.
+        foreach ($profile->sqlEvents as $event) {
+            if (null !== $event->planId && isset($profile->sqlPlans[$event->planId])) {
+                continue;
+            }
+            $sql = QueryNormalizer::normalize($event->sql, $event->driver);
+            if (1 === preg_match('/^\s*(?:SELECT|WITH)\b/i', $sql)) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static function incomplete(Profile $p, bool $sql): bool

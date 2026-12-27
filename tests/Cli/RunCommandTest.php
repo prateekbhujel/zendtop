@@ -126,6 +126,29 @@ PHP);
         $this->assertSame($beforeSave, scandir($this->tmpDir()));
     }
 
+    public function testRunKeepsEveryProcessWhenWorkerIniLimitsSavedFiles(): void
+    {
+        $dir = $this->tmpDir();
+        file_put_contents($dir.'/worker.ini', 'extension="'.self::extPath().'"'."\nzendtop.max_files=1\n");
+        $out = $dir.'/run.ztp';
+        $script = <<<'PHP'
+(new PDO('sqlite::memory:'))->query('SELECT 1');
+$child = '(new PDO("sqlite::memory:"))->query("SELECT 2"); exit(17);';
+$proc = proc_open([PHP_BINARY, '-r', $child], [STDIN, STDOUT, STDERR], $pipes);
+exit(proc_close($proc));
+PHP;
+        [$rc, , $err] = self::runShell([
+            PHP_BINARY, self::binPath(), 'run', '--summary', '-o', $out, '--', PHP_BINARY, '-r', $script,
+        ], ['PHP_INI_SCAN_DIR' => \PATH_SEPARATOR.$dir]);
+
+        $this->assertSame(17, $rc, $err);
+        $profile = ProfileLoader::loadFile($out);
+        $this->assertSame(2, $profile->processes);
+        $this->assertSame(2, $profile->totalSql);
+        [$checkRc] = self::runShell([PHP_BINARY, self::binPath(), 'check', $out, '--max-sql=1']);
+        $this->assertSame(1, $checkRc);
+    }
+
     public function testRunAndBenchCaptureWithWorkerSettingsInPhpIni(): void
     {
         $dir = $this->tmpDir();
@@ -292,6 +315,35 @@ PHP;
             $this->assertSame(0, $rcCustom, $errCustom);
             $this->assertFileExists($marker);
         }
+    }
+
+    public function testScaleDrainsLargeStderrAndReportsChildFailure(): void
+    {
+        $dir = $this->tmpDir();
+        $script = 'echo "progress"; fwrite(STDERR, str_repeat("x", 1048576)."job failed"); exit(17);';
+        $proc = proc_open(
+            [PHP_BINARY, self::binPath(), 'scale', '--sizes=1,2', '--', PHP_BINARY, '-r', $script],
+            [0 => ['file', self::nullDevice(), 'r'], 1 => ['file', $dir.'/out', 'w'], 2 => ['file', $dir.'/err', 'w']],
+            $pipes,
+            $dir,
+            array_merge(getenv(), ['TMPDIR' => $dir, 'TEMP' => $dir]),
+        );
+        $this->assertTrue(\is_resource($proc));
+        $deadline = microtime(true) + 10;
+        while (($status = proc_get_status($proc))['running'] && microtime(true) < $deadline) {
+            usleep(20_000);
+        }
+        if ($status['running']) {
+            self::terminateProcess($proc);
+            $this->fail('scale blocked reading the child output');
+        }
+        proc_close($proc);
+
+        $this->assertSame(1, $status['exitcode']);
+        $this->assertSame('', file_get_contents($dir.'/out'));
+        $err = file_get_contents($dir.'/err');
+        $this->assertStringContainsString('Command failed for N=1 (exit 17)', $err);
+        $this->assertStringContainsString('job failed', $err);
     }
 
     public function testSubcommandHelpFlagsPrintUsageAndExitZero(): void

@@ -37,7 +37,7 @@ zendtop check main.ztp pr.ztp --no-new-n1 --max-sql-delta=0 --max-http-delta=0 -
 Available flags:
 
 - `--no-n1`: fail if the profile has any suspected SQL N+1 pattern (5+ parameterized or varying queries from one callsite within one process; bound values on prepared statements are not inspected)
-- `--no-full-scans`: fail if any captured SQL query plan shows an actionable full table scan or subquery scan (fails as `incomplete` if the profile has `SELECT` queries without plan data or ran with `--sample-only` / `--no-explain`)
+- `--no-full-scans` fails on actionable table or subquery scans. It reports `incomplete` if any `SELECT` or `WITH` query lacks a plan, SQL events were dropped, or the capture used `--sample-only`. Each capture stores up to 32 distinct plans. Split larger workloads into smaller runs to check every query.
 - `--no-http-loops`: fail if the profile has any repeated outgoing HTTP loop (3+ calls from one callsite within one process)
 - `--max-sql=N`, `--max-http=N`: hard query / HTTP call caps (fail as `incomplete` if call nodes were dropped)
 - `--max-mem=64M`, `--max-wall=200ms`: hard peak memory (`B`, `K`, `M`, `G`) or wall-time (`ns`, `us`, `ms`, `s`) caps

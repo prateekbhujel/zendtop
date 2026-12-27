@@ -1248,7 +1248,15 @@ static int32_t zt_explain_exec_pdo(
     ZVAL_UNDEF(&stmt_zv);
     free(esql);
 
-    if (!is_prepared) {
+    /* Even the native PDO::query() constructs the application's configured
+     * statement class. Override it per prepare, never on the connection. */
+#ifdef ZT_HAVE_PDO_HEADERS
+    pdo_dbh_t *dbh = php_pdo_dbh_fetch_inner(pdo_obj);
+    bool custom_stmt = !dbh || !dbh->def_stmt_ce || dbh->def_stmt_ce->type != ZEND_INTERNAL_CLASS;
+#else
+    bool custom_stmt = true;
+#endif
+    if (!is_prepared && !custom_stmt) {
         zend_function *query_fn = zt_explain_find_method(pdo_obj, "PDO", ZEND_STRL("query"));
         if (query_fn) {
             zend_call_known_function(query_fn, pdo_obj, pdo_obj->ce, &stmt_zv, 1, &sql_zv, NULL);
@@ -1260,7 +1268,18 @@ static int32_t zt_explain_exec_pdo(
     } else {
         zend_function *prep_fn = zt_explain_find_method(pdo_obj, "PDO", ZEND_STRL("prepare"));
         if (prep_fn) {
-            zend_call_known_function(prep_fn, pdo_obj, pdo_obj->ce, &stmt_zv, 1, &sql_zv, NULL);
+            if (custom_stmt) {
+                zval args[2], stmt_class;
+                ZVAL_COPY_VALUE(&args[0], &sql_zv);
+                array_init_size(&args[1], 1);
+                array_init_size(&stmt_class, 1);
+                add_next_index_string(&stmt_class, "PDOStatement");
+                add_index_zval(&args[1], 13, &stmt_class); /* PDO::ATTR_STATEMENT_CLASS */
+                zend_call_known_function(prep_fn, pdo_obj, pdo_obj->ce, &stmt_zv, 2, args, NULL);
+                zval_ptr_dtor(&args[1]);
+            } else {
+                zend_call_known_function(prep_fn, pdo_obj, pdo_obj->ce, &stmt_zv, 1, &sql_zv, NULL);
+            }
             if (EG(exception) == NULL && Z_TYPE(stmt_zv) == IS_OBJECT) {
                 zend_object *st_obj = Z_OBJ(stmt_zv);
                 zend_function *exec_fn = zt_explain_find_method(st_obj, "PDOStatement", ZEND_STRL("execute"));
@@ -1306,7 +1325,7 @@ static int32_t zt_explain_exec_pdo(
         }
 
         /* PostgreSQL 16+ fallback for prepared queries without captured params */
-        if (plan_id < 0 && strcmp(driver, "pgsql") == 0) {
+        if (plan_id < 0 && !custom_stmt && strcmp(driver, "pgsql") == 0) {
             zend_function *query_fn = zt_explain_find_method(pdo_obj, "PDO", ZEND_STRL("query"));
             if (query_fn) {
                 static const char gp[] = "EXPLAIN (GENERIC_PLAN, FORMAT JSON) ";
@@ -1766,7 +1785,9 @@ static void zt_explain_drain_conn(zend_object *filter_conn) {
     if (!ZTG(explain_enabled) || ZTG(in_explain) || ZTG(pending_explain_count) == 0) {
         return;
     }
-    if (!EG(objects_store).object_buckets) {
+    /* At {main} exit the exception belongs to the application. The EXPLAIN
+     * guard may only clear exceptions raised by the profiler itself. */
+    if (EG(exception) || !EG(objects_store).object_buckets) {
         return;
     }
 
@@ -2019,6 +2040,16 @@ static void zt_explain_maybe_capture(
     }
     if (zt_explain_is_pending(shape_hash)) {
         return;
+    }
+
+    /* Replaying a parameter object can run application code in __toString().
+     * Keep the SQL event, but only pass scalar values and NULL to the driver. */
+    if (direct_params) {
+        zval *param;
+        ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(direct_params), param) {
+            ZVAL_DEREF(param);
+            if (Z_TYPE_P(param) > IS_STRING) return;
+        } ZEND_HASH_FOREACH_END();
     }
 
     if (must_defer) {

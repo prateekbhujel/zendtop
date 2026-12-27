@@ -19,6 +19,8 @@ composer install
 composer test
 ```
 
+To include the PostgreSQL regression tests, enable `pdo_pgsql` and set `ZENDTOP_TEST_PG_DSN` to a test database such as `pgsql:dbname=zendtop_test`. The tests use read-only queries and need no tables.
+
 ## Layout
 
 - `ext/` - C extension (`zend_observer` hooks, SQL capture, `.ztp` writer, native TTY helpers)
