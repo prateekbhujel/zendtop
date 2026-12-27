@@ -42,19 +42,20 @@ final class MarkdownDiffExporter
             $lines[] = sprintf('| CPU Time | %s | %s | **%s** |', Format::ns($b->cpuNs), Format::ns($a->cpuNs), Format::deltaPct($b->cpuNs, $a->cpuNs));
         }
         $lines[] = sprintf('| Peak Memory | %s | %s | **%s** |', Format::bytes($b->peakMemBytes), Format::bytes($a->peakMemBytes), Format::deltaPct($b->peakMemBytes, $a->peakMemBytes));
+        $ioUntraced = $b->hasUntracedProcesses() || $a->hasUntracedProcesses();
         $callDelta = null === $diff->tracingNote ? '**'.Format::deltaPct($b->totalCalls, $a->totalCalls).'**' : 'n/a';
         $lines[] = sprintf('| Function Calls | %s | %s | %s |', Format::count($b->totalCalls), Format::count($a->totalCalls), $callDelta);
-        $lines[] = sprintf('| SQL Queries | %s | %s | **%s** |', Format::count($b->totalSql), Format::count($a->totalSql), Format::deltaPct($b->totalSql, $a->totalSql));
-        $lines[] = sprintf('| SQL Time | %s | %s | **%s** |', Format::ns($b->totalSqlNs), Format::ns($a->totalSqlNs), Format::deltaPct($b->totalSqlNs, $a->totalSqlNs));
-        $lines[] = sprintf('| N+1 Patterns | %d | %d | **%+d** |', $b->nPlusOneCount(), $a->nPlusOneCount(), $a->nPlusOneCount() - $b->nPlusOneCount());
+        $lines[] = sprintf('| SQL Queries | %s | %s | %s |', Format::count($b->totalSql), Format::count($a->totalSql), $ioUntraced ? 'n/a' : '**'.Format::deltaPct($b->totalSql, $a->totalSql).'**');
+        $lines[] = sprintf('| SQL Time | %s | %s | %s |', Format::ns($b->totalSqlNs), Format::ns($a->totalSqlNs), $ioUntraced ? 'n/a' : '**'.Format::deltaPct($b->totalSqlNs, $a->totalSqlNs).'**');
+        $lines[] = sprintf('| N+1 Patterns | %d | %d | %s |', $b->nPlusOneCount(), $a->nPlusOneCount(), $ioUntraced ? 'n/a' : sprintf('**%+d**', $a->nPlusOneCount() - $b->nPlusOneCount()));
         if ($b->sqlPlanIssueCount() > 0 || $a->sqlPlanIssueCount() > 0) {
-            $lines[] = sprintf('| SQL Plan Issues | %d | %d | **%+d** |', $b->sqlPlanIssueCount(), $a->sqlPlanIssueCount(), $a->sqlPlanIssueCount() - $b->sqlPlanIssueCount());
+            $lines[] = sprintf('| SQL Plan Issues | %d | %d | %s |', $b->sqlPlanIssueCount(), $a->sqlPlanIssueCount(), $ioUntraced ? 'n/a' : sprintf('**%+d**', $a->sqlPlanIssueCount() - $b->sqlPlanIssueCount()));
         }
         if ($b->totalHttp > 0 || $a->totalHttp > 0) {
-            $lines[] = sprintf('| HTTP Calls | %d (%s) | %d (%s) | **%s** |', $b->totalHttp, Format::ns($b->httpWallNs()), $a->totalHttp, Format::ns($a->httpWallNs()), Format::deltaPct($b->httpWallNs(), $a->httpWallNs()));
+            $lines[] = sprintf('| HTTP Calls | %d (%s) | %d (%s) | %s |', $b->totalHttp, Format::ns($b->httpWallNs()), $a->totalHttp, Format::ns($a->httpWallNs()), $ioUntraced ? 'n/a' : '**'.Format::deltaPct($b->httpWallNs(), $a->httpWallNs()).'**');
         }
         if ($b->totalRedis > 0 || $a->totalRedis > 0) {
-            $lines[] = sprintf('| Redis Calls | %d (%s) | %d (%s) | **%s** |', $b->totalRedis, Format::ns($b->totalRedisNs), $a->totalRedis, Format::ns($a->totalRedisNs), Format::deltaPct($b->totalRedisNs, $a->totalRedisNs));
+            $lines[] = sprintf('| Redis Calls | %d (%s) | %d (%s) | %s |', $b->totalRedis, Format::ns($b->totalRedisNs), $a->totalRedis, Format::ns($a->totalRedisNs), $ioUntraced ? 'n/a' : '**'.Format::deltaPct($b->totalRedisNs, $a->totalRedisNs).'**');
         }
         if ($b->gcRuns > 0 || $a->gcRuns > 0) {
             $lines[] = sprintf('| GC Pauses | %d (%s) | %d (%s) | **%s** |', $b->gcRuns, Format::ns($b->gcNs), $a->gcRuns, Format::ns($a->gcNs), Format::deltaPct($b->gcNs, $a->gcNs));

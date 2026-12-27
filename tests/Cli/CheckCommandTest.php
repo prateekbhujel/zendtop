@@ -467,4 +467,80 @@ final class CheckCommandTest extends TestCase
         $this->assertStringContainsString('[PASS] SQL N+1', $out);
         $this->assertStringContainsString('[PASS] HTTP loops', $out);
     }
+
+    public function testMixedSampleOnlyChildFailsIoChecksAndSuppressesFakeDiffDrops(): void
+    {
+        $script = $this->tmpDir().'/mixed_child.php';
+        file_put_contents($script, <<<'PHP'
+<?php
+if ($argc > 1) {
+    $cmd = [PHP_BINARY, '-d', "zendtop.sample_only=$argv[1]", __FILE__];
+    exit(proc_close(proc_open($cmd, [STDIN, STDOUT, STDERR], $pipes)));
+}
+usleep(15000);
+$db = new PDO('sqlite::memory:');
+$db->exec('CREATE TABLE orders(id INTEGER PRIMARY KEY)');
+for ($i = 1; $i <= 20; ++$i) {
+    $db->exec("INSERT INTO orders VALUES ($i)");
+}
+echo $db->query('SELECT COUNT(*) FROM orders')->fetchColumn(), " rows\n";
+PHP);
+
+        $tracedPath = $this->tmpDir().'/traced.ztp';
+        $mixedPath = $this->tmpDir().'/mixed.ztp';
+        [$rc1, , $err1] = self::runShell([PHP_BINARY, self::binPath(), 'run', '--summary', '-o', $tracedPath, '--', PHP_BINARY, $script, '0']);
+        [$rc2, $sum2, $err2] = self::runShell([PHP_BINARY, self::binPath(), 'run', '--summary', '-o', $mixedPath, '--', PHP_BINARY, $script, '1']);
+        $this->assertSame(0, $rc1, $err1);
+        $this->assertSame(0, $rc2, $err2);
+        $this->assertStringContainsString('sample-only', $sum2);
+
+        $traced = \ZendTop\Profile\ProfileLoader::loadFile($tracedPath);
+        $mixed = \ZendTop\Profile\ProfileLoader::loadFile($mixedPath);
+        $this->assertFalse($traced->hasUntracedProcesses());
+        $this->assertFalse($mixed->sampleOnly);
+        $this->assertTrue($mixed->partialSampleOnly);
+        $this->assertTrue($mixed->hasUntracedProcesses());
+
+        // Re-merging an already-mixed profile must preserve partialSampleOnly.
+        $remergedPath = $this->tmpDir().'/remerged.ztp';
+        $this->assertSame(4, \ZendTop\Profile\ProfileLoader::mergeFilesToFile([$tracedPath, $mixedPath], $remergedPath));
+        $remerged = \ZendTop\Profile\ProfileLoader::loadFile($remergedPath);
+        $this->assertFalse($remerged->sampleOnly);
+        $this->assertTrue($remerged->partialSampleOnly);
+
+        // Mixed capture must fail SQL/N+1/full-scan/delta checks as incomplete, while wall-time-only check passes.
+        [$chkRc, $chkOut] = self::runShell([
+            PHP_BINARY, self::binPath(), 'check', $mixedPath, '--max-sql=0', '--no-n1', '--no-full-scans',
+        ]);
+        $this->assertSame(1, $chkRc, $chkOut);
+        $this->assertSame(3, substr_count($chkOut, 'incomplete'));
+
+        [$wallRc, $wallOut] = self::runShell([
+            PHP_BINARY, self::binPath(), 'check', $mixedPath, '--max-wall=10s',
+        ]);
+        $this->assertSame(0, $wallRc, $wallOut);
+
+        [$deltaRc, $deltaOut] = self::runShell([
+            PHP_BINARY, self::binPath(), 'check', $tracedPath, $mixedPath, '--max-sql-delta=0', '--no-new-n1',
+        ]);
+        $this->assertSame(1, $deltaRc, $deltaOut);
+        $this->assertSame(2, substr_count($deltaOut, 'incomplete'));
+
+        // Diff must warn and never report fake SQL write disappearance.
+        [$diffRc, $diffMd, $diffErr] = self::runShell([
+            PHP_BINARY, self::binPath(), 'diff', $tracedPath, $mixedPath, '--markdown',
+        ]);
+        $this->assertSame(0, $diffRc, $diffErr);
+        $this->assertStringContainsString('sample-only processes', $diffMd);
+        $this->assertStringNotContainsString('INSERT orders', $diffMd);
+        $this->assertStringContainsString('| SQL Queries | 22 | 0 | n/a |', $diffMd);
+
+        // ScalingAnalyzer must also mark mixed captures incomplete.
+        $scale = \ZendTop\Profile\ScalingAnalyzer::analyze([
+            ['n' => 10, 'profile' => $traced],
+            ['n' => 50, 'profile' => $mixed],
+        ]);
+        $this->assertSame(\ZendTop\Profile\ScalingAnalyzer::ORDER_INCOMPLETE, $scale['totals']['sql']['order']);
+        $this->assertSame(\ZendTop\Profile\ScalingAnalyzer::ORDER_INCOMPLETE, $scale['totals']['calls']['order']);
+    }
 }

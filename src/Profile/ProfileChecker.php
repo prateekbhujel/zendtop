@@ -66,17 +66,22 @@ final class ProfileChecker
                     $side,
                 );
             }
-            if ($profile->sampleOnly && (
+            if ($profile->hasUntracedProcesses() && (
                 !empty($rules['no_n1']) || !empty($rules['no_new_n1'])
                 || !empty($rules['no_http_loops']) || !empty($rules['no_new_http_loops'])
                 || !empty($rules['no_full_scans'])
                 || isset($rules['max_sql']) || isset($rules['max_sql_delta'])
                 || isset($rules['max_http']) || isset($rules['max_http_delta'])
             )) {
-                $notes[] = sprintf(
-                    'Sample-only capture on %s profile does not trace SQL, HTTP, or Redis calls; run without --sample-only for I/O checks.',
-                    $side,
-                );
+                $notes[] = $profile->sampleOnly
+                    ? sprintf(
+                        'Sample-only capture on %s profile does not trace SQL, HTTP, or Redis calls; run without --sample-only for I/O checks.',
+                        $side,
+                    )
+                    : sprintf(
+                        'Mixed capture on %s profile includes sample-only processes that did not trace SQL, HTTP, or Redis calls; run without --sample-only for I/O checks.',
+                        $side,
+                    );
             }
         }
 
@@ -117,7 +122,7 @@ final class ProfileChecker
         }
 
         // A dropped node or sample-only mode skips driver hooks, even if no event drops were counted.
-        $missingIo = $target->nodesDropped > 0 || $target->sampleOnly;
+        $missingIo = $target->nodesDropped > 0 || $target->hasUntracedProcesses();
         $targetSql = $target->totalSql + $target->sqlDropped;
         $targetHttp = $target->totalHttp + $target->httpDropped;
 
@@ -213,7 +218,7 @@ final class ProfileChecker
                     $rules['max_sql_delta'],
                     static fn (int $v): string => Format::count($v),
                     static fn (int $d): string => ($d > 0 ? '+' : '').Format::count($d),
-                    $missingIo || $baseline->nodesDropped > 0 || $baseline->sampleOnly,
+                    $missingIo || $baseline->nodesDropped > 0 || $baseline->hasUntracedProcesses(),
                 );
             }
 
@@ -225,7 +230,7 @@ final class ProfileChecker
                     $rules['max_http_delta'],
                     static fn (int $v): string => Format::count($v),
                     static fn (int $d): string => ($d > 0 ? '+' : '').Format::count($d),
-                    $missingIo || $baseline->nodesDropped > 0 || $baseline->sampleOnly,
+                    $missingIo || $baseline->nodesDropped > 0 || $baseline->hasUntracedProcesses(),
                 );
             }
 
@@ -504,7 +509,7 @@ final class ProfileChecker
     {
         $events = $sql ? $p->sqlEvents : $p->httpEvents;
 
-        return $p->sampleOnly
+        return $p->hasUntracedProcesses()
             || $p->nodesDropped > 0
             || ($sql ? $p->sqlDropped : $p->httpDropped) > 0
             || ($sql ? $p->totalSql : $p->totalHttp) !== \count($events)

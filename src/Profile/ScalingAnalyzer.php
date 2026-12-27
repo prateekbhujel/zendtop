@@ -91,12 +91,14 @@ class ScalingAnalyzer
                 $memSampled = true;
                 $warnings[] = "N={$r['n']} used sampled worker peak memory.";
             }
-            if ($p->sampleOnly) {
+            if ($p->hasUntracedProcesses()) {
                 $sqlIncomplete = true;
                 $httpIncomplete = true;
                 $redisIncomplete = true;
                 $nodesIncomplete = true;
-                $warnings[] = "N={$r['n']} used sample-only mode (SQL, HTTP, Redis, and call counts are not traced).";
+                $warnings[] = $p->sampleOnly
+                    ? "N={$r['n']} used sample-only mode (SQL, HTTP, Redis, and call counts are not traced)."
+                    : "N={$r['n']} included sample-only processes (SQL, HTTP, Redis, and call counts are incomplete).";
             }
         }
         if (\count($internalsModes) > 1) {
@@ -169,14 +171,16 @@ class ScalingAnalyzer
         $first = $values[0];
         $last = $values[$k - 1];
         $delta = $last - $first;
+        $min = min($values);
         $max = max($values);
+        $spread = $max - $min;
 
-        if ($max <= 0 || $delta <= 0) {
+        if ($max <= 0 || 0 === $spread) {
             return self::result(self::ORDER_CONSTANT, $unit, $values, 0.0, 0.0, null, null);
         }
 
-        // Small change below noise floor.
-        if ($delta < $minSignal && ($first <= 0 || ($last / max(1, $first)) < 1.25)) {
+        // Small variation across the entire series below noise floor.
+        if ($spread < $minSignal && ($min <= 0 || ($max / max(1, $min)) < 1.25)) {
             return self::result(self::ORDER_CONSTANT, $unit, $values, 0.0, null, null, null);
         }
 
@@ -188,7 +192,7 @@ class ScalingAnalyzer
             }
         }
 
-        if ($delta < $minSignal) {
+        if ($delta <= 0 || $delta < $minSignal) {
             return self::result(self::ORDER_CONSTANT, $unit, $values, 0.0, null, null, null);
         }
 

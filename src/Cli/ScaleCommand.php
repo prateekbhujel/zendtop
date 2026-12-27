@@ -145,7 +145,8 @@ class ScaleCommand
                     return 2;
                 }
 
-                $needsExtension = !$app->isPreloadedGlobally() || Application::hasNoIniFlag($cmdTokens);
+                $preloaded = $app->isPreloadedGlobally();
+                $needsExtension = !$preloaded || Application::hasNoIniFlag($cmdTokens);
                 $extPath = $needsExtension ? $app->ensureExtensionPath() : null;
                 if ($needsExtension && null === $extPath) {
                     fwrite(\STDERR, "zendtop.so not found. Run `zendtop build` first.\n");
@@ -153,7 +154,7 @@ class ScaleCommand
                     return 1;
                 }
 
-                $tmpDir = sys_get_temp_dir().'/zendtop-scale-'.getmypid().'-'.bin2hex(random_bytes(4));
+                $tmpDir = sys_get_temp_dir().\DIRECTORY_SEPARATOR.'zendtop-scale-'.getmypid().'-'.bin2hex(random_bytes(4));
                 if (!@mkdir($tmpDir, 0700, true)) {
                     fwrite(\STDERR, "Cannot create temporary directory for scale runs.\n");
 
@@ -161,35 +162,39 @@ class ScaleCommand
                 }
 
                 $enableExplain = !$noExplain && '0' !== trim((string) getenv('ZENDTOP_EXPLAIN'));
+                $internalsSpec = implode(',', $extraInternals);
                 $nullDev = 'Windows' === \PHP_OS_FAMILY ? 'NUL' : '/dev/null';
 
                 foreach ($sizes as $n) {
-                    $outFile = $tmpDir."/n-{$n}.ztp";
+                    $sizeDir = $tmpDir.\DIRECTORY_SEPARATOR."n-{$n}";
                     $tokens = array_map(
                         static fn (string $tok): string => str_replace('{n}', (string) $n, $tok),
                         $cmdTokens,
                     );
-                    $profCmd = $app->injectPhpFlags($tokens, $extPath, $enableExplain);
-                    $env = getenv();
-                    $env['ZENDTOP_OUT'] = $outFile;
-                    $env['ZENDTOP_N'] = (string) $n;
-                    unset($env['ZENDTOP_OUT_DIR'], $env['ZENDTOP_TRIGGER'], $env['ZENDTOP_EXPLAIN']);
-                    if ($enableExplain) {
-                        $env['ZENDTOP_EXPLAIN'] = '1';
-                    }
-                    if ($allInternals) {
-                        $env['ZENDTOP_ALL_INTERNALS'] = '1';
-                    } elseif ([] !== $extraInternals) {
-                        $env['ZENDTOP_INTERNALS'] = implode(',', $extraInternals);
+                    $prepared = $app->prepareProcessCapture(
+                        $tokens,
+                        $sizeDir,
+                        $preloaded,
+                        $extPath,
+                        $enableExplain,
+                        $allInternals,
+                        $internalsSpec,
+                        0,
+                        false,
+                        ['ZENDTOP_N' => (string) $n],
+                    );
+                    if (null === $prepared) {
+                        return 1;
                     }
 
                     // Discard stdout directly so a full stderr pipe cannot block the child.
+                    $t0 = hrtime(true);
                     $proc = proc_open(
-                        $profCmd,
+                        $prepared['cmd'],
                         [0 => \STDIN, 1 => ['file', $nullDev, 'w'], 2 => ['pipe', 'w']],
                         $pipes,
                         getcwd() ?: null,
-                        $env,
+                        $prepared['env'],
                     );
                     if (!\is_resource($proc)) {
                         fwrite(\STDERR, "Failed to launch command for N={$n}.\n");
@@ -199,6 +204,7 @@ class ScaleCommand
                     $stderr = (string) stream_get_contents($pipes[2]);
                     fclose($pipes[2]);
                     $rc = proc_close($proc);
+                    $cmdWallNs = max(0, hrtime(true) - $t0);
                     if (0 !== $rc) {
                         fwrite(\STDERR, "Command failed for N={$n} (exit {$rc}).\n");
                         if ('' !== trim($stderr)) {
@@ -207,12 +213,26 @@ class ScaleCommand
 
                         return 1;
                     }
-                    if (!is_file($outFile)) {
+
+                    $captured = glob($sizeDir.\DIRECTORY_SEPARATOR.'*.ztp') ?: [];
+                    sort($captured);
+                    if ([] === $captured) {
                         fwrite(\STDERR, "No profile written for N={$n}.\n");
 
                         return 1;
                     }
-                    $runs[] = ['n' => $n, 'profile' => ProfileLoader::loadFile($outFile)];
+
+                    if (1 === \count($captured)) {
+                        $loadPath = $captured[0];
+                    } else {
+                        $loadPath = $sizeDir.\DIRECTORY_SEPARATOR.'merged.ztp';
+                        if (0 === ProfileLoader::mergeFilesToFile($captured, $loadPath, $cmdWallNs)) {
+                            fwrite(\STDERR, "Could not merge captured profiles for N={$n}.\n");
+
+                            return 1;
+                        }
+                    }
+                    $runs[] = ['n' => $n, 'profile' => ProfileLoader::loadFile($loadPath)];
                 }
             } else {
                 fwrite(\STDERR, $usage);
@@ -226,11 +246,8 @@ class ScaleCommand
 
             return 2;
         } finally {
-            if (null !== $tmpDir && is_dir($tmpDir)) {
-                foreach (glob($tmpDir.'/*') ?: [] as $f) {
-                    @unlink($f);
-                }
-                @rmdir($tmpDir);
+            if (null !== $tmpDir) {
+                Application::removeDirRecursive($tmpDir);
             }
         }
 

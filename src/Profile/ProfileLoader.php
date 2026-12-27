@@ -344,12 +344,14 @@ final class ProfileLoader
 
         $sampleIntervalMs = 0;
         $sampleOnly = false;
+        $partialSampleOnly = false;
         $sampleCount = 0;
         $sampleDropped = 0;
         if (\is_array($meta['sampling'] ?? null)) {
             $sm = $meta['sampling'];
             $sampleIntervalMs = max(0, (int) ($sm['interval_ms'] ?? 0));
             $sampleOnly = (bool) ($sm['sample_only'] ?? false);
+            $partialSampleOnly = !$sampleOnly && (bool) ($sm['partial_sample_only'] ?? false);
             $sampleCount = max(0, (int) ($sm['samples'] ?? 0));
             $sampleDropped = max(0, (int) ($sm['dropped'] ?? 0));
         }
@@ -466,6 +468,7 @@ final class ProfileLoader
             sampleDropped: $sampleDropped,
             lineSamples: $lineSamples,
             sqlPlans: $sqlPlans,
+            partialSampleOnly: $partialSampleOnly,
         );
     }
 
@@ -538,6 +541,7 @@ final class ProfileLoader
         $anySampledMem = false;
         $sampleIntervalMs = 0;
         $allSampleOnly = true;
+        $anySampleOnly = false;
         $anySampled = false;
         $sampleCount = 0;
         $sampleDropped = 0;
@@ -615,8 +619,13 @@ final class ProfileLoader
                 if ($iv > 0) {
                     $anySampled = true;
                     $sampleIntervalMs = 0 === $sampleIntervalMs ? $iv : min($sampleIntervalMs, $iv);
-                    $allSampleOnly = $allSampleOnly && !empty($sm['sample_only']);
                 }
+                $procSampleOnly = !empty($sm['sample_only']);
+                $procPartialSampleOnly = !empty($sm['partial_sample_only']);
+                if ($procSampleOnly || $procPartialSampleOnly) {
+                    $anySampleOnly = true;
+                }
+                $allSampleOnly = $allSampleOnly && $procSampleOnly;
                 $sampleCount += max(0, (int) ($sm['samples'] ?? 0));
                 $sampleDropped += max(0, (int) ($sm['dropped'] ?? 0));
             } else {
@@ -900,13 +909,17 @@ final class ProfileLoader
             $outMeta['redis_dropped'] = $redisDropped;
             $outMeta['total_redis_ns'] = $totalRedisNs;
         }
-        if ($anySampled || $sampleCount > 0 || [] !== $mergedLineSamples) {
-            $outMeta['sampling'] = [
+        if ($anySampled || $anySampleOnly || $sampleCount > 0 || [] !== $mergedLineSamples) {
+            $samplingMeta = [
                 'interval_ms' => $sampleIntervalMs,
-                'sample_only' => $anySampled && $allSampleOnly,
+                'sample_only' => $allSampleOnly,
                 'samples' => $sampleCount,
                 'dropped' => $sampleDropped,
             ];
+            if ($anySampleOnly && !$allSampleOnly) {
+                $samplingMeta['partial_sample_only'] = true;
+            }
+            $outMeta['sampling'] = $samplingMeta;
         }
         if (!empty($primaryMeta['http_method'])) {
             $outMeta['http_method'] = (string) $primaryMeta['http_method'];
