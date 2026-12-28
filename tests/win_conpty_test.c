@@ -106,6 +106,11 @@ static bool run_in_conpty(
     STARTUPINFOEXW si;
     memset(&si, 0, sizeof(si));
     si.StartupInfo.cb = sizeof(STARTUPINFOEXW);
+    /* Prevent inheriting CI runner's redirected stdout/stdin pipes instead of ConPTY handles. */
+    si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    si.StartupInfo.hStdInput = NULL;
+    si.StartupInfo.hStdOutput = NULL;
+    si.StartupInfo.hStdError = NULL;
     si.lpAttributeList = attrList;
 
     size_t cmd_len = wcslen(cmdline) + 1;
