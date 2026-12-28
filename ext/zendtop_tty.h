@@ -8,9 +8,16 @@
 #include <string.h>
 
 #ifdef PHP_WIN32
+#include <wchar.h>
 #include <windows.h>
 #ifndef ENABLE_VIRTUAL_TERMINAL_PROCESSING
 #define ENABLE_VIRTUAL_TERMINAL_PROCESSING 0x0004
+#endif
+#ifndef ENABLE_QUICK_EDIT_MODE
+#define ENABLE_QUICK_EDIT_MODE 0x0040
+#endif
+#ifndef ENABLE_EXTENDED_FLAGS
+#define ENABLE_EXTENDED_FLAGS 0x0080
 #endif
 
 static bool zt_tty_active = false;
@@ -56,7 +63,7 @@ static bool zt_tty_enter_native(bool inline_mode) {
     DWORD out_mode = zt_win_orig_out_mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING;
     SetConsoleMode(zt_win_out, out_mode);
 
-    DWORD in_mode = (zt_win_orig_in_mode & ~(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT | ENABLE_PROCESSED_INPUT))
+    DWORD in_mode = (zt_win_orig_in_mode & ~(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT | ENABLE_PROCESSED_INPUT | ENABLE_QUICK_EDIT_MODE))
         | ENABLE_WINDOW_INPUT
         | ENABLE_EXTENDED_FLAGS;
     SetConsoleMode(zt_win_in, in_mode);
@@ -254,6 +261,63 @@ static zend_string *zt_tty_read_key_native(int timeout_ms) {
             return zend_string_init(utf8, (size_t)n, 0);
         }
     }
+}
+
+static bool zt_win_wide_contains_ci(const wchar_t *haystack, size_t hay_len, const wchar_t *needle) {
+    size_t needle_len = wcslen(needle);
+    if (needle_len == 0 || hay_len < needle_len) {
+        return false;
+    }
+    for (size_t i = 0; i + needle_len <= hay_len; i++) {
+        size_t j = 0;
+        for (; j < needle_len; j++) {
+            wchar_t a = haystack[i + j];
+            wchar_t b = needle[j];
+            if (a >= L'A' && a <= L'Z') a = (wchar_t)(a - L'A' + L'a');
+            if (b >= L'A' && b <= L'Z') b = (wchar_t)(b - L'A' + L'a');
+            if (a != b) {
+                break;
+            }
+        }
+        if (j == needle_len) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool zt_win_handle_is_mintty_pty(HANDLE h) {
+    if (h == INVALID_HANDLE_VALUE || h == NULL) {
+        return false;
+    }
+    if (GetFileType(h) != FILE_TYPE_PIPE) {
+        return false;
+    }
+    struct {
+        DWORD FileNameLength;
+        WCHAR FileName[512];
+    } info;
+    memset(&info, 0, sizeof(info));
+    if (!GetFileInformationByHandleEx(h, FileNameInfo, &info, (DWORD)sizeof(info))) {
+        return false;
+    }
+    size_t wlen = info.FileNameLength / sizeof(WCHAR);
+    if (wlen > 512) {
+        wlen = 512;
+    }
+    bool is_msys_or_cyg = zt_win_wide_contains_ci(info.FileName, wlen, L"msys-")
+        || zt_win_wide_contains_ci(info.FileName, wlen, L"cygwin-");
+    if (!is_msys_or_cyg) {
+        return false;
+    }
+    return zt_win_wide_contains_ci(info.FileName, wlen, L"-pty")
+        && (zt_win_wide_contains_ci(info.FileName, wlen, L"-from-master")
+            || zt_win_wide_contains_ci(info.FileName, wlen, L"-to-master"));
+}
+
+static bool zt_tty_is_mintty_native(void) {
+    return zt_win_handle_is_mintty_pty(GetStdHandle(STD_INPUT_HANDLE))
+        && zt_win_handle_is_mintty_pty(GetStdHandle(STD_OUTPUT_HANDLE));
 }
 
 #else /* POSIX: Linux (glibc / Alpine musl) & macOS */
@@ -532,6 +596,10 @@ static zend_string *zt_tty_read_key_native(int timeout_ms) {
     return NULL;
 }
 
+static bool zt_tty_is_mintty_native(void) {
+    return false;
+}
+
 #endif /* PHP_WIN32 */
 
 /* ---- PHP userland bindings ---- */
@@ -548,6 +616,9 @@ ZEND_END_ARG_INFO()
 
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_zendtop_tty_read_key, 0, 0, IS_STRING, 1)
     ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, timeout_ms, IS_LONG, 0, "50")
+ZEND_END_ARG_INFO()
+
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_zendtop_tty_is_mintty, 0, 0, _IS_BOOL, 0)
 ZEND_END_ARG_INFO()
 
 static PHP_FUNCTION(zendtop_tty_enter) {
@@ -588,6 +659,11 @@ static PHP_FUNCTION(zendtop_tty_read_key) {
         RETURN_NULL();
     }
     RETURN_STR(key);
+}
+
+static PHP_FUNCTION(zendtop_tty_is_mintty) {
+    ZEND_PARSE_PARAMETERS_NONE();
+    RETURN_BOOL(zt_tty_is_mintty_native());
 }
 
 #endif /* ZENDTOP_TTY_H */

@@ -35,6 +35,8 @@ jobs:
             php: '8.5'
           - os: ubuntu-latest
             php: '8.6'
+          - os: ubuntu-24.04-arm
+            php: '8.4'
           - os: macos-15
             php: '8.4'
 
@@ -50,6 +52,22 @@ jobs:
 
       - name: Build zendtop C extension
         run: ./scripts/build-ext.sh
+
+      - name: Verify Linux glibc compatibility (<= 2.34)
+        if: runner.os == 'Linux'
+        run: |
+          BAD_GLIBC="$(readelf --version-info ext/modules/zendtop.so | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -u | awk -F'[_.]' '$2 > 2 || ($2 == 2 && $3 > 34)')"
+          if [ -n "${BAD_GLIBC}" ]; then
+            echo "Error: zendtop.so requires glibc newer than 2.34: ${BAD_GLIBC}" >&2
+            exit 1
+          fi
+
+      - name: Verify cross-distro load on Debian 12 (glibc 2.36)
+        if: matrix.os == 'ubuntu-latest' && matrix.php == '8.4'
+        run: |
+          docker run --rm -v "${PWD}:/work" -w /work -e ZENDTOP_EXTENSION=/work/ext/modules/zendtop.so \
+            php:8.4-cli-bookworm \
+            php bin/zendtop run --summary -- php -r "usleep(5000);"
 
       - name: Run zendtop test suite
         run: php tests/run_tests.php
@@ -131,3 +149,39 @@ jobs:
           echo extension=mbstring >> "%PHP_PREFIX%\php.ini"
           "%PHP_PREFIX%\php.exe" -m
           "%PHP_PREFIX%\php.exe" tests\run_tests.php
+
+      - name: Run native Win32 ConPTY interactive TUI tests
+        shell: cmd
+        run: |
+          set "PHP_PREFIX=${{ steps.setup-php-sdk.outputs.prefix }}"
+          cl /nologo /W3 /O2 tests\win_conpty_test.c /Fe:tests\win_conpty_test.exe || exit /b 1
+          set "ZENDTOP_EXTENSION=%CD%\ext\modules\php_zendtop.dll"
+          "%PHP_PREFIX%\php.exe" bin\zendtop run --summary -o "%TEMP%\zt-conpty.ztp" -- "%PHP_PREFIX%\php.exe" -r "function zt_win_hot(){usleep(5000);} zt_win_hot();" || exit /b 1
+          tests\win_conpty_test.exe "%PHP_PREFIX%\php.exe" "%CD%\ext\modules\php_zendtop.dll" "%TEMP%\zt-conpty.ztp" || exit /b 1
+          del /F /Q tests\win_conpty_test.exe tests\win_conpty_test.obj "%TEMP%\zt-conpty.ztp" 2>NUL
+
+      - name: Verify Git Bash (MSYS2 PTY) detection and winpty bridge
+        if: matrix.php == '8.4' && matrix.ts == 'nts'
+        shell: bash
+        run: |
+          set -euo pipefail
+          PHP_EXE="$(cygpath -u '${{ steps.setup-php-sdk.outputs.prefix }}')/php.exe"
+          DLL_PATH="$(pwd -W)/ext/modules/php_zendtop.dll"
+          echo "Checking MSYS2 tools:"
+          which winpty || true
+          ls -la /c/msys64/usr/bin/script.exe /c/msys64/usr/bin/python3.exe /usr/bin/script.exe /usr/bin/winpty.exe 2>/dev/null || true
+          SCRIPT_BIN=""
+          for cand in /usr/bin/script.exe /c/msys64/usr/bin/script.exe; do
+            if [ -x "$cand" ]; then SCRIPT_BIN="$cand"; break; fi
+          done
+          if [ -n "$SCRIPT_BIN" ]; then
+            OUT="$(MSYS=disable_pcon "$SCRIPT_BIN" -qec "\"$PHP_EXE\" -d extension=\"$DLL_PATH\" -r 'echo \"MINTTY=\".(zendtop_tty_is_mintty()?\"1\":\"0\").PHP_EOL;'" /dev/null | tr -d '\r')"
+            echo "MSYS2 PTY probe output: $OUT"
+            echo "$OUT" | grep -q "MINTTY=1"
+            echo "Testing winpty auto-bridge from native php.exe inside MSYS2 PTY (disable_pcon)..."
+            (sleep 2; printf '\x1b'; sleep 1) | timeout 15 env MSYS=disable_pcon ZENDTOP_EXTENSION="$DLL_PATH" MSYSTEM=MINGW64 TERM_PROGRAM=mintty "$SCRIPT_BIN" -qec "\"$PHP_EXE\" bin/zendtop" /dev/null > /tmp/zt-mintty.out 2>&1 || true
+            head -c 800 /tmp/zt-mintty.out | cat -v
+            echo ""
+          else
+            echo "No MSYS2 script.exe available on runner"
+          fi

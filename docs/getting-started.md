@@ -48,12 +48,12 @@ Add `-o before.ztp` to save a profile, fix the code, save `-o after.ztp`, and co
 
 | Platform | PHP versions |
 | --- | --- |
-| Linux x86-64, glibc | 8.2 to 8.6 |
-| Alpine Linux x86-64, musl | 8.2 to 8.5 |
+| Linux x86-64 & ARM64, glibc 2.34+ (Ubuntu 22.04+, Debian 12+, Arch, Fedora, RHEL/Rocky 9+) | 8.2 to 8.6 |
+| Alpine Linux x86-64 & ARM64, musl | 8.2 to 8.5 |
 | macOS, Apple silicon | 8.2 to 8.5 |
-| Windows x64, NTS and TS | 8.2 to 8.5 |
+| Windows x64, NTS and TS (Windows Terminal, PowerShell, cmd, VS Code, Git Bash) | 8.2 to 8.5 |
 
-Linux and macOS downloads require non-thread-safe PHP. On other Unix platforms, install a C compiler, `phpize`, and PHP development headers, then run `vendor/bin/zendtop build`.
+Linux and macOS downloads require non-thread-safe PHP. On other Unix platforms (older glibc, ZTS, BSD, or custom PHP builds), `zendtop` automatically falls back to building from source with `phpize` when a C compiler and PHP headers are installed, or you can run `vendor/bin/zendtop build`.
 
 ## Use an existing local server (Herd, Laragon, XAMPP)
 

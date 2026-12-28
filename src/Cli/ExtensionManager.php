@@ -58,14 +58,32 @@ class ExtensionManager
 
         $downloaded = $this->downloadPrebuiltExtension();
         if (null !== $downloaded) {
-            return $downloaded;
+            if ($this->canLoadExtension($downloaded)) {
+                return $downloaded;
+            }
+            @unlink($downloaded);
+            fwrite(\STDERR, "Prebuilt extension cannot load in this PHP runtime; falling back to local source build.\n");
         }
 
-        if ('Windows' !== \PHP_OS_FAMILY && 0 === $this->cmdBuild()) {
+        if ('Windows' !== \PHP_OS_FAMILY && 0 === $this->buildFromSource()) {
             return $this->resolveExtensionPath();
         }
 
         return null;
+    }
+
+    public function buildFromSource(): int
+    {
+        $script = $this->rootDir.'/scripts/build-ext.sh';
+        if (!is_file($script)) {
+            fwrite(\STDERR, "Build script not found at {$script}\n");
+
+            return 1;
+        }
+
+        passthru('sh '.escapeshellarg($script), $code);
+
+        return $code;
     }
 
     protected function cachedBinaryPath(): ?string

@@ -6567,6 +6567,31 @@ static bool zt_prepare_output_paths(const char *out, const char *out_dir) {
     return true;
 }
 
+static zend_long zt_parse_positive_long(const char *s) {
+    if (!s) {
+        return 0;
+    }
+    while (*s == ' ' || *s == '\t' || *s == '\n' || *s == '\r') {
+        s++;
+    }
+    if (*s == '+') {
+        s++;
+    }
+    if (*s < '0' || *s > '9') {
+        return 0;
+    }
+    zend_long val = 0;
+    while (*s >= '0' && *s <= '9') {
+        zend_long digit = (zend_long)(*s - '0');
+        if (val > (ZEND_LONG_MAX - digit) / 10) {
+            return ZEND_LONG_MAX;
+        }
+        val = val * 10 + digit;
+        s++;
+    }
+    return val;
+}
+
 static void zt_begin_capture(bool programmatic);
 
 static bool zt_start_session(
@@ -6656,9 +6681,9 @@ static bool zt_start_session(
         if (!has_ini_scope) {
             const char *env_ms = getenv("ZENDTOP_SAMPLE_MS");
             if (env_ms && env_ms[0] != '\0') {
-                long parsed = strtol(env_ms, NULL, 10);
+                zend_long parsed = zt_parse_positive_long(env_ms);
                 if (parsed > 0) {
-                    ms = (zend_long)parsed;
+                    ms = parsed;
                 }
             }
             const char *env_so = getenv("ZENDTOP_SAMPLE_ONLY");
@@ -6914,6 +6939,7 @@ static const zend_function_entry zendtop_functions[] = {
     PHP_FE(zendtop_tty_leave, arginfo_zendtop_tty_leave)
     PHP_FE(zendtop_tty_size, arginfo_zendtop_tty_size)
     PHP_FE(zendtop_tty_read_key, arginfo_zendtop_tty_read_key)
+    PHP_FE(zendtop_tty_is_mintty, arginfo_zendtop_tty_is_mintty)
     PHP_FE(zendtop_start, arginfo_zendtop_start)
     PHP_FE(zendtop_stop, arginfo_zendtop_stop)
     PHP_FE(zendtop_discard, arginfo_zendtop_discard)

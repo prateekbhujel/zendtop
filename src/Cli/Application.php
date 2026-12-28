@@ -63,6 +63,41 @@ class Application
             }
         }
 
+        if ('Windows' === \PHP_OS_FAMILY
+            && '1' !== trim((string) getenv('ZENDTOP_WINPTY_REEXEC'))
+            && '1' !== trim((string) getenv('ZENDTOP_NO_REEXEC'))
+            && $this->isMinttyTty()
+            && $this->commandWantsInteractiveTty($cmd, $args)
+        ) {
+            $winpty = self::findWinptyBinary();
+            if (null !== $winpty) {
+                $env = getenv();
+                unset($env['ZENDTOP_OUT'], $env['ZENDTOP_OUT_DIR'], $env['ZENDTOP_TRIGGER']);
+                $env['ZENDTOP_WINPTY_REEXEC'] = '1';
+                $env['ZENDTOP_TUI_REEXEC'] = '1';
+                $env['MSYS_NO_PATHCONV'] = '1';
+                $env['MSYS2_ARG_CONV_EXCL'] = '*';
+                $extPath = $this->isPreloadedGlobally() ? null : $this->resolveExtensionPath();
+                $winptyCmd = [$winpty, PHP_BINARY];
+                if (null !== $extPath) {
+                    $winptyCmd[] = '-d';
+                    $winptyCmd[] = self::iniSetting('extension', $extPath);
+                }
+                $winptyCmd[] = '-d';
+                $winptyCmd[] = 'zendtop.output=';
+                $winptyCmd[] = '-d';
+                $winptyCmd[] = 'zendtop.output_dir=';
+                $winptyCmd[] = '-d';
+                $winptyCmd[] = 'zendtop.trigger=';
+                array_push($winptyCmd, ...$argv);
+                $proc = @proc_open($winptyCmd, [0 => \STDIN, 1 => \STDOUT, 2 => \STDERR], $pipes, getcwd() ?: null, $env);
+                if (\is_resource($proc)) {
+                    return proc_close($proc);
+                }
+            }
+            fwrite(\STDERR, "zendtop: Git Bash (mintty) needs winpty or ConPTY for interactive TUI. Run `winpty vendor/bin/zendtop` or use Windows Terminal / PowerShell.\n");
+        }
+
         return $this->dispatch($cmd, $args, $hasCmd);
     }
 
@@ -1265,16 +1300,7 @@ class Application
 
     protected function cmdBuild(): int
     {
-        $script = $this->rootDir.'/scripts/build-ext.sh';
-        if (!is_file($script)) {
-            fwrite(\STDERR, "Build script not found at {$script}\n");
-
-            return 1;
-        }
-
-        passthru(escapeshellarg($script), $code);
-
-        return $code;
+        return $this->extensions()->buildFromSource();
     }
 
     protected function cmdDoctor(): int
@@ -1406,6 +1432,60 @@ TEXT);
         return stream_isatty(\STDIN) && stream_isatty(\STDOUT);
     }
 
+    protected function isMinttyCandidateEnv(): bool
+    {
+        if ('Windows' !== \PHP_OS_FAMILY || '1' === trim((string) getenv('ZENDTOP_NON_INTERACTIVE'))) {
+            return false;
+        }
+        if (stream_isatty(\STDIN) && stream_isatty(\STDOUT)) {
+            return false;
+        }
+
+        return '' !== trim((string) getenv('MSYSTEM'))
+            || 'mintty' === strtolower(trim((string) getenv('TERM_PROGRAM')))
+            || '' !== trim((string) getenv('CYGWIN'));
+    }
+
+    protected function isMinttyTty(): bool
+    {
+        return 'Windows' === \PHP_OS_FAMILY
+            && '1' !== trim((string) getenv('ZENDTOP_NON_INTERACTIVE'))
+            && \function_exists('zendtop_tty_is_mintty')
+            && \zendtop_tty_is_mintty();
+    }
+
+    protected static function findWinptyBinary(): ?string
+    {
+        $candidates = [];
+        $pathEnv = (string) getenv('PATH');
+        if ('' !== $pathEnv) {
+            foreach (explode(\PATH_SEPARATOR, $pathEnv) as $dir) {
+                $dir = trim($dir, " \t\n\r\0\x0B\"");
+                if ('' !== $dir) {
+                    $candidates[] = rtrim($dir, '/\\').\DIRECTORY_SEPARATOR.'winpty.exe';
+                }
+            }
+        }
+        $exePath = trim((string) getenv('EXEPATH'));
+        if ('' !== $exePath) {
+            $candidates[] = rtrim($exePath, '/\\').'\usr\bin\winpty.exe';
+        }
+        $msysPrefix = trim((string) getenv('MSYSTEM_PREFIX'));
+        if ('' !== $msysPrefix && preg_match('/^[A-Za-z]:[\\\\\/]/', $msysPrefix)) {
+            $candidates[] = \dirname(rtrim($msysPrefix, '/\\')).'\usr\bin\winpty.exe';
+        }
+        $candidates[] = 'C:\Program Files\Git\usr\bin\winpty.exe';
+        $candidates[] = 'C:\Program Files (x86)\Git\usr\bin\winpty.exe';
+
+        foreach ($candidates as $candidate) {
+            if (is_file($candidate)) {
+                return $candidate;
+            }
+        }
+
+        return null;
+    }
+
     /** @param list<string> $args */
     protected function shouldReexecForNativeTty(string $cmd, array $args): bool
     {
@@ -1415,9 +1495,16 @@ TEXT);
         if (NativeTerminalDriver::isAvailable() || ZendTopTerminalDriver::isAvailable()) {
             return false;
         }
-        if (!$this->isInteractiveTty()) {
+        if (!$this->isInteractiveTty() && !$this->isMinttyCandidateEnv()) {
             return false;
         }
+
+        return $this->commandWantsInteractiveTty($cmd, $args);
+    }
+
+    /** @param list<string> $args */
+    protected function commandWantsInteractiveTty(string $cmd, array $args): bool
+    {
         if ('' === $cmd) {
             return true;
         }
