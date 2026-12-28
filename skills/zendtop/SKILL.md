@@ -20,7 +20,7 @@ fi
 ```
 
 If neither exists, ask the user before installing, or suggest:
-- Linux / macOS: `curl -fsSL https://raw.githubusercontent.com/prateekbhujel/zendtop/main/install.sh | sh`
+- Linux / macOS: `curl -fsSL https://raw.githubusercontent.com/prateekbhujel/zendtop/main/install.sh | sh` (set `ZENDTOP_AGENT_FILES=1` to also install `llms.txt` and `skills/zendtop/SKILL.md`)
 - Per-project (Linux / macOS / Windows): `composer require --dev prateekbhujel/zendtop`
 
 On a fresh install, run `$ZT run --summary -- php -r "echo PHP_VERSION, PHP_EOL;"` to fetch the extension. Then verify the path with `$ZT doctor`.
@@ -109,13 +109,13 @@ Use `zendtop check` to fail CI builds on performance budgets or baseline regress
 ```sh
 # Single-profile budget
 $ZT run --summary -o /tmp/pr.ztp -- vendor/bin/phpunit tests/Feature/OrdersTest.php
-$ZT check /tmp/pr.ztp --no-n1 --no-http-loops --max-sql=30 --max-http=5 --max-mem=64M
+$ZT check /tmp/pr.ztp --no-n1 --no-full-scans --no-http-loops --max-sql=30 --max-http=5 --max-mem=64M
 
 # Baseline comparison (default branch vs PR) with Markdown report
-$ZT check /tmp/main.ztp /tmp/pr.ztp --no-new-n1 --max-sql-delta=0 --max-http-delta=0 --max-mem-delta=5M --markdown
+$ZT check /tmp/main.ztp /tmp/pr.ztp --no-new-n1 --no-full-scans --max-sql-delta=0 --max-http-delta=0 --max-mem-delta=5M --markdown
 ```
 
-- Exit codes: `0` when all checks pass, `1` when a budget/delta check fails or required capture data is incomplete (dropped events or sampled worker peak memory), `2` on invalid flags, missing rules, or an empty/unreadable profile.
+- Exit codes: `0` when all checks pass, `1` when a budget/delta check fails or required capture data is incomplete (dropped events, sampled worker peak memory, mixed `sample_only` child captures, or opaque `LIKE`/`GLOB` parameters under `--no-full-scans`), `2` on invalid flags, missing rules, or an empty/unreadable profile.
 - `--no-new-n1` and `--no-new-http-loops` match normalized loop identities (driver, SQL/URL, caller, file) rather than raw counts.
 - Prefer repeatable counts (SQL query count, suspected N+1 count, HTTP call count, HTTP loops) over tight wall-time limits on shared CI runners. Peak memory depends on PHP version/allocator and is sampled at call boundaries in worker mode.
 
