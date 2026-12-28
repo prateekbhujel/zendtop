@@ -167,20 +167,20 @@ jobs:
           set -euo pipefail
           PHP_EXE="$(cygpath -u '${{ steps.setup-php-sdk.outputs.prefix }}')/php.exe"
           DLL_PATH="$(pwd -W)/ext/modules/php_zendtop.dll"
-          echo "Checking MSYS2 tools:"
-          which winpty || true
-          ls -la /c/msys64/usr/bin/script.exe /c/msys64/usr/bin/python3.exe /usr/bin/script.exe /usr/bin/winpty.exe 2>/dev/null || true
-          SCRIPT_BIN=""
-          for cand in /usr/bin/script.exe /c/msys64/usr/bin/script.exe; do
-            if [ -x "$cand" ]; then SCRIPT_BIN="$cand"; break; fi
-          done
-          if [ -n "$SCRIPT_BIN" ]; then
-            OUT="$(MSYS=disable_pcon "$SCRIPT_BIN" -qec "\"$PHP_EXE\" -d extension=\"$DLL_PATH\" -r 'echo \"MINTTY=\".(zendtop_tty_is_mintty()?\"1\":\"0\").PHP_EOL;'" /dev/null | tr -d '\r')"
+          if [ -x /c/msys64/usr/bin/script.exe ]; then
+            if [ ! -x /c/msys64/usr/bin/winpty.exe ] && [ -x /c/msys64/usr/bin/pacman.exe ]; then
+              /c/msys64/usr/bin/pacman.exe -Sy --noconfirm --needed winpty >/dev/null 2>&1 || true
+            fi
+            export PATH="/c/msys64/usr/bin:$PATH"
+            OUT="$(MSYS=disable_pcon /c/msys64/usr/bin/script.exe -qec "\"$PHP_EXE\" -d extension=\"$DLL_PATH\" -r 'echo \"MINTTY=\".(zendtop_tty_is_mintty()?\"1\":\"0\").PHP_EOL;'" /dev/null | tr -d '\r')"
             echo "MSYS2 PTY probe output: $OUT"
             echo "$OUT" | grep -q "MINTTY=1"
-            echo "Testing winpty auto-bridge from native php.exe inside MSYS2 PTY (disable_pcon)..."
-            (sleep 2; printf '\x1b'; sleep 1) | timeout 15 env MSYS=disable_pcon ZENDTOP_EXTENSION="$DLL_PATH" MSYSTEM=MINGW64 TERM_PROGRAM=mintty "$SCRIPT_BIN" -qec "\"$PHP_EXE\" bin/zendtop" /dev/null > /tmp/zt-mintty.out 2>&1 || true
-            head -c 800 /tmp/zt-mintty.out | cat -v
+            echo "Testing same-MSYS2 stty across native php.exe boundary:"
+            MSYS=disable_pcon /c/msys64/usr/bin/script.exe -qec "\"$PHP_EXE\" -r 'system(\"/c/msys64/usr/bin/stty.exe -g\");'" /dev/null 2>&1 | tr -d '\r' || true
+            echo ""
+            echo "Testing same-MSYS2 winpty auto-bridge from native php.exe:"
+            (sleep 2; printf '\x1b'; sleep 1) | timeout 15 env MSYS=disable_pcon ZENDTOP_EXTENSION="$DLL_PATH" MSYSTEM=MINGW64 TERM_PROGRAM=mintty /c/msys64/usr/bin/script.exe -qec "\"$PHP_EXE\" bin/zendtop" /dev/null > /tmp/zt-mintty.out 2>&1 || true
+            head -c 1200 /tmp/zt-mintty.out | cat -v
             echo ""
           else
             echo "No MSYS2 script.exe available on runner"
