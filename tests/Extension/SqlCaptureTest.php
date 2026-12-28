@@ -814,7 +814,7 @@ PHP);
                 $plansBySql[$ev->sql] = $ev->planId;
             }
         }
-        $this->assertArrayHasKey('SELECT id FROM orders', $plansBySql);
+        $this->assertTrue(\array_key_exists('SELECT id FROM orders', $plansBySql));
         $this->assertNull($plansBySql['SELECT id FROM orders']);
         $this->assertNotNull($plansBySql['SELECT id FROM orders WHERE id = 1'] ?? null);
         $this->assertNotNull($plansBySql['SELECT id FROM reopened WHERE id = 7'] ?? null);

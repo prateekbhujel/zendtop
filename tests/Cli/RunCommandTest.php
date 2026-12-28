@@ -617,7 +617,7 @@ PHP);
             $pipes,
             $dir,
         );
-        $this->assertIsResource($proc);
+        $this->assertTrue(\is_resource($proc));
         fclose($pipes[0]);
         stream_set_blocking($pipes[1], false);
         stream_set_blocking($pipes[2], false);
@@ -682,7 +682,7 @@ PHP);
             $pipes2,
             $dir,
         );
-        $this->assertIsResource($proc2);
+        $this->assertTrue(\is_resource($proc2));
         fclose($pipes2[0]);
         stream_set_blocking($pipes2[1], false);
         stream_set_blocking($pipes2[2], false);
