@@ -173,12 +173,14 @@ class SqlPlanAnalyzer
             'subqueryTables' => [],
             'indexesUsed' => [],
             'estRows' => null,
+            'scannedRows' => null,
             'cost' => null,
             'steps' => [],
             'hasCorrelated' => false,
             'hasFilesort' => false,
             'hasTempTable' => false,
             'hasUnindexableFilter' => false,
+            'truncated' => false,
         ];
 
         $rootCost = $decoded['query_block']['cost_info']['query_cost'] ?? null;
@@ -213,6 +215,8 @@ class SqlPlanAnalyzer
             hasFilesort: $ctx['hasFilesort'],
             hasTempTable: $ctx['hasTempTable'],
             hasUnindexableFilter: $ctx['hasUnindexableFilter'],
+            scannedRows: $ctx['scannedRows'],
+            truncated: $ctx['truncated'],
         );
     }
 
@@ -223,6 +227,8 @@ class SqlPlanAnalyzer
     protected static function walkMysqlNode(array $node, array &$ctx, int $depth, bool $inSubquery, bool $isDependent): void
     {
         if ($depth > 16) {
+            $ctx['truncated'] = true;
+
             return;
         }
         $indent = str_repeat('  ', $depth);
@@ -301,11 +307,15 @@ class SqlPlanAnalyzer
             : null;
         $cond = \is_string($t['attached_condition'] ?? null) ? Format::sanitizeText($t['attached_condition']) : '';
         $isInternalTemp = '' !== $table && str_starts_with($table, '<') && str_ends_with($table, '>');
+        $isFullScan = !$isInternalTemp && '' !== $table && ('ALL' === strtoupper($access) || 'index' === strtolower($access));
 
         if (null !== $rows && !$isInternalTemp) {
             $ctx['estRows'] = null === $ctx['estRows'] ? $rows : max($ctx['estRows'], $rows);
+            if ($isFullScan) {
+                $ctx['scannedRows'] = null === $ctx['scannedRows'] ? $rows : max($ctx['scannedRows'], $rows);
+            }
         }
-        if ('' !== $cond && self::isUnindexableFilter($cond)) {
+        if ($isFullScan && '' !== $cond && self::isUnindexableFilter($cond)) {
             $ctx['hasUnindexableFilter'] = true;
         }
 
@@ -390,12 +400,14 @@ class SqlPlanAnalyzer
             'subqueryTables' => [],
             'indexesUsed' => [],
             'estRows' => null,
+            'scannedRows' => null,
             'cost' => isset($root['Total Cost']) && is_numeric($root['Total Cost']) ? (float) $root['Total Cost'] : null,
             'steps' => [],
             'hasCorrelated' => false,
             'hasFilesort' => false,
             'hasTempTable' => false,
             'hasUnindexableFilter' => false,
+            'truncated' => false,
         ];
 
         self::walkPgsqlNode($root, $ctx, 0, false, false, false);
@@ -418,6 +430,8 @@ class SqlPlanAnalyzer
             hasFilesort: $ctx['hasFilesort'],
             hasTempTable: $ctx['hasTempTable'],
             hasUnindexableFilter: $ctx['hasUnindexableFilter'],
+            scannedRows: $ctx['scannedRows'],
+            truncated: $ctx['truncated'],
         );
     }
 
@@ -434,6 +448,8 @@ class SqlPlanAnalyzer
         bool $inNestedLoop,
     ): void {
         if ($depth > 20) {
+            $ctx['truncated'] = true;
+
             return;
         }
         $type = Format::sanitizeText((string) ($node['Node Type'] ?? ''));
@@ -463,9 +479,6 @@ class SqlPlanAnalyzer
         if (null !== $rows && '' !== $rel) {
             $ctx['estRows'] = null === $ctx['estRows'] ? $rows : max($ctx['estRows'], $rows);
         }
-        if ('' !== $filter && self::isUnindexableFilter($filter)) {
-            $ctx['hasUnindexableFilter'] = true;
-        }
 
         $line = $type;
         if ('' !== $subplanName) {
@@ -484,6 +497,12 @@ class SqlPlanAnalyzer
         $ctx['steps'][] = str_repeat('  ', $depth).$line;
 
         if ('Seq Scan' === $type && '' !== $rel) {
+            if (null !== $rows) {
+                $ctx['scannedRows'] = null === $ctx['scannedRows'] ? $rows : max($ctx['scannedRows'], $rows);
+            }
+            if ('' !== $filter && self::isUnindexableFilter($filter)) {
+                $ctx['hasUnindexableFilter'] = true;
+            }
             $ctx['scannedTables'][$rel] = true;
             $ctx['issues'][SqlPlan::ISSUE_FULL_SCAN] = true;
             if ($nodeInSubquery) {
@@ -514,12 +533,128 @@ class SqlPlanAnalyzer
 
     protected static function isUnindexableFilter(string $filter): bool
     {
-        // Function wrapping a column (lower(email) = ?) or leading wildcard LIKE (~~ ? / like ?)
-        if (1 === preg_match('/\b(lower|upper|trim|ltrim|rtrim|substr|substring|date|year|month|coalesce|cast)\s*\(/i', $filter)) {
-            return true;
-        }
         if (1 === preg_match('/(\blike\b|\bilike\b|~~\*?)/i', $filter)) {
             return true;
+        }
+
+        // Only flag functions that actually wrap a column reference (e.g. lower(email) = ?),
+        // ignoring constant/session RHS expressions such as PostgreSQL RLS policies.
+        if (preg_match_all('/\b(lower|upper|trim|ltrim|rtrim|substr|substring|date|year|month|coalesce|cast)\s*\(/i', $filter, $matches, \PREG_OFFSET_CAPTURE)) {
+            foreach ($matches[0] as [$matchText, $offset]) {
+                $openPos = $offset + \strlen($matchText) - 1;
+                $args = self::extractBalancedParens($filter, $openPos);
+                if (self::exprReferencesColumn($args)) {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private static function extractBalancedParens(string $sql, int $openPos): string
+    {
+        $len = \strlen($sql);
+        $depth = 0;
+        $quote = '';
+        for ($i = $openPos; $i < $len; $i++) {
+            $c = $sql[$i];
+            if ('' !== $quote) {
+                if ('\\' === $c && $i + 1 < $len) {
+                    $i++;
+                } elseif ($c === $quote) {
+                    if ($i + 1 < $len && $sql[$i + 1] === $quote) {
+                        $i++;
+                    } else {
+                        $quote = '';
+                    }
+                }
+                continue;
+            }
+            if ("'" === $c || '"' === $c || '`' === $c) {
+                $quote = $c;
+                continue;
+            }
+            if ('(' === $c) {
+                $depth++;
+            } elseif (')' === $c) {
+                $depth--;
+                if (0 === $depth) {
+                    return substr($sql, $openPos + 1, $i - $openPos - 1);
+                }
+            }
+        }
+
+        return substr($sql, $openPos + 1);
+    }
+
+    private static function exprReferencesColumn(string $expr): bool
+    {
+        // Strip typed/plain single-quoted string literals.
+        $s = preg_replace("/(?:\b(?:date|time|timestamp|interval)\s+)?'(?:''|\\\\.|[^'\\\\])*'/i", ' ', $expr) ?? $expr;
+
+        // Strip ::type casts and CAST(... AS type) targets.
+        $typeSpec = '(?:character\s+varying|double\s+precision|bit\s+varying|(?:timestamp|time)(?:\s+(?:with|without)\s+time\s+zone)?|unsigned|signed|"[^"]+"|[a-z_][a-z0-9_]*)(?:\s*\([^)]*\))?(?:\s*\[\])?';
+        $s = preg_replace('/::\s*(?:(?:[a-z_][a-z0-9_]*|"[^"]+")\.)?'.$typeSpec.'/i', ' ', $s) ?? $s;
+        $s = preg_replace('/\bAS\s+(?:(?:[a-z_][a-z0-9_]*|"[^"]+")\.)?'.$typeSpec.'/i', ' ', $s) ?? $s;
+
+        // Strip function call names (leaving their arguments to be inspected).
+        $s = preg_replace('/\b(?:[a-z_][a-z0-9_]*\.)?[a-z_][a-z0-9_]*\s*(?=\()/i', ' ', $s) ?? $s;
+
+        // Any remaining quoted identifier (e.g. `users`.`email`, "email") is a column reference.
+        if (1 === preg_match('/`[^`]+`|"[^"]+"/', $s)) {
+            return true;
+        }
+
+        if (!preg_match_all('/\b[a-z_][a-z0-9_]*\b/i', $s, $words)) {
+            return false;
+        }
+
+        static $keywords = [
+            'true' => true,
+            'false' => true,
+            'null' => true,
+            'current_user' => true,
+            'session_user' => true,
+            'current_role' => true,
+            'current_catalog' => true,
+            'current_schema' => true,
+            'current_date' => true,
+            'current_time' => true,
+            'current_timestamp' => true,
+            'localtime' => true,
+            'localtimestamp' => true,
+            'user' => true,
+            'and' => true,
+            'or' => true,
+            'not' => true,
+            'is' => true,
+            'in' => true,
+            'from' => true,
+            'for' => true,
+            'both' => true,
+            'leading' => true,
+            'trailing' => true,
+            'distinct' => true,
+            'at' => true,
+            'time' => true,
+            'zone' => true,
+            'case' => true,
+            'when' => true,
+            'then' => true,
+            'else' => true,
+            'end' => true,
+            'escape' => true,
+            'any' => true,
+            'all' => true,
+            'some' => true,
+            'array' => true,
+        ];
+
+        foreach ($words[0] as $word) {
+            if (!isset($keywords[strtolower($word)])) {
+                return true;
+            }
         }
 
         return false;

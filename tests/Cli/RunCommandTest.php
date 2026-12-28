@@ -587,4 +587,133 @@ PHP);
         $this->assertStringContainsString('PDOHelper.php:19', $outSyn);
         $this->assertStringNotContainsString('PDOStatement::execute', $outSyn);
     }
+
+    public function testRunForwardsSigtermAndWaitsForChildToStop(): void
+    {
+        if (!\function_exists('pcntl_signal') || !\function_exists('posix_kill')) {
+            $this->markTestSkipped('pcntl/posix extensions not available');
+        }
+
+        $dir = $this->tmpDir();
+        $ready = $dir.'/ready';
+        $go = $dir.'/go';
+        $finished = $dir.'/finished';
+
+        $worker = $dir.'/worker.php';
+        file_put_contents($worker, <<<'PHP'
+<?php
+touch($argv[1]);
+for ($i = 0; $i < 500 && !file_exists($argv[2]); $i++) {
+    usleep(10_000);
+}
+if (file_exists($argv[2])) {
+    touch($argv[3]);
+}
+PHP);
+
+        $proc = proc_open(
+            [PHP_BINARY, self::binPath(), 'run', '--summary', '--', PHP_BINARY, $worker, $ready, $go, $finished],
+            [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
+            $pipes,
+            $dir,
+        );
+        $this->assertIsResource($proc);
+        fclose($pipes[0]);
+        stream_set_blocking($pipes[1], false);
+        stream_set_blocking($pipes[2], false);
+
+        $deadline = microtime(true) + 5.0;
+        while (!is_file($ready) && microtime(true) < $deadline) {
+            usleep(10_000);
+        }
+        $this->assertFileExists($ready);
+
+        $status = proc_get_status($proc);
+        $this->assertTrue($status['running']);
+        posix_kill($status['pid'], \SIGTERM);
+
+        $waitDeadline = microtime(true) + 5.0;
+        $exitCode = -1;
+        while (microtime(true) < $waitDeadline) {
+            $st = proc_get_status($proc);
+            if (!$st['running']) {
+                $exitCode = (int) $st['exitcode'];
+                break;
+            }
+            usleep(10_000);
+        }
+        fclose($pipes[1]);
+        fclose($pipes[2]);
+        $closeCode = proc_close($proc);
+        if ($exitCode < 0 && $closeCode >= 0) {
+            $exitCode = $closeCode;
+        }
+
+        touch($go);
+        usleep(150_000);
+        $this->assertFileDoesNotExist($finished, 'Child process kept running after zendtop run received SIGTERM.');
+        $this->assertSame(128 + \SIGTERM, $exitCode);
+
+        // Graceful SIGTERM handler in child: wrapper must wait until child finishes work before exiting.
+        $graceReady = $dir.'/grace_ready';
+        $graceDone = $dir.'/grace_done';
+        $graceWorker = $dir.'/grace_worker.php';
+        file_put_contents($graceWorker, <<<'PHP'
+<?php
+pcntl_async_signals(true);
+$stop = false;
+pcntl_signal(SIGTERM, static function () use (&$stop): void {
+    $stop = true;
+});
+touch($argv[1]);
+$deadline = microtime(true) + 5.0;
+while (!$stop && microtime(true) < $deadline) {
+    usleep(10_000);
+}
+if ($stop) {
+    usleep(80_000);
+    file_put_contents($argv[2], 'clean');
+}
+PHP);
+
+        $proc2 = proc_open(
+            [PHP_BINARY, self::binPath(), 'run', '--summary', '--', PHP_BINARY, $graceWorker, $graceReady, $graceDone],
+            [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
+            $pipes2,
+            $dir,
+        );
+        $this->assertIsResource($proc2);
+        fclose($pipes2[0]);
+        stream_set_blocking($pipes2[1], false);
+        stream_set_blocking($pipes2[2], false);
+
+        $deadline = microtime(true) + 5.0;
+        while (!is_file($graceReady) && microtime(true) < $deadline) {
+            usleep(10_000);
+        }
+        $this->assertFileExists($graceReady);
+
+        $st2 = proc_get_status($proc2);
+        posix_kill($st2['pid'], \SIGTERM);
+
+        $waitDeadline = microtime(true) + 5.0;
+        $exitCode2 = -1;
+        while (microtime(true) < $waitDeadline) {
+            $cur = proc_get_status($proc2);
+            if (!$cur['running']) {
+                $exitCode2 = (int) $cur['exitcode'];
+                break;
+            }
+            usleep(10_000);
+        }
+        fclose($pipes2[1]);
+        fclose($pipes2[2]);
+        $closeCode2 = proc_close($proc2);
+        if ($exitCode2 < 0 && $closeCode2 >= 0) {
+            $exitCode2 = $closeCode2;
+        }
+
+        $this->assertSame(0, $exitCode2);
+        $this->assertSame('clean', is_file($graceDone) ? file_get_contents($graceDone) : null);
+    }
 }

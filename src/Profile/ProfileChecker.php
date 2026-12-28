@@ -127,9 +127,25 @@ final class ProfileChecker
         $targetHttp = $target->totalHttp + $target->httpDropped;
 
         if (!empty($rules['no_full_scans'])) {
+            $missingRead = self::findMissingReadPlan($target);
+            $truncatedPlan = self::findTruncatedPlan($target);
             $scanPartial = $missingIo || $target->sqlDropped > 0
                 || $target->totalSql !== \count($target->sqlEvents)
-                || self::hasMissingReadPlan($target);
+                || null !== $missingRead
+                || null !== $truncatedPlan;
+            if (null !== $missingRead) {
+                $notes[] = self::describeMissingReadPlan($target, $missingRead);
+            }
+            if (null !== $truncatedPlan) {
+                $notes[] = self::describeTruncatedPlan($truncatedPlan);
+            }
+            if ($target->totalSql !== \count($target->sqlEvents) && 0 === $target->sqlDropped && !$missingIo) {
+                $notes[] = sprintf(
+                    'SQL full scans check saw %d recorded SQL events out of %d total.',
+                    \count($target->sqlEvents),
+                    $target->totalSql,
+                );
+            }
             $scanGroups = [];
             foreach ($target->sqlGroups() as $g) {
                 if ($g->hasActionablePlan() && null !== $g->plan && ($g->plan->hasFullScan() || $g->plan->hasSubqueryProblem())) {
@@ -489,20 +505,105 @@ final class ProfileChecker
         ];
     }
 
-    private static function hasMissingReadPlan(Profile $profile): bool
+    /**
+     * @return array{count: int, first: SqlEvent}|null
+     */
+    private static function findMissingReadPlan(Profile $profile): ?array
     {
         // One group can mix indexed lookups with reads that reached the plan cap.
+        $count = 0;
+        $first = null;
         foreach ($profile->sqlEvents as $event) {
             if (null !== $event->planId && isset($profile->sqlPlans[$event->planId])) {
                 continue;
             }
             $sql = QueryNormalizer::normalize($event->sql, $event->driver);
             if (1 === preg_match('/^\s*(?:SELECT|WITH)\b/i', $sql)) {
-                return true;
+                $count++;
+                $first ??= $event;
             }
         }
 
-        return false;
+        return null !== $first ? ['count' => $count, 'first' => $first] : null;
+    }
+
+    /**
+     * @return array{count: int, first: SqlEvent}|null
+     */
+    private static function findTruncatedPlan(Profile $profile): ?array
+    {
+        $count = 0;
+        $first = null;
+        foreach ($profile->sqlEvents as $event) {
+            if (null === $event->planId) {
+                continue;
+            }
+            $plan = $profile->sqlPlans[$event->planId] ?? null;
+            if (null !== $plan && $plan->truncated) {
+                $count++;
+                $first ??= $event;
+            }
+        }
+
+        return null !== $first ? ['count' => $count, 'first' => $first] : null;
+    }
+
+    /**
+     * @param array{count: int, first: SqlEvent} $info
+     */
+    private static function describeMissingReadPlan(Profile $profile, array $info): string
+    {
+        $count = $info['count'];
+        $first = $info['first'];
+        $planCount = \count($profile->sqlPlans);
+        if (\strlen($first->sql) > 8192) {
+            $reason = 'query exceeded 8 KB EXPLAIN limit';
+        } elseif ($planCount >= 32) {
+            $reason = '32-plan capture cap reached';
+        } elseif (0 === $planCount) {
+            $reason = 'no EXPLAIN plans captured (run without --no-explain or check driver/authorizer)';
+        } else {
+            $reason = 'EXPLAIN skipped or failed for query (e.g. opaque parameter, authorizer, or unsupported read)';
+        }
+
+        return sprintf(
+            'SQL full scans check missed EXPLAIN %s for %d read %s (%s; first at %s: %s).',
+            1 === $count ? 'plan' : 'plans',
+            $count,
+            1 === $count ? 'query' : 'queries',
+            $reason,
+            self::formatEventLocation($first),
+            Format::truncate(Format::sanitizeText(QueryNormalizer::normalize($first->sql, $first->driver)), 80),
+        );
+    }
+
+    /**
+     * @param array{count: int, first: SqlEvent} $info
+     */
+    private static function describeTruncatedPlan(array $info): string
+    {
+        $count = $info['count'];
+        $first = $info['first'];
+
+        return sprintf(
+            'SQL full scans check could not inspect %d %s with execution plans nested deeper than the analyzer limit (first at %s: %s).',
+            $count,
+            1 === $count ? 'query' : 'queries',
+            self::formatEventLocation($first),
+            Format::truncate(Format::sanitizeText(QueryNormalizer::normalize($first->sql, $first->driver)), 80),
+        );
+    }
+
+    private static function formatEventLocation(SqlEvent $event): string
+    {
+        if ('' !== $event->file && $event->line > 0) {
+            return Format::sanitizeText(basename($event->file)).':'.$event->line;
+        }
+        if ('' !== $event->caller) {
+            return Format::sanitizeText($event->caller);
+        }
+
+        return 'unknown';
     }
 
     private static function incomplete(Profile $p, bool $sql): bool
