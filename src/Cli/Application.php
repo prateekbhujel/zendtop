@@ -1312,9 +1312,9 @@ class Application
         $hasTerm = NativeTerminalDriver::isAvailable();
         $hasNativeTty = ZendTopTerminalDriver::isAvailable();
         $tuiLabel = match (true) {
-            $hasTerm => method_exists(\Io\Terminal\Terminal::class, 'fromStdio') ? 'Io\\Terminal' : 'ext-terminal (native C)',
             $hasNativeTty => ('Windows' === \PHP_OS_FAMILY ? 'zendtop-win32 (native Win32)' : 'zendtop-tty (native C)'),
             $extValid => ('Windows' === \PHP_OS_FAMILY ? 'zendtop-win32 (on TUI launch)' : 'zendtop-tty (on TUI launch)'),
+            $hasTerm => method_exists(\Io\Terminal\Terminal::class, 'fromStdio') ? 'Io\\Terminal' : 'ext-terminal (native C)',
             default => ('Windows' === \PHP_OS_FAMILY ? 'windows-con' : 'posix-tty'),
         };
         $iniFile = php_ini_loaded_file();
@@ -1405,11 +1405,14 @@ TEXT);
 
     public function createDriver(): TerminalDriver
     {
-        if (NativeTerminalDriver::isAvailable()) {
-            return new NativeTerminalDriver();
-        }
         if (ZendTopTerminalDriver::isAvailable()) {
             return new ZendTopTerminalDriver();
+        }
+        if (NativeTerminalDriver::isAvailable()) {
+            try {
+                return new NativeTerminalDriver();
+            } catch (\Throwable) {
+            }
         }
         if ('Windows' === \PHP_OS_FAMILY) {
             return new WindowsTerminalDriver();
@@ -1492,7 +1495,7 @@ TEXT);
         if ('1' === trim((string) getenv('ZENDTOP_TUI_REEXEC')) || '1' === trim((string) getenv('ZENDTOP_NO_REEXEC'))) {
             return false;
         }
-        if (NativeTerminalDriver::isAvailable() || ZendTopTerminalDriver::isAvailable()) {
+        if (ZendTopTerminalDriver::isAvailable()) {
             return false;
         }
         if (!$this->isInteractiveTty() && !$this->isMinttyCandidateEnv()) {
