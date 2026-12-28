@@ -907,7 +907,7 @@ $homeHtml = <<<HTML
   <div class="card">
     <div class="card-tag">TUI · Web UI · Agents</div>
     <h3>Terminal, Browser, and CI</h3>
-    <p>Inspect flamegraphs, classes, and I/O waterfalls in the terminal or loopback browser UI, export offline HTML diffs, or feed compact ~280-token summaries to coding agents.</p>
+    <p>Inspect flamegraphs, classes, and I/O waterfalls in the terminal or loopback browser UI, export offline HTML diffs, or feed compact ~120-token summaries to coding agents.</p>
   </div>
 </div>
 

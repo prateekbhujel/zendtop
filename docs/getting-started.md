@@ -102,7 +102,7 @@ Install `zendtop` globally so you can run bare `zendtop` in any project without 
 curl -fsSL https://raw.githubusercontent.com/prateekbhujel/zendtop/main/install.sh | sh
 ```
 
-The installer links `zendtop` in `/usr/local/bin` or `~/.local/bin`. Make sure that directory is on your `PATH`.
+The installer links `zendtop` in `/usr/local/bin` or `~/.local/bin` and asks in interactive terminals whether to also install the optional AI agent files (`llms.txt` and `skills/zendtop/SKILL.md`; skipped by default, or pass `ZENDTOP_AGENT_FILES=1`). Make sure that directory is on your `PATH`.
 
 ## Upgrade
 

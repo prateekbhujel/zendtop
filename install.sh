@@ -2,7 +2,7 @@
 set -eu
 
 REPO="prateekbhujel/zendtop"
-VERSION="${ZENDTOP_VERSION:-v0.4.1}"
+VERSION="${ZENDTOP_VERSION:-v0.4.2}"
 INSTALL_DIR="${ZENDTOP_INSTALL_DIR:-${HOME}/.zendtop}"
 
 if ! command -v php >/dev/null 2>&1; then
@@ -44,18 +44,42 @@ fi
 tar -xzf "${TMP_DIR}/zendtop.tar.gz" -C "${TMP_DIR}"
 SRC_DIR="$(find "${TMP_DIR}" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
 
+INSTALL_AGENT_FILES="0"
+case "${ZENDTOP_AGENT_FILES:-}" in
+  1|y|Y|yes|YES|true|TRUE)
+    INSTALL_AGENT_FILES="1"
+    ;;
+  0|n|N|no|NO|false|FALSE)
+    INSTALL_AGENT_FILES="0"
+    ;;
+  *)
+    if [ -t 1 ] && [ -r /dev/tty ] && [ -z "${CI:-}" ]; then
+      printf "Install AI agent files (llms.txt and skills/zendtop/SKILL.md)? [y/N] " >/dev/tty
+      IFS= read -r AGENT_REPLY </dev/tty || AGENT_REPLY=""
+      case "${AGENT_REPLY}" in
+        y|Y|yes|YES) INSTALL_AGENT_FILES="1" ;;
+      esac
+    fi
+    ;;
+esac
+
 rm -rf "${INSTALL_DIR}/bin" "${INSTALL_DIR}/src" "${INSTALL_DIR}/ext" "${INSTALL_DIR}/scripts" "${INSTALL_DIR}/examples" "${INSTALL_DIR}/skills" "${INSTALL_DIR}/llms.txt"
 mkdir -p "${INSTALL_DIR}/scripts"
 cp -R "${SRC_DIR}/bin" "${SRC_DIR}/src" "${SRC_DIR}/ext" "${INSTALL_DIR}/"
 cp "${SRC_DIR}/scripts/build-ext.sh" "${INSTALL_DIR}/scripts/build-ext.sh"
-[ -d "${SRC_DIR}/skills" ] && cp -R "${SRC_DIR}/skills" "${INSTALL_DIR}/"
-[ -f "${SRC_DIR}/llms.txt" ] && cp "${SRC_DIR}/llms.txt" "${INSTALL_DIR}/llms.txt"
+if [ "${INSTALL_AGENT_FILES}" = "1" ]; then
+  [ -d "${SRC_DIR}/skills" ] && cp -R "${SRC_DIR}/skills" "${INSTALL_DIR}/"
+  [ -f "${SRC_DIR}/llms.txt" ] && cp "${SRC_DIR}/llms.txt" "${INSTALL_DIR}/llms.txt"
+fi
 chmod +x "${INSTALL_DIR}/bin/zendtop" "${INSTALL_DIR}/scripts/build-ext.sh"
 
 ln -sf "${INSTALL_DIR}/bin/zendtop" "${BIN_DIR}/zendtop"
 
 echo ""
 echo "Installed zendtop to ${BIN_DIR}/zendtop"
+if [ "${INSTALL_AGENT_FILES}" = "1" ]; then
+  echo "Installed AI agent files to ${INSTALL_DIR}/llms.txt and ${INSTALL_DIR}/skills/zendtop/SKILL.md"
+fi
 case ":${PATH}:" in
   *":${BIN_DIR}:"*)
     echo "Ready! Run from any PHP / Laravel / Symfony project folder:"

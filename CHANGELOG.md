@@ -2,6 +2,32 @@
 
 All notable changes to `zendtop` are documented in this file.
 
+## [0.4.2] - 2026-12-28
+
+Unifies the Web UI, HTML exports, and TUI around an obsidian and crimson theme, hardens Windows (ConPTY and Git Bash) and cross-distro Linux compatibility (glibc 2.34+ and ARM64), fixes runtime correctness issues across `EXPLAIN`, `scale`, and `leaks`, and makes agent files opt-in in `install.sh`.
+
+### Terminal, Web UI, and demos
+
+- Aligned the local browser UI and offline HTML reports on an obsidian and crimson palette (`#0a0a0d` / `#e0243c`) while keeping flamegraph bars calm and light mode and mobile (`390px`) readable. ([#29](https://github.com/prateekbhujel/zendtop/issues/29))
+- Removed solid full-screen background fills from the TUI (`Theme::BG = null`) and switched primary text to default terminal foreground (`\e[39m`) with dark/light-balanced RGB accents so the terminal UI adapts to any terminal theme. ([#30](https://github.com/prateekbhujel/zendtop/issues/30))
+- Added gzip responses in `WebUiServer`, debounced flamegraph search on large profiles, progressive Classes paging, crimson `HTTP 500` / `ERR 500` badges in the Web UI and `watch`, fixed Pause `aria-pressed` and pinned baseline switcher sync, and fixed mobile diff column layout after stress-testing against a real Symfony 8.2 + Doctrine ORM application. ([#31](https://github.com/prateekbhujel/zendtop/issues/31))
+- Refreshed the interactive HTML demos, README and docs screenshots, and demo GIF to match the obsidian and crimson Web UI and transparent TUI.
+
+### Windows and Linux compatibility
+
+- Hardened the native Win32 C TTY driver (`ext/zendtop_tty.h`): cleared `ENABLE_QUICK_EDIT_MODE` during raw mode, added `zendtop_tty_is_mintty()` via `GetFileInformationByHandleEx(FileNameInfo)` to detect real Git Bash (`mintty`) PTYs without triggering on pipes or AI agents, auto-bridged standalone Git Bash sessions through `winpty`, hooked `sapi_windows_set_ctrl_handler()` for clean `Ctrl+C` shutdown in `serve`, `watch`, and `WebUiServer`, and added live ConPTY and MSYS2 PTY verification in Windows CI.
+- Preferred `ZendTopTerminalDriver` over `NativeTerminalDriver` (`Io\Terminal` / `ext-terminal`) so future PHP core terminal RFC changes cannot interfere with `zendtop`'s built-in TTY driver.
+- Replaced `strtol()` in `ext/zendtop.c` with an inline decimal parser so prebuilt Linux extensions drop their glibc floor from `GLIBC_2.38` to `GLIBC_2.34` (working natively on Ubuntu 22.04+, Debian 12+, Arch, Fedora, and RHEL/Rocky 9+), added `linux-arm64` and `linux-musl-arm64` release binaries, and fixed `ExtensionManager::ensureExtensionPath()` to verify freshly downloaded binaries with `canLoadExtension()` and fall back cleanly to `buildFromSource()` on Unix.
+- Made `llms.txt` and `skills/zendtop/SKILL.md` opt-in during `install.sh` (interactive `[y/N]` prompt or `ZENDTOP_AGENT_FILES=1`) so standalone installs stay lean unless requested.
+
+### Capture correctness, `EXPLAIN`, `scale`, and `leaks`
+
+- Deferred MySQL PDO `EXPLAIN` to preserve `SHOW WARNINGS`, drained `UnwindExit`/`GracefulExit` cleanly on PHP 8.2 to 8.6, guarded `LIKE`/`GLOB` pattern shape hashing and fail-closed opaque `bindParam()`/`Stringable` parameters under `--no-full-scans`, and deducted `EXPLAIN` duration from I/O timeline timestamps. ([#35](https://github.com/prateekbhujel/zendtop/issues/35), [#36](https://github.com/prateekbhujel/zendtop/issues/36), [#43](https://github.com/prateekbhujel/zendtop/issues/43))
+- Fixed CLI `PHP_INI_SCAN_DIR=''` handling, multi-process profile merging and non-monotonic growth classification in `zendtop scale`, and mixed `sample_only` child capture handling (`n/a` I/O deltas and incomplete-capture CI failures). ([#40](https://github.com/prateekbhujel/zendtop/issues/40), [#41](https://github.com/prateekbhujel/zendtop/issues/41), [#42](https://github.com/prateekbhujel/zendtop/issues/42), [#44](https://github.com/prateekbhujel/zendtop/issues/44))
+- Fixed `WorkerLeakAnalyzer` post-GC tail leak detection, matched job boundaries for transient buffers, and bounded omitted-class output to the top 16 classes. ([#37](https://github.com/prateekbhujel/zendtop/issues/37), [#38](https://github.com/prateekbhujel/zendtop/issues/38), [#39](https://github.com/prateekbhujel/zendtop/issues/39))
+
+[Full diff](https://github.com/prateekbhujel/zendtop/compare/v0.4.1...v0.4.2)
+
 ## [0.4.1] - 2026-12-26
 
 Fixes a SQLite query plan deduplication bug where double-quoted table or column identifiers could collide and let `zendtop check --no-full-scans` pass an unindexed full table scan.
