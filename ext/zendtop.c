@@ -319,6 +319,7 @@ typedef struct {
     zend_atomic_bool *vm_interrupt_ptr;
     zend_atomic_bool stop;
     zend_atomic_bool pending;
+    zend_atomic_bool had_other_interrupt;
     uint32_t interval_us;
     long owner_pid;
 #ifdef PHP_WIN32
@@ -683,6 +684,7 @@ ZEND_BEGIN_MODULE_GLOBALS(zendtop)
 
     HashTable *mysqli_tx_conns;
     HashTable *pg_tx_conns;
+    HashTable *sqlite3_auth_conns;
     HashTable *redis_batches;
     zt_redis_event_t *redis_events;
     uint32_t redis_count;
@@ -705,6 +707,8 @@ ZEND_BEGIN_MODULE_GLOBALS(zendtop)
     bool sample_only;
     uint32_t sample_interval_ms;
     bool in_sampler;
+    bool sampler_stale_interrupt;
+    bool pcntl_async_enabled;
     zt_sampler_ctx_t *sampler;
 
     /* Automatic SQL EXPLAIN plan capture (safe, read-only, deduplicated). */
@@ -4607,7 +4611,7 @@ static void zendtop_handle_end(zend_execute_data *ex, zval *retval) {
                 }
             }
         }
-        if (UNEXPECTED(ZTG(ini_explain) && zt_is_explain_meta_func(ex->func))) {
+        if (UNEXPECTED(ZTG(explain_enabled) && zt_is_explain_meta_func(ex->func))) {
             zendtop_explain_meta_end(ex, retval);
         }
     }
@@ -4934,7 +4938,7 @@ static zend_observer_fcall_handlers zendtop_fcall_init(zend_execute_data *execut
 
     zend_function *func = execute_data->func;
     if (func->type == ZEND_INTERNAL_FUNCTION && !zt_is_tracked_internal(func)) {
-        if ((ZTG(explain_enabled) || (ZTG(worker_armed) && ZTG(ini_explain))) && zt_is_explain_meta_func(func)) {
+        if (ZTG(explain_enabled) && zt_is_explain_meta_func(func)) {
             handlers.end = zendtop_explain_meta_end;
         }
         return handlers;
@@ -5550,6 +5554,9 @@ static void zt_emit_worker_memory(FILE *fp, size_t end_mem) {
 #define ZT_SAMPLE_MAX_DEPTH 256U
 
 static void (*orig_zend_interrupt_function)(zend_execute_data *execute_data) = NULL;
+#ifndef PHP_WIN32
+static bool zt_has_pcntl = false;
+#endif
 
 static void zt_free_line_samples(void) {
     if (ZTG(line_samples)) {
@@ -5728,16 +5735,35 @@ static void zt_record_vm_sample(zend_execute_data *execute_data) {
 }
 
 static void zt_interrupt_function(zend_execute_data *execute_data) {
-    if (ZTG(active) && !ZTG(in_sampler) && !ZTG(in_explain) && ZTG(sampler)
-        && zend_atomic_bool_exchange_ex(&ZTG(sampler)->pending, false)
-    ) {
-        ZTG(in_sampler) = true;
-        zt_record_vm_sample(execute_data);
-        ZTG(in_sampler) = false;
+    bool sample_triggered = false;
+    bool other_interrupt = false;
+    if (ZTG(sampler)) {
+        other_interrupt = zend_atomic_bool_exchange_ex(&ZTG(sampler)->had_other_interrupt, false);
+        if (zend_atomic_bool_exchange_ex(&ZTG(sampler)->pending, false)) {
+            sample_triggered = true;
+            if (ZTG(active) && !ZTG(in_sampler) && !ZTG(in_explain)) {
+                ZTG(in_sampler) = true;
+                zt_record_vm_sample(execute_data);
+                ZTG(in_sampler) = false;
+            }
+        }
+    } else if (ZTG(sampler_stale_interrupt)) {
+        ZTG(sampler_stale_interrupt) = false;
+        sample_triggered = true;
     }
+#ifndef PHP_WIN32
+    if (orig_zend_interrupt_function
+        && (!sample_triggered || other_interrupt || !zt_has_pcntl || ZTG(pcntl_async_enabled))
+    ) {
+        orig_zend_interrupt_function(execute_data);
+    }
+#else
+    (void)sample_triggered;
+    (void)other_interrupt;
     if (orig_zend_interrupt_function) {
         orig_zend_interrupt_function(execute_data);
     }
+#endif
 }
 
 #ifdef PHP_WIN32
@@ -5757,8 +5783,11 @@ static DWORD WINAPI zt_sampler_thread_main(LPVOID arg) {
         if (res == WAIT_OBJECT_0 || zend_atomic_bool_load_ex(&ctx->stop)) {
             break;
         }
-        zend_atomic_bool_store_ex(&ctx->pending, true);
-        zend_atomic_bool_store_ex(ctx->vm_interrupt_ptr, true);
+        if (!zend_atomic_bool_exchange_ex(&ctx->pending, true)) {
+            if (zend_atomic_bool_exchange_ex(ctx->vm_interrupt_ptr, true)) {
+                zend_atomic_bool_store_ex(&ctx->had_other_interrupt, true);
+            }
+        }
     }
     return 0;
 }
@@ -5783,8 +5812,11 @@ static void *zt_sampler_thread_main(void *arg) {
         if (zend_atomic_bool_load_ex(&ctx->stop)) {
             break;
         }
-        zend_atomic_bool_store_ex(&ctx->pending, true);
-        zend_atomic_bool_store_ex(ctx->vm_interrupt_ptr, true);
+        if (!zend_atomic_bool_exchange_ex(&ctx->pending, true)) {
+            if (zend_atomic_bool_exchange_ex(ctx->vm_interrupt_ptr, true)) {
+                zend_atomic_bool_store_ex(&ctx->had_other_interrupt, true);
+            }
+        }
     }
     pthread_mutex_unlock(&ctx->mu);
     return NULL;
@@ -5805,6 +5837,8 @@ static void zt_sampler_start(uint32_t interval_ms) {
     ctx->vm_interrupt_ptr = &EG(vm_interrupt);
     zend_atomic_bool_store_ex(&ctx->stop, false);
     zend_atomic_bool_store_ex(&ctx->pending, false);
+    zend_atomic_bool_store_ex(&ctx->had_other_interrupt, false);
+    ZTG(sampler_stale_interrupt) = false;
     ctx->interval_us = interval_ms * 1000U;
     ctx->owner_pid = (long)getpid();
     ZTG(sampler_last_ns) = ZTG(request_start_ns);
@@ -5868,10 +5902,14 @@ static void zt_sampler_stop(void) {
     }
     ZTG(sampler) = NULL;
     zend_atomic_bool_store_ex(&ctx->stop, true);
-    zend_atomic_bool_store_ex(&ctx->pending, false);
 
     /* Never join a parent thread inside a pcntl_fork() child process. */
     if ((long)getpid() != ctx->owner_pid) {
+        if (zend_atomic_bool_exchange_ex(&ctx->pending, false)
+            && !zend_atomic_bool_load_ex(&ctx->had_other_interrupt)
+        ) {
+            ZTG(sampler_stale_interrupt) = true;
+        }
         free(ctx);
         return;
     }
@@ -5892,6 +5930,11 @@ static void zt_sampler_stop(void) {
     pthread_cond_destroy(&ctx->cv);
     pthread_mutex_destroy(&ctx->mu);
 #endif
+    if (zend_atomic_bool_exchange_ex(&ctx->pending, false)
+        && !zend_atomic_bool_load_ex(&ctx->had_other_interrupt)
+    ) {
+        ZTG(sampler_stale_interrupt) = true;
+    }
     free(ctx);
 }
 
@@ -6794,6 +6837,25 @@ static void zt_clear_worker_history(void) {
 /* Sample-only mode has no fcall observers. Wrap just pcntl_fork so the child
  * starts its own counters and ticker before any user code can run. */
 static zif_handler orig_pcntl_fork = NULL;
+static zif_handler orig_pcntl_async_signals = NULL;
+
+static PHP_FUNCTION(zt_pcntl_async_signals) {
+    orig_pcntl_async_signals(INTERNAL_FUNCTION_PARAM_PASSTHRU);
+    if (EG(exception) != NULL) {
+        return;
+    }
+    if (ZEND_CALL_NUM_ARGS(execute_data) >= 1) {
+        zval *arg = ZEND_CALL_ARG(execute_data, 1);
+        ZVAL_DEREF(arg);
+        if (Z_TYPE_P(arg) != IS_NULL) {
+            ZTG(pcntl_async_enabled) = zend_is_true(arg);
+            return;
+        }
+    }
+    if (Z_TYPE_P(return_value) == IS_TRUE || Z_TYPE_P(return_value) == IS_FALSE) {
+        ZTG(pcntl_async_enabled) = (Z_TYPE_P(return_value) == IS_TRUE);
+    }
+}
 
 static PHP_FUNCTION(zt_pcntl_fork) {
     orig_pcntl_fork(INTERNAL_FUNCTION_PARAM_PASSTHRU);
@@ -7068,6 +7130,12 @@ static PHP_MINIT_FUNCTION(zendtop) {
         orig_pcntl_fork = fork_func->internal_function.handler;
         fork_func->internal_function.handler = PHP_FN(zt_pcntl_fork);
     }
+    zend_function *async_func = zend_hash_str_find_ptr(CG(function_table), ZEND_STRL("pcntl_async_signals"));
+    if (async_func && async_func->type == ZEND_INTERNAL_FUNCTION) {
+        orig_pcntl_async_signals = async_func->internal_function.handler;
+        async_func->internal_function.handler = PHP_FN(zt_pcntl_async_signals);
+        zt_has_pcntl = true;
+    }
 #endif
     if (!ZTG(ini_sample_only)) {
         zend_observer_fcall_register(zendtop_fcall_init);
@@ -7092,6 +7160,12 @@ static PHP_MSHUTDOWN_FUNCTION(zendtop) {
         && fork_func->internal_function.handler == PHP_FN(zt_pcntl_fork)) {
         fork_func->internal_function.handler = orig_pcntl_fork;
     }
+    zend_function *async_func = zend_hash_str_find_ptr(CG(function_table), ZEND_STRL("pcntl_async_signals"));
+    if (async_func && async_func->type == ZEND_INTERNAL_FUNCTION
+        && async_func->internal_function.handler == PHP_FN(zt_pcntl_async_signals)) {
+        async_func->internal_function.handler = orig_pcntl_async_signals;
+    }
+    zt_has_pcntl = false;
 #endif
     if (zend_interrupt_function == zt_interrupt_function) {
         zend_interrupt_function = orig_zend_interrupt_function;
@@ -7126,6 +7200,7 @@ static PHP_RINIT_FUNCTION(zendtop) {
     ZTG(dtor_capture_seq) = 0;
     ZTG(mysqli_tx_conns) = NULL;
     ZTG(pg_tx_conns) = NULL;
+    ZTG(sqlite3_auth_conns) = NULL;
     ZTG(redis_batches) = NULL;
     ZTG(redis_events) = NULL;
     ZTG(redis_count) = 0;
@@ -7148,6 +7223,8 @@ static PHP_RINIT_FUNCTION(zendtop) {
     }
     ZTG(sample_interval_ms) = 0;
     ZTG(in_sampler) = false;
+    ZTG(sampler_stale_interrupt) = false;
+    ZTG(pcntl_async_enabled) = false;
     ZTG(sampler) = NULL;
     ZTG(sampler_last_ns) = 0;
     ZTG(sampler_total_samples) = 0;
@@ -7239,6 +7316,7 @@ static PHP_RSHUTDOWN_FUNCTION(zendtop) {
     }
     zt_weak_set_destroy(&ZTG(mysqli_tx_conns));
     zt_weak_set_destroy(&ZTG(pg_tx_conns));
+    zt_weak_set_destroy(&ZTG(sqlite3_auth_conns));
     zt_weak_set_destroy(&ZTG(redis_batches));
     zt_clear_worker_history();
     zt_free_obj_snap(&ZTG(worker_start_objs), &ZTG(worker_start_obj_count));

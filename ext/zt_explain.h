@@ -2340,6 +2340,13 @@ static void zt_explain_maybe_capture(
         return;
     }
 
+    if (conn_kind == ZT_CONN_SQLITE3
+        && ZTG(sqlite3_auth_conns)
+        && zend_hash_index_exists(ZTG(sqlite3_auth_conns), zend_object_to_weakref_key(conn_obj))
+    ) {
+        return;
+    }
+
     /* Resolve "pdo" driver via getAttribute() if PDO C headers were unavailable at compile time */
     const char *eff_driver = driver;
     if (conn_kind == ZT_CONN_PDO && strcmp(eff_driver, "pdo") == 0) {
@@ -2531,6 +2538,24 @@ static void zendtop_explain_meta_end(zend_execute_data *ex, zval *retval) {
         }
         return;
     }
+    if (scope && strcasecmp(ZSTR_VAL(scope->name), "SQLite3") == 0) {
+        zend_object *db_obj = zt_sql_receiver(ex);
+        if (!db_obj) return;
+        if (strcasecmp(fn, "setAuthorizer") == 0) {
+            if (retval && Z_TYPE_P(retval) == IS_TRUE && ZEND_CALL_NUM_ARGS(ex) >= 1) {
+                zval *cb = ZEND_CALL_ARG(ex, 1);
+                ZVAL_DEREF(cb);
+                if (Z_TYPE_P(cb) == IS_NULL) {
+                    zt_weak_set_del(ZTG(sqlite3_auth_conns), db_obj);
+                } else {
+                    zt_weak_set_add(&ZTG(sqlite3_auth_conns), db_obj);
+                }
+            }
+        } else if (strcasecmp(fn, "open") == 0 || strcasecmp(fn, "close") == 0) {
+            zt_weak_set_del(ZTG(sqlite3_auth_conns), db_obj);
+        }
+        return;
+    }
     if (scope && strcasecmp(ZSTR_VAL(scope->name), "mysqli_stmt") == 0) {
         zend_object *stmt_obj = zt_sql_receiver(ex);
         if (!stmt_obj) return;
@@ -2569,6 +2594,10 @@ static bool zt_is_explain_meta_func(zend_function *func) {
         if (strcasecmp(cls, "PDO") == 0 && strcasecmp(fn, "prepare") == 0) return true;
         if (strcasecmp(cls, "PDOStatement") == 0
             && (strcasecmp(fn, "bindValue") == 0 || strcasecmp(fn, "bindParam") == 0)) return true;
+        if (strcasecmp(cls, "SQLite3") == 0
+            && (strcasecmp(fn, "setAuthorizer") == 0
+                || strcasecmp(fn, "open") == 0
+                || strcasecmp(fn, "close") == 0)) return true;
         if (strcasecmp(cls, "mysqli_stmt") == 0 && strcasecmp(fn, "bind_param") == 0) return true;
         return false;
     }

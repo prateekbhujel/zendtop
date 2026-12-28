@@ -543,4 +543,47 @@ PHP);
         $this->assertSame(\ZendTop\Profile\ScalingAnalyzer::ORDER_INCOMPLETE, $scale['totals']['sql']['order']);
         $this->assertSame(\ZendTop\Profile\ScalingAnalyzer::ORDER_INCOMPLETE, $scale['totals']['calls']['order']);
     }
+
+    public function testFullScanIncompleteReportsExactCauseAndFirstQuery(): void
+    {
+        // 1. No plans captured at all
+        $noPlans = $this->capture('no_plans', [
+            ['driver' => 'pgsql', 'sql' => 'SELECT * FROM invoices WHERE tenant_id = 1', 'file' => '/app/Billing.php', 'line' => 42],
+        ]);
+        [$rc1, $out1] = self::runShell([PHP_BINARY, self::binPath(), 'check', $noPlans, '--no-full-scans']);
+        $this->assertSame(1, $rc1, $out1);
+        $this->assertSame(1, substr_count($out1, 'incomplete'));
+        $this->assertStringContainsString('no EXPLAIN plans captured', $out1);
+        $this->assertStringContainsString('Billing.php:42', $out1);
+        $this->assertStringContainsString('SELECT * FROM invoices WHERE tenant_id = ?', $out1);
+
+        // 2. 32-plan capture cap reached
+        $plans32 = array_fill(0, 32, ['driver' => 'sqlite', 'steps' => [['detail' => 'SEARCH t USING INTEGER PRIMARY KEY (rowid=?)']]]);
+        $capped = $this->capture('capped_plans', [
+            ['driver' => 'sqlite', 'sql' => 'SELECT * FROM t WHERE id = 1', 'plan' => 0, 'file' => '/app/Repo.php', 'line' => 10],
+            ['driver' => 'sqlite', 'sql' => 'SELECT * FROM overflow_tbl WHERE code = \'x\'', 'file' => '/app/Repo.php', 'line' => 88],
+        ], plans: $plans32);
+        [$rc2, $out2] = self::runShell([PHP_BINARY, self::binPath(), 'check', $capped, '--no-full-scans']);
+        $this->assertSame(1, $rc2, $out2);
+        $this->assertSame(1, substr_count($out2, 'incomplete'));
+        $this->assertStringContainsString('32-plan capture cap reached', $out2);
+        $this->assertStringContainsString('Repo.php:88', $out2);
+        $this->assertStringContainsString('SELECT * FROM overflow_tbl WHERE code = ?', $out2);
+
+        // 3. Truncated PostgreSQL plan nested deeper than 20 levels must fail closed as incomplete
+        $deepNode = ['Node Type' => 'Seq Scan', 'Relation Name' => 'payments', 'Plan Rows' => 1_000_000];
+        for ($i = 0; $i < 21; $i++) {
+            $deepNode = ['Node Type' => 'Result', 'Plan Rows' => 1, 'Plans' => [$deepNode]];
+        }
+        $deepPlan = [['driver' => 'pgsql', 'json' => json_encode([['Plan' => $deepNode]], \JSON_THROW_ON_ERROR)]];
+        $deepCapture = $this->capture('deep_pg', [
+            ['driver' => 'pgsql', 'sql' => 'SELECT (SELECT sum(id) FROM payments WHERE id = 42)', 'plan' => 0, 'file' => '/app/Depth.php', 'line' => 8],
+        ], plans: $deepPlan);
+        [$rc3, $out3] = self::runShell([PHP_BINARY, self::binPath(), 'check', $deepCapture, '--no-full-scans']);
+        $this->assertSame(1, $rc3, $out3);
+        $this->assertSame(1, substr_count($out3, 'incomplete'));
+        $this->assertStringContainsString('nested deeper than the analyzer limit', $out3);
+        $this->assertStringContainsString('Depth.php:8', $out3);
+        $this->assertStringContainsString('SELECT (SELECT sum(id) FROM payments WHERE id = ?)', $out3);
+    }
 }

@@ -747,4 +747,82 @@ PHP);
         [$chkRc, $chkOut] = self::runShell([PHP_BINARY, self::binPath(), 'check', $out, '--no-full-scans']);
         $this->assertSame(0, $chkRc, $chkOut);
     }
+
+    public function testSqlite3AuthorizerIsNotInvokedTwiceByAutomaticExplain(): void
+    {
+        if (!\class_exists(\SQLite3::class)) {
+            $this->markTestSkipped('SQLite3 extension not available');
+        }
+
+        $script = $this->tmpDir().'/sqlite3_authorizer.php';
+        $out = $this->tmpDir().'/sqlite3_authorizer.ztp';
+        file_put_contents($script, <<<'PHP'
+<?php
+$db = new SQLite3(':memory:');
+$db->exec('CREATE TABLE orders (id INTEGER)');
+$db->exec('INSERT INTO orders VALUES (1)');
+
+$audit = new SQLite3(':memory:');
+$audit->exec('CREATE TABLE reads (n INTEGER)');
+
+$db->setAuthorizer(static function (int $action, ?string $table) use ($audit): int {
+    if ($action === SQLite3::READ && $table === 'orders') {
+        $audit->exec('INSERT INTO reads VALUES (1)');
+    }
+    return SQLite3::OK;
+});
+
+$v1 = $db->querySingle('SELECT id FROM orders');
+$r1 = $db->query('SELECT id FROM orders');
+$r1->fetchArray();
+$r1->finalize();
+$st = $db->prepare('SELECT id FROM orders');
+$r2 = $st->execute();
+$r2->fetchArray();
+$r2->finalize();
+$st->close();
+
+echo 'READS='.$audit->querySingle('SELECT count(*) FROM reads')."\n";
+
+// Clearing the authorizer must restore automatic EXPLAIN on subsequent reads.
+$db->setAuthorizer(null);
+$v2 = $db->querySingle('SELECT id FROM orders WHERE id = 1');
+echo "AFTER_CLEAR={$v1},{$v2}\n";
+
+// Re-enabling authorizer and reopening must clear tracked authorizer state.
+$db->setAuthorizer(static fn (): int => SQLite3::OK);
+$db->close();
+$db->open(':memory:');
+$db->exec('CREATE TABLE reopened (id INTEGER PRIMARY KEY)');
+$db->exec('INSERT INTO reopened VALUES (7)');
+$v3 = $db->querySingle('SELECT id FROM reopened WHERE id = 7');
+echo "REOPENED={$v3}\n";
+PHP);
+
+        [$rc, $stdout, $err] = self::runShell([
+            PHP_BINARY, self::binPath(), 'run', '--summary', '-o', $out, '--', PHP_BINARY, $script,
+        ]);
+        $this->assertSame(0, $rc, $err);
+        $this->assertStringContainsString("READS=3\n", $stdout);
+        $this->assertStringContainsString("AFTER_CLEAR=1,1\n", $stdout);
+        $this->assertStringContainsString("REOPENED=7\n", $stdout);
+
+        $profile = ProfileLoader::loadFile($out);
+        $plansBySql = [];
+        foreach ($profile->sqlEvents as $ev) {
+            if (str_starts_with($ev->sql, 'SELECT ')) {
+                $plansBySql[$ev->sql] = $ev->planId;
+            }
+        }
+        $this->assertTrue(\array_key_exists('SELECT id FROM orders', $plansBySql));
+        $this->assertNull($plansBySql['SELECT id FROM orders']);
+        $this->assertNotNull($plansBySql['SELECT id FROM orders WHERE id = 1'] ?? null);
+        $this->assertNotNull($plansBySql['SELECT id FROM reopened WHERE id = 7'] ?? null);
+
+        // Unplanned authorizer-protected read must fail --no-full-scans honestly as incomplete with reason.
+        [$chkRc, $chkOut] = self::runShell([PHP_BINARY, self::binPath(), 'check', $out, '--no-full-scans']);
+        $this->assertSame(1, $chkRc, $chkOut);
+        $this->assertStringContainsString('incomplete', $chkOut);
+        $this->assertStringContainsString('SELECT id FROM orders', $chkOut);
+    }
 }

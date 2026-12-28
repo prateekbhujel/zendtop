@@ -56,9 +56,10 @@ class Application
                     '-d', 'zendtop.trigger=',
                     ...$argv,
                 ];
-                $proc = proc_open($reexecCmd, [0 => \STDIN, 1 => \STDOUT, 2 => \STDERR], $pipes, getcwd() ?: null, $env);
-                if (\is_resource($proc)) {
-                    return proc_close($proc);
+                $reexecTermSig = 0;
+                $reexecExit = $this->runChildProcess($reexecCmd, [0 => \STDIN, 1 => \STDOUT, 2 => \STDERR], getcwd() ?: null, $env, $reexecSig, $reexecTermSig);
+                if (null !== $reexecExit) {
+                    return $reexecTermSig > 0 ? 128 + $reexecTermSig : $reexecExit;
                 }
             }
         }
@@ -90,9 +91,10 @@ class Application
                 $winptyCmd[] = '-d';
                 $winptyCmd[] = 'zendtop.trigger=';
                 array_push($winptyCmd, ...$argv);
-                $proc = @proc_open($winptyCmd, [0 => \STDIN, 1 => \STDOUT, 2 => \STDERR], $pipes, getcwd() ?: null, $env);
-                if (\is_resource($proc)) {
-                    return proc_close($proc);
+                $winptyTermSig = 0;
+                $winptyExit = $this->runChildProcess($winptyCmd, [0 => \STDIN, 1 => \STDOUT, 2 => \STDERR], getcwd() ?: null, $env, $winptySig, $winptyTermSig);
+                if (null !== $winptyExit) {
+                    return $winptyTermSig > 0 ? 128 + $winptyTermSig : $winptyExit;
                 }
             }
             fwrite(\STDERR, "zendtop: Git Bash (mintty) needs winpty or ConPTY for interactive TUI. Run `winpty vendor/bin/zendtop` or use Windows Terminal / PowerShell.\n");
@@ -371,19 +373,33 @@ class Application
         try {
             $t0 = hrtime(true);
             $descriptors = [0 => \STDIN, 1 => \STDOUT, 2 => \STDERR];
-            $proc = proc_open($execCmd, $descriptors, $pipes, getcwd() ?: null, $env);
-            if (!\is_resource($proc)) {
+            $receivedSignal = null;
+            $termSignal = 0;
+            $exitCode = $this->runChildProcess(
+                $execCmd,
+                $descriptors,
+                getcwd() ?: null,
+                $env,
+                $receivedSignal,
+                $termSignal,
+            );
+            if (null === $exitCode) {
                 fwrite(\STDERR, "Failed to launch target command.\n");
 
                 return 1;
             }
-            $exitCode = proc_close($proc);
             $cmdWallNs = max(0, hrtime(true) - $t0);
 
             $captured = glob($runDir.\DIRECTORY_SEPARATOR.'*.ztp') ?: [];
             sort($captured);
 
             if ([] === $captured) {
+                if ($termSignal > 0) {
+                    return 128 + $termSignal;
+                }
+                if (null !== $receivedSignal) {
+                    return $exitCode > 0 ? $exitCode : 128 + $receivedSignal;
+                }
                 fwrite(\STDERR, "Target finished (exit {$exitCode}) but no profile was written.\n");
 
                 return $exitCode ?: 1;
@@ -415,7 +431,7 @@ class Application
                 $exitCode = $exitCode ?: 1;
             }
 
-            if ($summaryOnly || !stream_isatty(\STDOUT) || !stream_isatty(\STDIN)) {
+            if ($summaryOnly || null !== $receivedSignal || !stream_isatty(\STDOUT) || !stream_isatty(\STDIN)) {
                 $this->printSummary($profile, $tempFile ? null : $outPath);
             } else {
                 $app = new App($this->createDriver());
@@ -425,7 +441,125 @@ class Application
             self::removeDirRecursive($runDir);
         }
 
+        if ($termSignal > 0) {
+            return 128 + $termSignal;
+        }
+
         return $exitCode;
+    }
+
+    /**
+     * Launches a child process, forwards termination signals to it, and waits until it exits.
+     *
+     * @param list<string>            $cmd
+     * @param array<int, mixed>       $descriptors
+     * @param array<string, string>   $env
+     */
+    protected function runChildProcess(
+        array $cmd,
+        array $descriptors,
+        ?string $cwd,
+        array $env,
+        ?int &$receivedSignal = null,
+        int &$termSignal = 0,
+    ): ?int {
+        $receivedSignal = null;
+        $termSignal = 0;
+        $proc = null;
+        $pendingSignals = [];
+        $posixSignals = [];
+        $prevHandlers = [];
+        $prevAsync = null;
+        $winCtrlHandler = null;
+
+        if (\function_exists('pcntl_signal') && \function_exists('pcntl_async_signals')) {
+            $prevAsync = pcntl_async_signals(true);
+            $posixSignals = [\SIGTERM, \SIGINT];
+            if (\defined('SIGHUP')) {
+                $posixSignals[] = \SIGHUP;
+            }
+            $onSignal = static function (int $sig) use (&$receivedSignal, &$pendingSignals, &$proc): void {
+                $receivedSignal ??= $sig;
+                if (\is_resource($proc)) {
+                    @proc_terminate($proc, $sig);
+                } else {
+                    $pendingSignals[] = $sig;
+                }
+            };
+            foreach ($posixSignals as $sig) {
+                $prevHandlers[$sig] = \function_exists('pcntl_signal_get_handler')
+                    ? pcntl_signal_get_handler($sig)
+                    : \SIG_DFL;
+                pcntl_signal($sig, $onSignal);
+            }
+        } elseif ('Windows' === \PHP_OS_FAMILY && \function_exists('sapi_windows_set_ctrl_handler')) {
+            $winCtrlHandler = static function (int $event) use (&$receivedSignal, &$pendingSignals, &$proc): void {
+                $sig = (\defined('PHP_WINDOWS_EVENT_CTRL_BREAK') && \PHP_WINDOWS_EVENT_CTRL_BREAK === $event) ? 15 : 2;
+                $receivedSignal ??= $sig;
+                if (\is_resource($proc)) {
+                    @proc_terminate($proc);
+                } else {
+                    $pendingSignals[] = $sig;
+                }
+            };
+            @sapi_windows_set_ctrl_handler($winCtrlHandler, true);
+        }
+
+        try {
+            $proc = @proc_open($cmd, $descriptors, $pipes, $cwd, $env);
+            if (!\is_resource($proc)) {
+                return null;
+            }
+
+            if ([] === $posixSignals && null === $winCtrlHandler) {
+                return proc_close($proc);
+            }
+
+            $exitCode = -1;
+            $sleepUs = 1_000;
+            while (true) {
+                if ([] !== $pendingSignals) {
+                    $queued = $pendingSignals;
+                    $pendingSignals = [];
+                    foreach ($queued as $sig) {
+                        if ('Windows' === \PHP_OS_FAMILY) {
+                            @proc_terminate($proc);
+                        } else {
+                            @proc_terminate($proc, $sig);
+                        }
+                    }
+                }
+                $status = proc_get_status($proc);
+                if (!$status['running']) {
+                    $exitCode = (int) $status['exitcode'];
+                    if (!empty($status['signaled']) && !empty($status['termsig'])) {
+                        $termSignal = (int) $status['termsig'];
+                    }
+                    break;
+                }
+                usleep($sleepUs);
+                if ($sleepUs < 10_000) {
+                    $sleepUs = min(10_000, $sleepUs * 2);
+                }
+            }
+
+            $closeCode = proc_close($proc);
+            if ($exitCode < 0 && $closeCode >= 0) {
+                $exitCode = $closeCode;
+            }
+
+            return $exitCode;
+        } finally {
+            foreach ($prevHandlers as $sig => $handler) {
+                pcntl_signal($sig, $handler);
+            }
+            if (null !== $prevAsync) {
+                pcntl_async_signals($prevAsync);
+            }
+            if (null !== $winCtrlHandler && \function_exists('sapi_windows_set_ctrl_handler')) {
+                @sapi_windows_set_ctrl_handler($winCtrlHandler, false);
+            }
+        }
     }
 
     /** @param list<string> $args */

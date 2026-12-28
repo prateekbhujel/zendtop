@@ -755,4 +755,70 @@ PHP,
             $this->assertSame($node->selfNetAlloc + array_sum(array_column($node->children, 'inclNetAlloc')), $node->inclNetAlloc);
         }
     }
+
+    public function testLineSamplingDefersPcntlSignalsUntilDispatchAndPreservesAsyncSignals(): void
+    {
+        if (!\function_exists('pcntl_signal') || !\function_exists('pcntl_async_signals') || !\function_exists('posix_kill')) {
+            $this->markTestSkipped('pcntl/posix extensions not available');
+        }
+
+        $deferredScript = $this->tmpDir().'/deferred_signal.php';
+        file_put_contents($deferredScript, <<<'PHP'
+<?php
+pcntl_async_signals(false);
+pcntl_signal(SIGTERM, static function (): void {
+    echo "handled\n";
+    exit(0);
+});
+
+$db = new PDO('sqlite:'.$argv[1]);
+$db->exec('CREATE TABLE jobs (id INTEGER PRIMARY KEY)');
+$db->beginTransaction();
+$db->exec('INSERT INTO jobs VALUES (1)');
+posix_kill(getmypid(), SIGTERM);
+for ($i = 0; $i < 20; ++$i) {
+    usleep(1000);
+}
+$db->commit();
+echo "committed\n";
+pcntl_signal_dispatch();
+PHP);
+
+        foreach (['--lines', '--sample-only'] as $mode) {
+            for ($i = 0; $i < 3; ++$i) {
+                $dbPath = $this->tmpDir()."/job_{$mode}_{$i}.db";
+                [$rc, $out, $err] = self::runShell([
+                    PHP_BINARY, self::binPath(), 'run', '--summary', $mode, '--', PHP_BINARY, $deferredScript, $dbPath,
+                ]);
+                $this->assertSame(0, $rc, "{$mode} run {$i}: {$err}");
+                $this->assertMatchesRegularExpression('/committed\Rhandled\R/', $out, "{$mode} run {$i}: {$out}");
+                $pdo = new \PDO('sqlite:'.$dbPath);
+                $this->assertSame(1, (int) $pdo->query('SELECT COUNT(*) FROM jobs')->fetchColumn());
+            }
+        }
+
+        $asyncScript = $this->tmpDir().'/async_signal.php';
+        file_put_contents($asyncScript, <<<'PHP'
+<?php
+pcntl_async_signals(true);
+pcntl_signal(SIGTERM, static function (): void {
+    echo "async_handled\n";
+    exit(0);
+});
+posix_kill(getmypid(), SIGTERM);
+for ($i = 0; $i < 40; ++$i) {
+    usleep(1000);
+}
+echo "not_handled\n";
+PHP);
+
+        foreach (['--lines', '--sample-only'] as $mode) {
+            [$rc, $out, $err] = self::runShell([
+                PHP_BINARY, self::binPath(), 'run', '--summary', $mode, '--', PHP_BINARY, $asyncScript,
+            ]);
+            $this->assertSame(0, $rc, "{$mode}: {$err}");
+            $this->assertStringContainsString('async_handled', $out);
+            $this->assertStringNotContainsString('not_handled', $out);
+        }
+    }
 }

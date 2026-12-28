@@ -39,6 +39,8 @@ final readonly class SqlPlan
         public bool $hasFilesort = false,
         public bool $hasTempTable = false,
         public bool $hasUnindexableFilter = false,
+        public ?int $scannedRows = null,
+        public bool $truncated = false,
     ) {}
 
     public function hasIssues(): bool
@@ -79,21 +81,22 @@ final readonly class SqlPlan
             || 1 === preg_match('/\bIN\s*\(/i', $sql);
 
         if ($this->hasFullScan() || \in_array(self::ISSUE_FULL_INDEX_SCAN, $this->issues, true)) {
+            $scanRows = $this->scannedRows ?? $this->estRows;
             if ($this->hasUnindexableFilter) {
                 return true;
             }
             if (!$hasFilterOrJoin) {
-                return $maxNs >= 5_000_000 || ($this->estRows !== null && $this->estRows >= 500);
+                return $maxNs >= 5_000_000 || ($scanRows !== null && $scanRows >= 500);
             }
             if ('sqlite' === $this->driver) {
                 return true;
             }
             if ('mysql' === $this->driver) {
-                return null === $this->estRows || $this->estRows >= 20 || $count >= 2 || $maxNs >= 5_000_000;
+                return null === $scanRows || $scanRows >= 20 || $count >= 2 || $maxNs >= 5_000_000;
             }
             // PostgreSQL intentionally prefers Seq Scan on single-page (<~100 row) tables even when an index exists.
             if ('pgsql' === $this->driver) {
-                return $count >= 2 || $maxNs >= 5_000_000 || ($this->estRows !== null && $this->estRows >= 100);
+                return null === $scanRows || $maxNs >= 5_000_000 || $scanRows >= 100;
             }
 
             return true;
@@ -254,8 +257,10 @@ final readonly class SqlPlan
             'autoIndexes' => $this->autoIndexes,
             'indexesUsed' => $this->indexesUsed,
             'estRows' => $this->estRows,
+            'scannedRows' => $this->scannedRows,
             'cost' => $this->cost,
             'steps' => $this->steps,
+            'truncated' => $this->truncated,
         ];
     }
 }

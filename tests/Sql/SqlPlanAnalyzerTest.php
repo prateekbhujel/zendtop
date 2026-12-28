@@ -251,4 +251,145 @@ final class SqlPlanAnalyzerTest extends TestCase
         $this->assertTrue($groups[0]->hasActionablePlan());
         $this->assertSame('SCAN', $groups[0]->plan?->primaryBadge());
     }
+
+    public function testPgsqlTinyTableJoinRlsFiltersAndRepeatedSinglePageScans(): void
+    {
+        // 1. Joining a 5000-row Index Scan with a 2-row Seq Scan must not inherit 5000 into scannedRows.
+        $joinJson = json_encode([[
+            'Plan' => [
+                'Node Type' => 'Hash Join',
+                'Plan Rows' => 5000,
+                'Total Cost' => 142.0,
+                'Plans' => [
+                    [
+                        'Node Type' => 'Index Scan',
+                        'Relation Name' => 'orders',
+                        'Index Name' => 'idx_orders_tenant_code',
+                        'Plan Rows' => 5000,
+                        'Filter' => '(lower(notes) = ?)',
+                    ],
+                    [
+                        'Node Type' => 'Hash',
+                        'Plan Rows' => 2,
+                        'Plans' => [[
+                            'Node Type' => 'Seq Scan',
+                            'Relation Name' => 'tenants',
+                            'Plan Rows' => 2,
+                        ]],
+                    ],
+                ],
+            ],
+        ]], \JSON_THROW_ON_ERROR);
+        $joinPlan = SqlPlanAnalyzer::parse(['driver' => 'pgsql', 'json' => $joinJson]);
+        $this->assertNotNull($joinPlan);
+        $this->assertSame(5000, $joinPlan->estRows);
+        $this->assertSame(2, $joinPlan->scannedRows);
+        $this->assertFalse($joinPlan->hasUnindexableFilter);
+        $this->assertFalse($joinPlan->isActionable('SELECT o.id, t.name FROM orders o JOIN tenants t ON t.id = o.tenant_id WHERE o.code = ?', 5, 250_000));
+
+        // 2. PostgreSQL RLS constant/GUC RHS expressions must not trigger hasUnindexableFilter,
+        //    and repeated (<100 row) single-page Seq Scans must stay non-actionable unless slow or >=100 rows.
+        $rlsFilters = [
+            "(tenant_id = (COALESCE(NULLIF(current_setting('app.tenant_id'::text, true), ''::text), '0'::text))::bigint)",
+            '(tenant_id = (COALESCE(NULLIF(current_setting(?::text, true), ?::text), ?::text))::bigint)',
+            "((tenant_id = CAST(current_setting('app.tenant_id', true) AS bigint)) AND (status = COALESCE(?, 'active'::text)))",
+            "(created_at >= CAST(? AS timestamp without time zone))",
+        ];
+        foreach ($rlsFilters as $filter) {
+            $rlsJson = json_encode([[
+                'Plan' => [
+                    'Node Type' => 'Seq Scan',
+                    'Relation Name' => 'tiny_settings',
+                    'Plan Rows' => 2,
+                    'Total Cost' => 1.05,
+                    'Filter' => $filter,
+                ],
+            ]], \JSON_THROW_ON_ERROR);
+            $rlsPlan = SqlPlanAnalyzer::parse(['driver' => 'pgsql', 'json' => $rlsJson]);
+            $this->assertNotNull($rlsPlan, $filter);
+            $this->assertFalse($rlsPlan->hasUnindexableFilter, "False positive on filter: {$filter}");
+            $this->assertFalse($rlsPlan->isActionable('SELECT v FROM tiny_settings WHERE k = ?', 5, 200_000), $filter);
+            $this->assertTrue($rlsPlan->isActionable('SELECT v FROM tiny_settings WHERE k = ?', 1, 5_000_000), $filter);
+        }
+
+        // 3. Real column-wrapping functions alongside an RLS predicate must still be flagged as unindexable.
+        $badFilters = [
+            "((tenant_id = (COALESCE(NULLIF(current_setting('app.tenant_id'::text, true), ''::text), '0'::text))::bigint) AND (lower(email) = ?::text))",
+            '(COALESCE(status, ?::text) = ?::text)',
+            '(CAST(user_id AS text) = ?::text)',
+            '(year(date) = ?)',
+        ];
+        foreach ($badFilters as $filter) {
+            $badJson = json_encode([[
+                'Plan' => [
+                    'Node Type' => 'Seq Scan',
+                    'Relation Name' => 'users',
+                    'Plan Rows' => 2,
+                    'Total Cost' => 1.15,
+                    'Filter' => $filter,
+                ],
+            ]], \JSON_THROW_ON_ERROR);
+            $badPlan = SqlPlanAnalyzer::parse(['driver' => 'pgsql', 'json' => $badJson]);
+            $this->assertNotNull($badPlan, $filter);
+            $this->assertTrue($badPlan->hasUnindexableFilter, "Missed unindexable filter: {$filter}");
+            $this->assertTrue($badPlan->isActionable('SELECT * FROM users WHERE LOWER(email) = ?', 1, 100_000), $filter);
+        }
+    }
+
+    public function testTruncatedNestedPlansAreFlaggedForPgsqlAndMysql(): void
+    {
+        $buildPg = static function (int $nesting): string {
+            $node = [
+                'Node Type' => 'Seq Scan',
+                'Relation Name' => 'payments',
+                'Plan Rows' => 1_000_000,
+            ];
+            for ($i = 0; $i < $nesting; $i++) {
+                $node = [
+                    'Node Type' => 'Result',
+                    'Plan Rows' => 1,
+                    'Plans' => [$node],
+                ];
+            }
+
+            return json_encode([['Plan' => $node]], \JSON_THROW_ON_ERROR);
+        };
+
+        $depth20 = SqlPlanAnalyzer::parse(['driver' => 'pgsql', 'json' => $buildPg(20)]);
+        $this->assertNotNull($depth20);
+        $this->assertFalse($depth20->truncated);
+        $this->assertTrue($depth20->hasFullScan());
+
+        $depth21 = SqlPlanAnalyzer::parse(['driver' => 'pgsql', 'json' => $buildPg(21)]);
+        $this->assertNotNull($depth21);
+        $this->assertTrue($depth21->truncated);
+
+        $buildMysql = static function (int $nesting): string {
+            $block = [
+                'select_id' => $nesting + 1,
+                'table' => [
+                    'table_name' => 'payments',
+                    'access_type' => 'ALL',
+                    'rows_examined_per_scan' => 100_000,
+                ],
+            ];
+            for ($i = $nesting; $i >= 1; $i--) {
+                $block = [
+                    'select_id' => $i,
+                    'select_list_subqueries' => [['dependent' => false, 'query_block' => $block]],
+                ];
+            }
+
+            return json_encode(['query_block' => $block], \JSON_THROW_ON_ERROR);
+        };
+
+        $mysql16 = SqlPlanAnalyzer::parse(['driver' => 'mysql', 'json' => $buildMysql(16)]);
+        $this->assertNotNull($mysql16);
+        $this->assertFalse($mysql16->truncated);
+        $this->assertTrue($mysql16->hasFullScan());
+
+        $mysql17 = SqlPlanAnalyzer::parse(['driver' => 'mysql', 'json' => $buildMysql(17)]);
+        $this->assertNotNull($mysql17);
+        $this->assertTrue($mysql17->truncated);
+    }
 }
