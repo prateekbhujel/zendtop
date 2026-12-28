@@ -101,7 +101,7 @@ function makeFastClosure(): Closure {
     return static function (): int { return 1 + 1; };
 }
 function makeSlowClosure(): Closure {
-    return static function (): int { usleep(25000); return 2 + 2; };
+    return static function (): int { usleep(40000); return 2 + 2; };
 }
 function parentSameLine(): int { return (static fn(): int => 42)(); }
 function fastH(): int { return 1; }
