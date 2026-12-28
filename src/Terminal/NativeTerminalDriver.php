@@ -26,8 +26,14 @@ final class NativeTerminalDriver implements TerminalDriver
 
     public static function isAvailable(): bool
     {
-        return class_exists(Terminal::class, false)
-            && (method_exists(Terminal::class, 'fromStdio') || method_exists(Terminal::class, 'open'));
+        if (!class_exists(Terminal::class, false)) {
+            return false;
+        }
+        if (method_exists(Terminal::class, 'fromStdio')) {
+            return class_exists(Duration::class, false) && method_exists(Duration::class, 'fromMicroseconds');
+        }
+
+        return method_exists(Terminal::class, 'open');
     }
 
     public function backendName(): string

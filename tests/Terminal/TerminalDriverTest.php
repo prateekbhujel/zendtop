@@ -116,6 +116,65 @@ PY;
         $this->assertSame('false', $out);
     }
 
+    public function testMinttyDetectionReturnsFalseOnPipesEvenWithMsystemEnv(): void
+    {
+        [$rc, $out, $err] = self::runShell(
+            [PHP_BINARY, '-d', 'extension="'.self::extPath().'"', '-r', 'var_export(zendtop_tty_is_mintty());'],
+            ['MSYSTEM' => 'MINGW64', 'TERM_PROGRAM' => 'mintty'],
+            self::rootDir(),
+        );
+        $this->assertSame(0, $rc, $err.$out);
+        $this->assertSame('false', $out);
+    }
+
+    public function testPipedCliNeverBlocksOrInvokesWinptyWithMsystemEnv(): void
+    {
+        [$rc, $out, $err] = self::runShell(
+            [PHP_BINARY, self::rootDir().'/bin/zendtop'],
+            [
+                'ZENDTOP_EXTENSION' => self::extPath(),
+                'MSYSTEM' => 'MINGW64',
+                'TERM_PROGRAM' => 'mintty',
+            ],
+            self::rootDir(),
+        );
+        $this->assertSame(0, $rc, $err.$out);
+        $this->assertStringContainsString('zendtop v', $out);
+        $this->assertStringNotContainsString('winpty', $err);
+    }
+
+    public function testZendTopDriverTakesPrecedenceOverIoTerminal(): void
+    {
+        $script = <<<'CODE'
+namespace Time {
+    if (!class_exists(Duration::class)) {
+        class Duration {
+            public static function fromMicroseconds(int $us): self { return new self(); }
+        }
+    }
+}
+namespace Io\Terminal {
+    if (!class_exists(Terminal::class)) {
+        class Terminal {
+            public static function fromStdio(): self { throw new \RuntimeException('must not be selected'); }
+        }
+    }
+}
+namespace {
+    require 'tests/bootstrap.php';
+    $app = new ZendTop\Cli\Application(getcwd());
+    echo $app->createDriver()::class;
+}
+CODE;
+        [$rc, $out, $err] = self::runShell(
+            [PHP_BINARY, '-n', '-d', 'extension="'.self::extPath().'"', '-r', $script],
+            [],
+            self::rootDir(),
+        );
+        $this->assertSame(0, $rc, $err.$out);
+        $this->assertSame(\ZendTop\Terminal\ZendTopTerminalDriver::class, trim($out));
+    }
+
     private function runWithInput(string $script, string $input): string
     {
         $file = $this->tmpDir().'/input';

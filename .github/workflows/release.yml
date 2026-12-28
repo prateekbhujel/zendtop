@@ -30,6 +30,11 @@ jobs:
       - name: Build and test zendtop.so
         run: |
           ./scripts/build-ext.sh
+          BAD_GLIBC="$(readelf --version-info ext/modules/zendtop.so | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -u | awk -F'[_.]' '$2 > 2 || ($2 == 2 && $3 > 34)')"
+          if [ -n "${BAD_GLIBC}" ]; then
+            echo "Error: zendtop.so requires glibc newer than 2.34: ${BAD_GLIBC}" >&2
+            exit 1
+          fi
           php tests/run_tests.php
           mkdir -p dist
           cp ext/modules/zendtop.so "dist/zendtop-php${{ matrix.php }}-linux-x86_64.so"
@@ -39,6 +44,42 @@ jobs:
         with:
           name: zendtop-php${{ matrix.php }}-linux-x86_64.so
           path: dist/zendtop-php${{ matrix.php }}-linux-x86_64.so
+
+  build-linux-arm64:
+    name: Build zendtop-php${{ matrix.php }}-linux-arm64.so
+    runs-on: ubuntu-24.04-arm
+    strategy:
+      fail-fast: false
+      matrix:
+        php: ['8.2', '8.3', '8.4', '8.5', '8.6']
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Setup PHP ${{ matrix.php }}
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ matrix.php }}
+          extensions: pdo, pdo_sqlite, mbstring
+          tools: none
+
+      - name: Build and test zendtop.so
+        run: |
+          ./scripts/build-ext.sh
+          BAD_GLIBC="$(readelf --version-info ext/modules/zendtop.so | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -u | awk -F'[_.]' '$2 > 2 || ($2 == 2 && $3 > 34)')"
+          if [ -n "${BAD_GLIBC}" ]; then
+            echo "Error: zendtop.so requires glibc newer than 2.34: ${BAD_GLIBC}" >&2
+            exit 1
+          fi
+          php tests/run_tests.php
+          mkdir -p dist
+          cp ext/modules/zendtop.so "dist/zendtop-php${{ matrix.php }}-linux-arm64.so"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: zendtop-php${{ matrix.php }}-linux-arm64.so
+          path: dist/zendtop-php${{ matrix.php }}-linux-arm64.so
 
   build-macos:
     name: Build macOS arm64 binaries (PHP 8.2-8.5)
@@ -125,6 +166,33 @@ jobs:
           name: zendtop-php${{ matrix.php }}-linux-musl-x86_64.so
           path: dist/zendtop-php${{ matrix.php }}-linux-musl-x86_64.so
 
+  build-alpine-arm64:
+    name: Build zendtop-php${{ matrix.php }}-linux-musl-arm64.so
+    runs-on: ubuntu-24.04-arm
+    strategy:
+      fail-fast: false
+      matrix:
+        php: ['8.2', '8.3', '8.4', '8.5']
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build and test inside Alpine arm64 (musl)
+        run: |
+          docker run --rm -v "${PWD}:/work" -w /work "php:${{ matrix.php }}-cli-alpine" sh -eu -c '
+            apk add --no-cache autoconf g++ make linux-headers >/dev/null
+            ./scripts/build-ext.sh
+            php tests/run_tests.php
+          '
+          mkdir -p dist
+          cp ext/modules/zendtop.so "dist/zendtop-php${{ matrix.php }}-linux-musl-arm64.so"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: zendtop-php${{ matrix.php }}-linux-musl-arm64.so
+          path: dist/zendtop-php${{ matrix.php }}-linux-musl-arm64.so
+
   build-windows:
     name: Build php_zendtop-php${{ matrix.php }}-win-x64-${{ matrix.ts }}.dll
     runs-on: windows-2022
@@ -178,7 +246,7 @@ jobs:
           path: dist/php_zendtop-php${{ matrix.php }}-win-x64-${{ matrix.ts }}.dll
 
   publish:
-    needs: [build-linux, build-macos, build-alpine, build-windows]
+    needs: [build-linux, build-linux-arm64, build-macos, build-alpine, build-alpine-arm64, build-windows]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -199,7 +267,7 @@ jobs:
         run: |
           cd dist
           sha256sum *.so *.dll > SHA256SUMS.txt
-          test "$(wc -l < SHA256SUMS.txt)" -eq 21
+          test "$(wc -l < SHA256SUMS.txt)" -eq 30
           cat SHA256SUMS.txt
 
       - name: Create GitHub Release
