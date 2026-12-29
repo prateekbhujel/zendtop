@@ -716,4 +716,192 @@ PHP);
         $this->assertSame(0, $exitCode2);
         $this->assertSame('clean', is_file($graceDone) ? file_get_contents($graceDone) : null);
     }
+
+    public function testSummaryPreservesLineNumbersShowsOverflowSeparatesAppHotspotsAndSupportsAgentFlags(): void
+    {
+        // #64: Format::truncateLocation keeps the :line suffix intact on long filenames.
+        $shortLoc = \ZendTop\Format::truncateLocation('ReconcileOutstandingCustomerInvoices.php:7', 24);
+        $this->assertLessThanOrEqual(24, \ZendTop\Format::strLen($shortLoc));
+        $this->assertTrue(str_ends_with($shortLoc, ':7'));
+        $this->assertStringContainsString('…', $shortLoc);
+
+        // Build a synthetic profile with 7 flagged SQL groups, 4 HTTP loops, 5 Redis loops,
+        // a long filename, and vendor/ frames crowding [HOT ] over userland app/ frames.
+        $sql = [];
+        for ($g = 1; $g <= 7; $g++) {
+            for ($i = 1; $i <= 6; $i++) {
+                $sql[] = [
+                    'sql' => "SELECT * FROM tbl_{$g} WHERE id = {$i}",
+                    'driver' => 'pgsql',
+                    'ns' => 500_000,
+                    'alloc' => 0,
+                    'caller' => "Service::load{$g}",
+                    'file' => '/app/ReconcileOutstandingCustomerInvoices.php',
+                    'line' => $g * 10 + 7,
+                    'node' => 1,
+                    'plan' => 0,
+                ];
+            }
+        }
+        $http = [];
+        for ($g = 1; $g <= 4; $g++) {
+            for ($i = 1; $i <= 3; $i++) {
+                $http[] = [
+                    'url' => "https://api.example/svc{$g}/{$i}",
+                    'start_ns' => ($g * 10 + $i) * 100_000,
+                    'ns' => 1_000_000,
+                    'caller' => "Client::call{$g}",
+                    'file' => '/app/Client.php',
+                    'line' => $g,
+                    'node' => 1,
+                ];
+            }
+        }
+        $redis = [];
+        for ($g = 1; $g <= 5; $g++) {
+            for ($i = 1; $i <= 6; $i++) {
+                $redis[] = [
+                    'cmd' => "GET_{$g}",
+                    'ns' => 200_000,
+                    'start_ns' => ($g * 10 + $i) * 10_000,
+                    'caller' => "Cache::get{$g}",
+                    'file' => '/app/Cache.php',
+                    'line' => $g,
+                    'node' => 1,
+                    'mode' => 'direct',
+                    'count' => 1,
+                ];
+            }
+        }
+        $pgPlan = json_encode([[
+            'Plan' => [
+                'Node Type' => 'Seq Scan',
+                'Relation Name' => 'tbl_1',
+                'Plan Rows' => 500,
+                'Total Cost' => 12.5,
+                'Filter' => '(lower(code) = ?)',
+            ],
+        ]], \JSON_THROW_ON_ERROR);
+
+        $profA = $this->tmpDir().'/agent_a.ztp';
+        file_put_contents($profA, json_encode([
+            'version' => 1,
+            'meta' => [
+                'php_version' => '8.4.0',
+                'sapi' => 'cli',
+                'script' => 'worker.php',
+                'wall_ns' => 50_000_000,
+                'peak_mem_bytes' => 8_000_000,
+                'total_calls' => 50,
+                'total_sql' => \count($sql),
+                'total_http' => \count($http),
+                'total_redis' => \count($redis),
+            ],
+            'funcs' => [
+                ['id' => 0, 'name' => 'Composer\\Autoload\\ClassLoader::loadClass', 'file' => '/app/vendor/composer/ClassLoader.php', 'line' => 576, 'internal' => false, 'calls' => 40, 'self_ns' => 20_000_000, 'incl_ns' => 20_000_000, 'self_alloc' => 4096, 'incl_alloc' => 4096],
+                ['id' => 1, 'name' => 'Illuminate\\Container\\Container::make', 'file' => '/app/vendor/laravel/framework/Container.php', 'line' => 912, 'internal' => false, 'calls' => 30, 'self_ns' => 15_000_000, 'incl_ns' => 15_000_000, 'self_alloc' => 2048, 'incl_alloc' => 2048],
+                ['id' => 2, 'name' => 'Illuminate\\View\\Factory::make', 'file' => '/app/vendor/laravel/framework/Factory.php', 'line' => 118, 'internal' => false, 'calls' => 10, 'self_ns' => 10_000_000, 'incl_ns' => 10_000_000, 'self_alloc' => 1024, 'incl_alloc' => 1024],
+                ['id' => 3, 'name' => 'App\\Billing\\InvoiceReconciler::run', 'file' => '/app/ReconcileOutstandingCustomerInvoices.php', 'line' => 7, 'internal' => false, 'calls' => 1, 'self_ns' => 4_000_000, 'incl_ns' => 5_000_000, 'self_alloc' => 512, 'incl_alloc' => 512],
+            ],
+            'nodes' => [
+                ['id' => 0, 'parent' => -1, 'func' => 3, 'calls' => 1, 'self_ns' => 4_000_000, 'incl_ns' => 50_000_000],
+                ['id' => 1, 'parent' => 0, 'func' => 1, 'calls' => 1, 'self_ns' => 15_000_000, 'incl_ns' => 15_000_000],
+            ],
+            'sql' => $sql,
+            'sql_plans' => [['driver' => 'pgsql', 'json' => $pgPlan]],
+            'http' => $http,
+            'redis' => $redis,
+        ], \JSON_THROW_ON_ERROR));
+
+        // #64, #66, #67 in default --summary
+        [$rcSum, $sumOut, $sumErr] = self::runShell([PHP_BINARY, self::binPath(), 'view', '--summary', $profA]);
+        $this->assertSame(0, $rcSum, $sumErr);
+        $this->assertStringContainsString('... and 2 more SQL findings', $sumOut);
+        $this->assertStringContainsString('... and 1 more HTTP finding', $sumOut);
+        $this->assertStringContainsString('... and 1 more Redis finding', $sumOut);
+        $this->assertStringContainsString('[APP ]', $sumOut);
+        $this->assertStringContainsString('InvoiceReconciler::run', $sumOut);
+        $this->assertStringContainsString(':7', $sumOut);
+
+        // #67: --app-only hides vendor frames from [HOT ]
+        [$rcApp, $appOut, $appErr] = self::runShell([PHP_BINARY, self::binPath(), 'view', '--summary', '--app-only', $profA]);
+        $this->assertSame(0, $rcApp, $appErr);
+        $this->assertStringContainsString('InvoiceReconciler::run', $appOut);
+        $this->assertStringNotContainsString('ClassLoader::loadClass', $appOut);
+        $this->assertStringNotContainsString('[APP ]', $appOut);
+
+        // #55: non-TTY view honors --tab=sql and --tab=flame
+        [$rcSqlTab, $sqlTabOut, $sqlTabErr] = self::runShell([PHP_BINARY, self::binPath(), 'view', $profA, '--tab=sql']);
+        $this->assertSame(0, $rcSqlTab, $sqlTabErr);
+        $this->assertStringContainsString('zendtop sql -', $sqlTabOut);
+        $this->assertStringContainsString('SELECT * FROM tbl_7', $sqlTabOut);
+        $this->assertStringContainsString('Seq Scan on tbl_1', $sqlTabOut);
+        $this->assertStringContainsString('Filter: (lower(code) = ?)', $sqlTabOut);
+
+        [$rcFlameTab, $flameTabOut, $flameTabErr] = self::runShell([PHP_BINARY, self::binPath(), 'view', $profA, '--tab=flame', '--app-only']);
+        $this->assertSame(0, $rcFlameTab, $flameTabErr);
+        $this->assertStringContainsString('zendtop flame -', $flameTabOut);
+        $this->assertStringContainsString('InvoiceReconciler::run', $flameTabOut);
+        $this->assertStringNotContainsString('ClassLoader::loadClass', $flameTabOut);
+
+        // #55: --json on view and diff
+        [$rcViewJson, $viewJsonOut, $viewJsonErr] = self::runShell([PHP_BINARY, self::binPath(), 'view', $profA, '--json']);
+        $this->assertSame(0, $rcViewJson, $viewJsonErr);
+        $viewJson = json_decode($viewJsonOut, true, 512, \JSON_THROW_ON_ERROR);
+        $this->assertSame('worker.php', $viewJson['script']);
+        $this->assertCount(7, $viewJson['sql_groups']);
+        $this->assertCount(1, $viewJson['app_functions']);
+
+        $profB = $this->tmpDir().'/agent_b.ztp';
+        file_put_contents($profB, json_encode([
+            'version' => 1,
+            'meta' => ['php_version' => '8.4.0', 'script' => 'worker.php', 'wall_ns' => 10_000_000, 'peak_mem_bytes' => 4_000_000, 'total_calls' => 5],
+            'funcs' => [],
+            'nodes' => [],
+            'sql' => [],
+            'http' => [],
+        ], \JSON_THROW_ON_ERROR));
+        [$rcDiffJson, $diffJsonOut, $diffJsonErr] = self::runShell([PHP_BINARY, self::binPath(), 'diff', $profA, $profB, '--json']);
+        $this->assertSame(0, $rcDiffJson, $diffJsonErr);
+        $diffJson = json_decode($diffJsonOut, true, 512, \JSON_THROW_ON_ERROR);
+        $this->assertSame(-40_000_000, $diffJson['deltas']['wall_ns']);
+        $this->assertSame(-42, $diffJson['deltas']['total_sql']);
+
+        // #63: --app-log and --quiet-app suppress noisy app stdout while keeping stderr, exit code, and summary.
+        $noisy = $this->tmpDir().'/noisy.php';
+        file_put_contents($noisy, <<<'PHP'
+<?php
+for ($i = 1; $i <= 200; $i++) {
+    echo "Processed order {$i}\n";
+}
+fwrite(STDERR, "warning-from-app\n");
+exit(5);
+PHP);
+        $logFile = $this->tmpDir().'/app.log';
+        [$rcLog, $outLog, $errLog] = self::runShell([
+            PHP_BINARY, self::binPath(), 'run', '--summary', '--app-log='.$logFile, '--', PHP_BINARY, $noisy,
+        ]);
+        $this->assertSame(5, $rcLog);
+        $this->assertStringNotContainsString('Processed order 1', $outLog);
+        $this->assertStringContainsString('zendtop summary - noisy.php', $outLog);
+        $this->assertStringContainsString('warning-from-app', $errLog);
+        $this->assertFileExists($logFile);
+        $this->assertStringContainsString('Processed order 200', (string) file_get_contents($logFile));
+
+        [$rcQuiet, $outQuiet, $errQuiet] = self::runShell([
+            PHP_BINARY, self::binPath(), 'run', '--summary', '--quiet-app', '--', PHP_BINARY, $noisy,
+        ]);
+        $this->assertSame(5, $rcQuiet);
+        $this->assertStringNotContainsString('Processed order 1', $outQuiet);
+        $this->assertStringContainsString('zendtop summary - noisy.php', $outQuiet);
+        $this->assertStringContainsString('warning-from-app', $errQuiet);
+
+        // #55: run --json --quiet-app yields pure parseable JSON even when the script writes to stdout.
+        [$rcRunJson, $outRunJson, $errRunJson] = self::runShell([
+            PHP_BINARY, self::binPath(), 'run', '--json', '--quiet-app', '--', PHP_BINARY, $noisy,
+        ]);
+        $this->assertSame(5, $rcRunJson, $errRunJson);
+        $runJson = json_decode($outRunJson, true, 512, \JSON_THROW_ON_ERROR);
+        $this->assertSame('noisy.php', $runJson['script']);
+    }
 }
