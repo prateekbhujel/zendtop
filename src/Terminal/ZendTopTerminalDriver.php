@@ -23,6 +23,10 @@ final class ZendTopTerminalDriver implements TerminalDriver
 
     public function backendName(): string
     {
+        if (null !== $this->fallback) {
+            return $this->fallback->backendName();
+        }
+
         return 'Windows' === \PHP_OS_FAMILY ? 'zendtop-win32' : 'zendtop-tty';
     }
 
@@ -53,6 +57,10 @@ final class ZendTopTerminalDriver implements TerminalDriver
 
     public function size(): array
     {
+        if (null !== $this->fallback) {
+            return $this->fallback->size();
+        }
+
         $size = \zendtop_tty_size();
         if (\is_array($size) && isset($size['cols'], $size['rows']) && $size['cols'] > 0 && $size['rows'] > 0) {
             return ['cols' => (int) $size['cols'], 'rows' => (int) $size['rows']];
@@ -66,6 +74,10 @@ final class ZendTopTerminalDriver implements TerminalDriver
 
     public function supportsTrueColor(): bool
     {
+        if (null !== $this->fallback) {
+            return $this->fallback->supportsTrueColor();
+        }
+
         if ('Windows' === \PHP_OS_FAMILY) {
             return true;
         }
@@ -83,12 +95,24 @@ final class ZendTopTerminalDriver implements TerminalDriver
 
     public function write(string $data): void
     {
+        if (null !== $this->fallback) {
+            $this->fallback->write($data);
+
+            return;
+        }
+
         fwrite(\STDOUT, $data);
         fflush(\STDOUT);
     }
 
     public function setTitle(string $title): void
     {
+        if (null !== $this->fallback) {
+            $this->fallback->setTitle($title);
+
+            return;
+        }
+
         $clean = Format::sanitizeText($title);
         fwrite(\STDOUT, "\e]0;{$clean}\x07");
         fflush(\STDOUT);
