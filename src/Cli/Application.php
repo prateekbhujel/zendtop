@@ -192,7 +192,10 @@ class Application
     {
         $outPath = null;
         $htmlPath = null;
+        $appLogPath = null;
+        $quietApp = false;
         $summaryOnly = false;
+        $jsonOutput = false;
         $allInternals = false;
         $extraInternals = [];
         $sampleMs = 0;
@@ -215,7 +218,7 @@ class Application
                 continue;
             }
             if ('-h' === $a || '--help' === $a) {
-                fwrite(\STDOUT, "Usage: zendtop run [-o saved.ztp] [--summary] [--html=flame.html] [--tab=overview|flame|sql] [--lines] [--sample-ms=N] [--sample-only] [--no-explain] [--internals=fn*] [--all-internals] [--] <script.php | php ...>\n");
+                fwrite(\STDOUT, "Usage: zendtop run [-o saved.ztp] [--summary] [--json] [--app-only] [--app-log=file.log|--quiet-app] [--html=flame.html] [--tab=overview|flame|sql] [--lines] [--sample-ms=N] [--sample-only] [--no-explain] [--internals=fn*] [--all-internals] [--] <script.php | php ...>\n");
 
                 return 0;
             }
@@ -235,8 +238,24 @@ class Application
                 $htmlPath = substr($a, 7);
                 continue;
             }
+            if ('--app-log' === $a) {
+                $appLogPath = $args[++$i] ?? '';
+                continue;
+            }
+            if (str_starts_with($a, '--app-log=')) {
+                $appLogPath = substr($a, 10);
+                continue;
+            }
+            if ('--quiet-app' === $a) {
+                $quietApp = true;
+                continue;
+            }
             if ('--summary' === $a) {
                 $summaryOnly = true;
+                continue;
+            }
+            if ('--json' === $a) {
+                $jsonOutput = true;
                 continue;
             }
             if ('--all-internals' === $a) {
@@ -282,6 +301,11 @@ class Application
                 }
                 continue;
             }
+            if ('--tab' === $a) {
+                $initialTabRaw = $args[++$i] ?? '';
+                $initialTab = $this->parseTab($initialTabRaw);
+                continue;
+            }
             if (str_starts_with($a, '--tab=')) {
                 $initialTabRaw = substr($a, 6);
                 $initialTab = $this->parseTab($initialTabRaw);
@@ -303,6 +327,15 @@ class Application
             $preserved = [];
             if ($summaryOnly) {
                 $preserved[] = '--summary';
+            }
+            if ($jsonOutput) {
+                $preserved[] = '--json';
+            }
+            if (null !== $appLogPath) {
+                $preserved[] = '--app-log='.$appLogPath;
+            }
+            if ($quietApp) {
+                $preserved[] = '--quiet-app';
             }
             if ($allInternals) {
                 $preserved[] = '--all-internals';
@@ -335,10 +368,23 @@ class Application
             return $this->cmdRun([...$preserved, ...$picked]);
         }
 
-        if ([] === $cmdTokens || '' === $outPath || '' === $htmlPath) {
-            fwrite(\STDERR, "Usage: zendtop run [--out=file.ztp] [--summary] [--html=flame.html] -- php <script.php> [args...]\n");
+        if ([] === $cmdTokens || '' === $outPath || '' === $htmlPath || '' === $appLogPath) {
+            fwrite(\STDERR, "Usage: zendtop run [--out=file.ztp] [--summary] [--json] [--app-log=file.log|--quiet-app] [--html=flame.html] -- php <script.php> [args...]\n");
 
             return 2;
+        }
+
+        $appStdoutDesc = \STDOUT;
+        if (null !== $appLogPath) {
+            $logDir = dirname($appLogPath);
+            if (!is_dir($logDir) || !is_writable($logDir) || (is_file($appLogPath) && !is_writable($appLogPath))) {
+                fwrite(\STDERR, "Cannot write app stdout log to {$appLogPath}.\n");
+
+                return 2;
+            }
+            $appStdoutDesc = ['file', $appLogPath, 'w'];
+        } elseif ($quietApp) {
+            $appStdoutDesc = ['file', 'Windows' === \PHP_OS_FAMILY ? 'NUL' : '/dev/null', 'w'];
         }
 
         $usesNoIni = self::hasNoIniFlag($cmdTokens);
@@ -380,7 +426,7 @@ class Application
 
         try {
             $t0 = hrtime(true);
-            $descriptors = [0 => \STDIN, 1 => \STDOUT, 2 => \STDERR];
+            $descriptors = [0 => \STDIN, 1 => $appStdoutDesc, 2 => \STDERR];
             $receivedSignal = null;
             $termSignal = 0;
             $exitCode = $this->runChildProcess(
@@ -439,8 +485,13 @@ class Application
                 $exitCode = $exitCode ?: 1;
             }
 
-            if ($summaryOnly || null !== $receivedSignal || !stream_isatty(\STDOUT) || !stream_isatty(\STDIN)) {
-                $this->printSummary($profile, $tempFile ? null : $outPath, $appOnly);
+            if ($jsonOutput) {
+                fwrite(\STDOUT, json_encode(
+                    SummaryPrinter::toJsonArray($profile, $tempFile ? null : $outPath, $appOnly),
+                    \JSON_PRETTY_PRINT | \JSON_UNESCAPED_SLASHES | \JSON_THROW_ON_ERROR,
+                )."\n");
+            } elseif ($summaryOnly || null !== $receivedSignal || !stream_isatty(\STDOUT) || !stream_isatty(\STDIN)) {
+                $this->printNonTtyView($profile, $tempFile ? null : $outPath, $initialTab, $appOnly);
             } else {
                 $app = new App($this->createDriver());
                 $app->run($profile, null, $initialTab);
@@ -1170,16 +1221,25 @@ class Application
     {
         $path = null;
         $summaryOnly = false;
+        $jsonOutput = false;
+        $appOnly = false;
         $initialTab = null;
 
-        foreach ($args as $a) {
+        for ($i = 0, $n = \count($args); $i < $n; $i++) {
+            $a = $args[$i];
             if ('-h' === $a || '--help' === $a) {
-                fwrite(\STDOUT, "Usage: zendtop view <profile.ztp> [--tab=overview|flame|sql] [--summary]\n");
+                fwrite(\STDOUT, "Usage: zendtop view <profile.ztp> [--tab=overview|flame|sql] [--summary] [--json] [--app-only]\n");
 
                 return 0;
             }
             if ('--summary' === $a) {
                 $summaryOnly = true;
+            } elseif ('--json' === $a) {
+                $jsonOutput = true;
+            } elseif ('--app-only' === $a) {
+                $appOnly = true;
+            } elseif ('--tab' === $a) {
+                $initialTab = $this->parseTab($args[++$i] ?? '');
             } elseif (str_starts_with($a, '--tab=')) {
                 $initialTab = $this->parseTab(substr($a, 6));
             } elseif (null === $path) {
@@ -1194,15 +1254,23 @@ class Application
                     return 0;
                 }
             } else {
-                fwrite(\STDERR, "Usage: zendtop view <profile.ztp> [--tab=overview|flame|sql] [--summary]\n");
+                fwrite(\STDERR, "Usage: zendtop view <profile.ztp> [--tab=overview|flame|sql] [--summary] [--json] [--app-only]\n");
 
                 return 2;
             }
         }
 
         $profile = ProfileLoader::loadFile($path);
+        if ($jsonOutput) {
+            fwrite(\STDOUT, json_encode(
+                SummaryPrinter::toJsonArray($profile, $path, $appOnly),
+                \JSON_PRETTY_PRINT | \JSON_UNESCAPED_SLASHES | \JSON_THROW_ON_ERROR,
+            )."\n");
+
+            return 0;
+        }
         if ($summaryOnly || !stream_isatty(\STDOUT) || !stream_isatty(\STDIN)) {
-            $this->printSummary($profile, $path);
+            $this->printNonTtyView($profile, $path, $initialTab, $appOnly);
 
             return 0;
         }
@@ -1213,19 +1281,37 @@ class Application
         return 0;
     }
 
+    protected function printNonTtyView(Profile $profile, ?string $savedPath, ?int $tab, bool $appOnly): void
+    {
+        if (AppState::TAB_SQL === $tab) {
+            SummaryPrinter::printSqlTab($profile, $savedPath);
+
+            return;
+        }
+        if (AppState::TAB_FLAME === $tab) {
+            SummaryPrinter::printFlameTab($profile, $savedPath, $appOnly);
+
+            return;
+        }
+        $this->printSummary($profile, $savedPath, $appOnly);
+    }
+
     /** @param list<string> $args */
     protected function cmdDiff(array $args): int
     {
         $markdown = false;
+        $jsonOutput = false;
         $files = [];
         foreach ($args as $a) {
             if ('-h' === $a || '--help' === $a) {
-                fwrite(\STDOUT, "Usage: zendtop diff <before.ztp> <after.ztp> [--markdown]\n");
+                fwrite(\STDOUT, "Usage: zendtop diff <before.ztp> <after.ztp> [--markdown] [--json]\n");
 
                 return 0;
             }
             if ('--markdown' === $a || '--md' === $a) {
                 $markdown = true;
+            } elseif ('--json' === $a) {
+                $jsonOutput = true;
             } else {
                 $files[] = $a;
             }
@@ -1246,7 +1332,7 @@ class Application
                 }
                 $files[] = $second;
             } else {
-                fwrite(\STDERR, "Usage: zendtop diff <before.ztp> <after.ztp> [--markdown]\n");
+                fwrite(\STDERR, "Usage: zendtop diff <before.ztp> <after.ztp> [--markdown] [--json]\n");
 
                 return 2;
             }
@@ -1255,6 +1341,15 @@ class Application
         $before = ProfileLoader::loadFile($files[0]);
         $after = ProfileLoader::loadFile($files[1]);
         $diff = ProfileDiff::compare($before, $after);
+
+        if ($jsonOutput) {
+            fwrite(\STDOUT, json_encode(
+                SummaryPrinter::diffToJsonArray($diff),
+                \JSON_PRETTY_PRINT | \JSON_UNESCAPED_SLASHES | \JSON_THROW_ON_ERROR,
+            )."\n");
+
+            return 0;
+        }
 
         if ($markdown || !stream_isatty(\STDOUT) || !stream_isatty(\STDIN)) {
             fwrite(\STDOUT, MarkdownDiffExporter::export($diff));
@@ -1681,7 +1776,7 @@ TEXT);
                 if ('-h' === $a || '--help' === $a) {
                     return false;
                 }
-                if ('--summary' === $a) {
+                if ('--summary' === $a || '--json' === $a) {
                     $hasSummary = true;
                 }
             }
@@ -1693,7 +1788,7 @@ TEXT);
         }
         if (\in_array($cmd, ['serve', 'watch', 'view', 'diff'], true)) {
             foreach ($args as $a) {
-                if (\in_array($a, ['-h', '--help', '--summary', '--markdown', '--md'], true)) {
+                if (\in_array($a, ['-h', '--help', '--summary', '--markdown', '--md', '--json'], true)) {
                     return false;
                 }
             }
@@ -1715,7 +1810,7 @@ TEXT);
             if ('--' === $a) {
                 return $i + 1 < $n;
             }
-            if (\in_array($a, ['-o', '--out', '--html', '--internals'], true)) {
+            if (\in_array($a, ['-o', '--out', '--html', '--internals', '--app-log', '--sample-ms', '--tab'], true)) {
                 $i++;
                 continue;
             }
