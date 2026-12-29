@@ -809,4 +809,94 @@ final class TuiTest extends TestCase
         $watchPlain = Ansi::strip($watchFrame);
         $this->assertStringContainsString('ERR 500', $watchPlain);
     }
+
+    public function testWatchAppRefreshesReplacedFilePrunesSeqByPathAndKeepsOtherAppInSameSecond(): void
+    {
+        // #61: Replacing a capture file refreshes the row before pinning while keeping an already-pinned baseline intact.
+        $replaceDir = $this->tmpDir().'/watch-replace';
+        mkdir($replaceDir, 0700, true);
+        $latest = $replaceDir.'/latest.ztp';
+        $health = json_encode([
+            'version' => 1,
+            'meta' => ['script' => 'health.php', 'wall_ns' => 1_000_000, 'peak_mem_bytes' => 500_000, 'total_sql' => 0],
+        ], \JSON_THROW_ON_ERROR);
+        $orders = json_encode([
+            'version' => 1,
+            'meta' => ['script' => 'orders.php', 'wall_ns' => 9_000_000, 'peak_mem_bytes' => 2_500_000, 'total_sql' => 42],
+        ], \JSON_THROW_ON_ERROR);
+
+        file_put_contents($latest, $health);
+        $stamp = (int) filemtime($latest);
+        $watch = new WatchApp(self::dummyDriver(), $replaceDir, 'watch', $replaceDir, '');
+        $this->assertSame(1, $watch->pollDirectory());
+        $this->assertSame('health.php', $watch->profiles[0]->displayScript());
+        $this->assertSame(0, $watch->profiles[0]->totalSql);
+
+        // Same-size / same-second overwrite on latest.ztp must refresh the row before pressing 'b'.
+        file_put_contents($latest, $orders);
+        touch($latest, $stamp);
+        $this->assertSame(1, $watch->pollDirectory());
+        $this->assertCount(1, $watch->profiles);
+        $this->assertSame('orders.php', $watch->profiles[0]->displayScript());
+        $this->assertSame(42, $watch->profiles[0]->totalSql);
+
+        // Pin refreshed orders.php, then overwrite latest.ztp again: already-pinned baseline stays orders.php.
+        $this->assertSame('stay', $watch->handleKey('b'));
+        $this->assertSame('orders.php', $watch->baseline?->displayScript());
+        $this->assertSame(42, $watch->baselineProfile?->totalSql);
+
+        file_put_contents($latest, $health);
+        touch($latest, $stamp);
+        $this->assertSame(1, $watch->pollDirectory());
+        $this->assertSame('health.php', $watch->profiles[0]->displayScript());
+        $this->assertSame('orders.php', $watch->baseline?->displayScript());
+        $this->assertSame(42, $watch->baselineProfile?->totalSql);
+
+        // #62: Rotating captures must bound seqByPath to the active window (<= 200 entries).
+        $rotDir = $this->tmpDir().'/watch-seq-rot';
+        mkdir($rotDir, 0700, true);
+        $rotWatch = new WatchApp(self::dummyDriver(), $rotDir, 'watch', $rotDir, '');
+        $seqProp = new \ReflectionProperty(WatchApp::class, 'seqByPath');
+        for ($batch = 0; $batch < 3; $batch++) {
+            $batchFiles = [];
+            for ($i = 1; $i <= 120; $i++) {
+                $f = sprintf('%s/%d-1000-%06d.ztp', $rotDir, 1735450000 + $batch, $batch * 120 + $i);
+                file_put_contents($f, $health);
+                touch($f, 1735450000 + $batch);
+                $batchFiles[] = $f;
+            }
+            $rotWatch->pollDirectory();
+            foreach ($batchFiles as $f) {
+                unlink($f);
+            }
+        }
+        /** @var array<string, int> $seqMap */
+        $seqMap = $seqProp->getValue($rotWatch);
+        $this->assertCount(200, $rotWatch->profiles);
+        $this->assertLessThanOrEqual(200, \count($seqMap));
+
+        // #60: 200 captures from orders (higher PID 2002) + 1 from api (lower PID 1001) in same second
+        // must keep api visible in the 200-entry window regardless of PID or directory order.
+        $apiDir = $this->tmpDir().'/fair-api';
+        $ordDir = $this->tmpDir().'/fair-orders';
+        mkdir($apiDir, 0700, true);
+        mkdir($ordDir, 0700, true);
+        $ts = time();
+        for ($i = 1; $i <= 200; $i++) {
+            $f = sprintf('%s/%d-2002-%06d.ztp', $ordDir, $ts, $i);
+            file_put_contents($f, $orders);
+            touch($f, $ts);
+        }
+        $apiFile = sprintf('%s/%d-1001-000001.ztp', $apiDir, $ts);
+        file_put_contents($apiFile, $health);
+        touch($apiFile, $ts);
+
+        foreach ([['api' => $apiDir, 'orders' => $ordDir], ['orders' => $ordDir, 'api' => $apiDir]] as $dirs) {
+            $multi = new WatchApp(self::dummyDriver(), $dirs, 'watch', 'api, orders', '');
+            $this->assertSame(200, $multi->pollDirectory());
+            $apiRows = array_values(array_filter($multi->profiles, static fn (WatchEntry $e): bool => 'api' === $e->app));
+            $this->assertCount(1, $apiRows);
+            $this->assertSame('health.php', $apiRows[0]->displayScript());
+        }
+    }
 }
