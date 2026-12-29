@@ -1151,4 +1151,52 @@ PHP);
             $proc->stop();
         }
     }
+
+    public function testCaptureStoreKeepsOtherAppNewestRequestInSameSecond(): void
+    {
+        $apiDir = $this->tmpDir().'/same-sec-api';
+        $ordDir = $this->tmpDir().'/same-sec-orders';
+        mkdir($apiDir, 0700, true);
+        mkdir($ordDir, 0700, true);
+
+        $ordersJson = json_encode(['version' => 1, 'meta' => ['script' => 'orders.php', 'wall_ns' => 5_000_000]], \JSON_THROW_ON_ERROR);
+        $apiJson = json_encode(['version' => 1, 'meta' => ['script' => 'api.php', 'wall_ns' => 1_000_000]], \JSON_THROW_ON_ERROR);
+
+        $ts = time();
+        for ($i = 1; $i <= 200; $i++) {
+            $f = sprintf('%s/%d-2002-%06d.ztp', $ordDir, $ts, $i);
+            file_put_contents($f, $ordersJson);
+            touch($f, $ts);
+        }
+
+        // First poll sees 200 orders; then api arrives later in the same second with a lower PID (1001).
+        $store = new CaptureStore(['api' => $apiDir, 'orders' => $ordDir], maxEntries: 200);
+        $first = $store->listRequests();
+        $this->assertSame(200, $first['total']);
+
+        $apiFile = sprintf('%s/%d-1001-000001.ztp', $apiDir, $ts);
+        file_put_contents($apiFile, $apiJson);
+        touch($apiFile, $ts);
+
+        $afterApi = $store->listRequests('api');
+        $this->assertSame(200, $afterApi['total']);
+        $this->assertCount(1, $afterApi['requests']);
+        $this->assertSame('api', $afterApi['requests'][0]['app']);
+        $this->assertSame('api.php', $afterApi['requests'][0]['display']);
+
+        // Subsequent poll with unchanged files must remain stable with zero churn and keep api visible.
+        $all = $store->listRequests();
+        $this->assertSame(0, $store->poll());
+        $this->assertSame($all, $store->listRequests());
+        $this->assertCount(1, $store->listRequests('api')['requests']);
+
+        // Fresh CaptureStore started after all 201 files exist must also include api regardless of dir order.
+        foreach ([['api' => $apiDir, 'orders' => $ordDir], ['orders' => $ordDir, 'api' => $apiDir]] as $dirs) {
+            $fresh = new CaptureStore($dirs, maxEntries: 200);
+            $filtered = $fresh->listRequests('api');
+            $this->assertSame(200, $filtered['total']);
+            $this->assertCount(1, $filtered['requests']);
+            $this->assertSame('api.php', $filtered['requests'][0]['display']);
+        }
+    }
 }

@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace ZendTop\Web;
 
 use ZendTop\Format;
+use ZendTop\Profile\CaptureOrdering;
 use ZendTop\Profile\Profile;
 use ZendTop\Profile\ProfileDiff;
 use ZendTop\Profile\ProfileLoader;
@@ -75,8 +76,9 @@ final class CaptureStore
     public function poll(): int
     {
         $now = time();
+        $previous = array_column($this->records, null, 'path');
         $files = [];
-        foreach ($this->watchDirs as $target) {
+        foreach ($this->watchDirs as $dirIdx => $target) {
             if ('' === $target['dir']) {
                 continue;
             }
@@ -92,6 +94,7 @@ final class CaptureStore
                         'mtime' => $stat['mtime'],
                         'name' => $name,
                         'path' => $path,
+                        'dirIdx' => $dirIdx,
                         'app' => $target['app'],
                         'sig' => self::signature($stat),
                         'verify' => $stat['mtime'] === $now || $stat['ctime'] === $now,
@@ -102,14 +105,13 @@ final class CaptureStore
 
         // Choose the window before skipping cached rows. Otherwise evicted files
         // look new on the next poll and displace the same rows over and over.
-        uasort($files, static fn ($a, $b) => ($b['mtime'] <=> $a['mtime'])
-            ?: strcmp($b['name'], $a['name']) ?: strcmp($b['path'], $a['path']));
-        $previous = array_column($this->records, null, 'path');
+        $ordered = CaptureOrdering::orderNewestFirst(array_values($files));
         $next = $failed = [];
-        foreach ($files as $path => $file) {
+        foreach ($ordered as $file) {
             if (\count($next) === $this->maxEntries) {
                 break;
             }
+            $path = $file['path'];
             $sig = $file['sig'];
             $rec = $previous[$path] ?? null;
             if (null !== $rec && $rec['sig'] === $sig && !$rec['verify']) {

@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace ZendTop\Tui;
 
 use ZendTop\Format;
+use ZendTop\Profile\CaptureOrdering;
 use ZendTop\Profile\Profile;
 use ZendTop\Profile\ProfileDiff;
 use ZendTop\Profile\ProfileLoader;
@@ -14,7 +15,7 @@ final class WatchApp
 {
     private const MAX_ENTRIES = 200;
 
-    /** @var array<string, true|string> Completed files, or a file signature for failed reads. */
+    /** @var array<string, array{sig: string, digest: string, verify: bool, failed: bool}> Per-path stat/digest state for seen captures. */
     private array $seenFiles = [];
 
     /** @var list<WatchEntry> Newest request first */
@@ -155,9 +156,9 @@ final class WatchApp
      */
     public function pollDirectory(): int
     {
-        /** @var array<string, string> $fileApps */
-        $fileApps = [];
-        foreach ($this->watchDirs as $target) {
+        $now = time();
+        $files = [];
+        foreach ($this->watchDirs as $dirIdx => $target) {
             $dir = $target['dir'];
             if (!is_dir($dir)) {
                 continue;
@@ -168,66 +169,123 @@ final class WatchApp
                     continue;
                 }
                 $f = $base.$name;
-                if (is_file($f) && !isset($fileApps[$f])) {
-                    $fileApps[$f] = $target['app'];
+                $stat = self::regularFile($f);
+                if (null !== $stat && !isset($files[$f])) {
+                    $files[$f] = [
+                        'mtime' => $stat['mtime'],
+                        'name' => $name,
+                        'path' => $f,
+                        'dirIdx' => $dirIdx,
+                        'app' => $target['app'],
+                        'sig' => self::fileSignature($stat),
+                        'verify' => $stat['mtime'] === $now || $stat['ctime'] === $now,
+                    ];
                 }
             }
         }
-        $files = array_keys($fileApps);
-        usort($files, static fn (string $a, string $b): int => (basename($a) <=> basename($b)) ?: ($a <=> $b));
 
         if ([] !== $this->seenFiles) {
-            $this->seenFiles = array_intersect_key($this->seenFiles, array_flip($files));
+            $this->seenFiles = array_intersect_key($this->seenFiles, $files);
         }
 
-        $unseen = [];
-        foreach ($files as $file) {
-            $seen = $this->seenFiles[$file] ?? null;
-            if (true === $seen || (null !== $seen && $seen === self::fileSignature($file))) {
-                continue;
-            }
-            $unseen[] = $file;
-        }
-        if ([] === $unseen) {
+        if ([] === $files) {
             return 0;
         }
 
-        if (\count($unseen) > self::MAX_ENTRIES) {
-            $skipCount = \count($unseen) - self::MAX_ENTRIES;
-            for ($i = 0; $i < $skipCount; $i++) {
-                $this->seenFiles[$unseen[$i]] = true;
+        // Choose the fair newest-first window before skipping cached rows so a bursty
+        // app or higher PID cannot starve another app within the same second.
+        $ordered = CaptureOrdering::orderNewestFirst(array_values($files));
+        $loaded = [];
+        $validKept = 0;
+        foreach ($ordered as $file) {
+            if ($validKept >= self::MAX_ENTRIES) {
+                break;
             }
-            $unseen = \array_slice($unseen, $skipCount);
+            $path = $file['path'];
+            $sig = $file['sig'];
+            $prev = $this->seenFiles[$path] ?? null;
+            if (null !== $prev && $prev['sig'] === $sig && !$prev['verify']) {
+                if (!$prev['failed']) {
+                    $validKept++;
+                }
+                continue;
+            }
+
+            $raw = @file_get_contents($path);
+            if (false === $raw) {
+                $this->seenFiles[$path] = ['sig' => $sig, 'digest' => '', 'verify' => $file['verify'], 'failed' => true];
+                $this->flashMessage = 'Cannot read '.basename($path);
+                continue;
+            }
+            $digest = hash('xxh128', $raw);
+            if (null !== $prev && $prev['sig'] === $sig && $prev['digest'] === $digest) {
+                $this->seenFiles[$path]['verify'] = $file['verify'];
+                if (!$prev['failed']) {
+                    $validKept++;
+                }
+                continue;
+            }
+
+            try {
+                $profile = ProfileLoader::fromJson($raw, $path);
+                $entry = WatchEntry::fromProfile($profile, $file['app']);
+                unset($profile);
+            } catch (\Throwable) {
+                // A profile copied into a watched directory can still be in transit.
+                $this->seenFiles[$path] = ['sig' => $sig, 'digest' => $digest, 'verify' => $file['verify'], 'failed' => true];
+                $this->flashMessage = 'Cannot read '.basename($path);
+                continue;
+            }
+
+            $this->seenFiles[$path] = ['sig' => $sig, 'digest' => $digest, 'verify' => $file['verify'], 'failed' => false];
+            if ($this->flashMessage === 'Cannot read '.basename($path)) {
+                $this->flashMessage = null;
+            }
+            $loaded[] = $entry;
+            $validKept++;
+        }
+
+        if ([] === $loaded) {
+            return 0;
         }
 
         $selectedPath = ($this->visibleProfiles()[$this->cursor] ?? null)?->sourcePath;
-        $added = 0;
-        foreach ($unseen as $file) {
-            $this->seenFiles[$file] = true;
-            try {
-                $profile = ProfileLoader::loadFile($file);
-                $entry = WatchEntry::fromProfile($profile, $fileApps[$file] ?? '');
-                unset($profile);
+        $existingIdx = [];
+        foreach ($this->profiles as $idx => $item) {
+            $existingIdx[$item->sourcePath] = $idx;
+        }
 
-                array_unshift($this->profiles, $entry);
+        // Apply oldest-of-batch first so prepending newest-first assigns monotonic #seq cleanly.
+        $newEntries = [];
+        foreach (array_reverse($loaded) as $entry) {
+            if (isset($existingIdx[$entry->sourcePath])) {
+                // File was replaced in place: refresh row without mutating any already-pinned baseline.
+                $this->profiles[$existingIdx[$entry->sourcePath]] = $entry;
                 $this->seqByPath[$entry->sourcePath] = ++$this->nextSeq;
-                $added++;
-            } catch (\Throwable) {
-                // A profile copied into a watched directory can still be in transit.
-                $this->seenFiles[$file] = self::fileSignature($file);
-                $this->flashMessage = 'Cannot read '.basename($file);
-                continue;
+            } else {
+                $this->seqByPath[$entry->sourcePath] = ++$this->nextSeq;
+                $newEntries[] = $entry;
             }
-            if ($this->flashMessage === 'Cannot read '.basename($file)) {
-                $this->flashMessage = null;
-            }
+        }
+        if ([] !== $newEntries) {
+            array_unshift($this->profiles, ...array_reverse($newEntries));
         }
 
         if (\count($this->profiles) > self::MAX_ENTRIES) {
             $this->profiles = \array_slice($this->profiles, 0, self::MAX_ENTRIES);
         }
 
-        if (null !== $selectedPath && $added > 0) {
+        // Drop sequence numbers for rotated/evicted paths so memory stays bounded.
+        if ([] !== $this->seqByPath) {
+            $livePaths = [];
+            foreach ($this->profiles as $item) {
+                $livePaths[$item->sourcePath] = true;
+            }
+            $this->seqByPath = array_intersect_key($this->seqByPath, $livePaths);
+        }
+
+        $changed = \count($loaded);
+        if (null !== $selectedPath && $changed > 0) {
             foreach ($this->visibleProfiles() as $idx => $item) {
                 if ($item->sourcePath === $selectedPath) {
                     $this->cursor = $idx;
@@ -236,15 +294,22 @@ final class WatchApp
             }
         }
 
-        return $added;
+        return $changed;
     }
 
-    private static function fileSignature(string $file): string
+    /** @return array<int|string, int>|null */
+    private static function regularFile(string $file): ?array
     {
         clearstatcache(true, $file);
-        $stat = @stat($file);
+        $stat = @lstat($file);
 
-        return $stat ? $stat['ino'].':'.$stat['mtime'].':'.$stat['size'] : 'missing';
+        return $stat && 0100000 === ($stat['mode'] & 0170000) ? $stat : null;
+    }
+
+    /** @param array<int|string, int> $stat */
+    private static function fileSignature(array $stat): string
+    {
+        return implode(':', [$stat['dev'], $stat['ino'], $stat['mtime'], $stat['ctime'], $stat['size']]);
     }
 
     public function loadFullProfile(WatchEntry $entry): ?Profile
