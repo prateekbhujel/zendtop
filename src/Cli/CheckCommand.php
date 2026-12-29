@@ -17,6 +17,8 @@ class CheckCommand
     {
         $files = [];
         $markdown = false;
+        $json = false;
+        $verbose = false;
         $rules = [];
         $usesBaselineRule = false;
 
@@ -36,7 +38,7 @@ Baseline comparison (requires two profile files):
   --max-mem-delta=5M|10%, --max-wall-delta=50ms|20%
 
 Output:
-  --markdown, --md
+  --markdown, --md, --json, --verbose
 
 TEXT;
 
@@ -70,6 +72,14 @@ TEXT;
             }
             if ('--markdown' === $a || '--md' === $a) {
                 $markdown = true;
+                continue;
+            }
+            if ('--json' === $a) {
+                $json = true;
+                continue;
+            }
+            if ('--verbose' === $a) {
+                $verbose = true;
                 continue;
             }
             if ('--no-n1' === $a) {
@@ -279,11 +289,29 @@ TEXT;
         try {
             $baseline = 2 === \count($files) ? ProfileLoader::loadFile($files[0]) : null;
             $target = ProfileLoader::loadFile(2 === \count($files) ? $files[1] : $files[0]);
+            if ($verbose) {
+                $rules['verbose'] = true;
+            }
             $result = ProfileChecker::evaluate($target, $rules, $baseline);
         } catch (\RuntimeException $e) {
             fwrite(\STDERR, 'zendtop: '.$e->getMessage()."\n");
 
             return 2;
+        }
+
+        if ($json) {
+            $payload = [
+                'passed' => $result['passed'],
+                'target' => $target->displayScript(),
+                'baseline' => $baseline?->displayScript(),
+                'php_version' => $target->phpVersion,
+                'checks' => $result['checks'],
+                'notes' => $result['notes'],
+                'offenders' => $result['offenders'],
+            ];
+            fwrite(\STDOUT, json_encode($payload, \JSON_PRETTY_PRINT | \JSON_UNESCAPED_SLASHES | \JSON_THROW_ON_ERROR)."\n");
+
+            return $result['passed'] ? 0 : 1;
         }
 
         $output = $markdown

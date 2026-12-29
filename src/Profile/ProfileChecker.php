@@ -27,6 +27,7 @@ final class ProfileChecker
      *     max_http_delta?: array{kind: 'abs', value: int}|array{kind: 'pct', value: float},
      *     max_mem_delta?: array{kind: 'abs', value: int}|array{kind: 'pct', value: float},
      *     max_wall_delta?: array{kind: 'abs', value: int}|array{kind: 'pct', value: float},
+     *     verbose?: bool,
      * } $rules
      *
      * @return array{
@@ -105,10 +106,12 @@ final class ProfileChecker
                     $groups = $new;
                 }
             }
+            $verbose = !empty($rules['verbose']);
             foreach (\array_slice($groups, 0, 5) as $group) {
                 $node = $target->resolveEventNode($group->nodeId, $group->caller);
                 $path = $target->callPathForNode($node);
                 $via = \count($path) > 1 ? ' ('.implode(' -> ', \array_slice($path, -3)).')' : '';
+                $rawSubject = $group instanceof SqlGroup ? $group->normalizedSql : $group->normalizedUrl;
                 $offenders[] = sprintf(
                     '[%s] %dx (%s) at %s%s: %s',
                     $sql ? 'N+1' : 'HTTP LOOP',
@@ -116,7 +119,7 @@ final class ProfileChecker
                     Format::ns($group instanceof SqlGroup ? $group->totalNs : $group->wallNs()),
                     $group->tableLocation(),
                     $via,
-                    Format::truncate($group instanceof SqlGroup ? $group->normalizedSql : $group->normalizedUrl, 80),
+                    self::formatSqlSnippet($rawSubject, $verbose),
                 );
             }
         }
@@ -158,14 +161,20 @@ final class ProfileChecker
                 'actual' => $scanPartial ? 'incomplete' : (0 === \count($scanGroups) ? '0' : (string) \count($scanGroups)),
                 'limit' => '0',
             ];
+            $verbose = !empty($rules['verbose']);
             foreach (\array_slice($scanGroups, 0, 5) as $g) {
-                $offenders[] = sprintf(
+                $entry = sprintf(
                     '[%s] %s at %s: %s',
                     $g->plan?->primaryBadge() ?? 'SCAN',
                     $g->plan?->headline() ?? 'full table scan',
                     $g->tableLocation(),
-                    Format::truncate($g->normalizedSql, 80),
+                    self::formatSqlSnippet($g->normalizedSql, $verbose),
                 );
+                $step = $g->plan?->offendingStep();
+                if (null !== $step) {
+                    $entry .= "\nPlan: ".$step;
+                }
+                $offenders[] = $entry;
             }
         }
 
@@ -318,7 +327,11 @@ final class ProfileChecker
             $lines[] = '';
             $lines[] = 'Offending callsites:';
             foreach ($result['offenders'] as $line) {
-                $lines[] = '  - '.$line;
+                $parts = explode("\n", $line);
+                $lines[] = '  - '.$parts[0];
+                for ($i = 1, $n = \count($parts); $i < $n; $i++) {
+                    $lines[] = '    '.$parts[$i];
+                }
             }
         }
 
@@ -362,7 +375,11 @@ final class ProfileChecker
             $lines[] = '#### Offending callsites';
             $lines[] = '';
             foreach ($result['offenders'] as $line) {
-                $lines[] = '- '.MarkdownDiffExporter::inlineCode($line);
+                $parts = explode("\n", $line);
+                $lines[] = '- '.MarkdownDiffExporter::inlineCode($parts[0]);
+                for ($i = 1, $n = \count($parts); $i < $n; $i++) {
+                    $lines[] = '  - '.MarkdownDiffExporter::inlineCode($parts[$i]);
+                }
             }
         }
 
@@ -592,6 +609,13 @@ final class ProfileChecker
             self::formatEventLocation($first),
             Format::truncate(Format::sanitizeText(QueryNormalizer::normalize($first->sql, $first->driver)), 80),
         );
+    }
+
+    private static function formatSqlSnippet(string $sql, bool $verbose): string
+    {
+        $clean = trim((string) preg_replace('/\s+/', ' ', Format::sanitizeText($sql)));
+
+        return $verbose ? $clean : Format::truncate($clean, 160);
     }
 
     private static function formatEventLocation(SqlEvent $event): string
