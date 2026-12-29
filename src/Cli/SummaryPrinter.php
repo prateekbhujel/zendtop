@@ -8,6 +8,7 @@ use ZendTop\Format;
 use ZendTop\Profile\Diagnostic;
 use ZendTop\Profile\HttpGroup;
 use ZendTop\Profile\Profile;
+use ZendTop\Profile\ProfileDiff;
 use ZendTop\Profile\RedisGroup;
 use ZendTop\Profile\SqlGroup;
 
@@ -308,6 +309,328 @@ class SummaryPrinter
         if (null !== $savedPath && '' !== $savedPath) {
             fwrite(\STDOUT, "  Profile: {$savedPath}\n");
         }
+    }
+
+    /**
+     * Plain-text SQL / HTTP / Redis breakdown for non-TTY `zendtop view --tab=sql`.
+     */
+    public static function printSqlTab(Profile $p, ?string $savedPath = null): void
+    {
+        fwrite(\STDOUT, sprintf(
+            "zendtop sql - %s (PHP %s | SQL: %d in %s | HTTP: %d | Redis: %d)\n",
+            $p->displayScript(),
+            $p->phpVersion,
+            $p->totalSql,
+            Format::ns($p->totalSqlNs),
+            $p->totalHttp,
+            $p->totalRedis,
+        ));
+        if ($p->sampleOnly || $p->partialSampleOnly) {
+            fwrite(\STDOUT, "  Note: sample-only processes do not trace SQL, HTTP, or Redis calls.\n");
+        }
+
+        $sqlGroups = $p->sqlGroups();
+        if ([] === $sqlGroups) {
+            fwrite(\STDOUT, "  No SQL queries recorded.\n");
+        } else {
+            foreach ($sqlGroups as $g) {
+                $planBadge = str_pad($g->plan?->primaryBadge() ?? 'PLAN', 4);
+                $tag = match ($g->severity) {
+                    SqlGroup::SEVERITY_N_PLUS_ONE => $g->identicalRaw ? '[DUP!]' : '[N+1 ]',
+                    SqlGroup::SEVERITY_SLOW => '[SLOW]',
+                    SqlGroup::SEVERITY_DUP => '[DUP ]',
+                    SqlGroup::SEVERITY_PLAN => "[{$planBadge}]",
+                    default => '[ OK ]',
+                };
+                $sqlLabel = ($g->async ? 'async ' : '').trim((string) preg_replace('/\s+/', ' ', $g->normalizedSql));
+                if ('' !== $g->driver) {
+                    $sqlLabel = '['.$g->driver.'] '.$sqlLabel;
+                }
+                fwrite(\STDOUT, sprintf(
+                    "  %s %4dx %8s (avg %8s)  %-24s  %s\n",
+                    $tag,
+                    $g->count,
+                    Format::ns($g->totalNs),
+                    Format::ns($g->avgNs()),
+                    Format::truncateLocation($g->tableLocation(), 24),
+                    Format::truncate($sqlLabel, 140),
+                ));
+                $node = $p->resolveEventNode($g->nodeId, $g->caller);
+                $path = $p->callPathForNode($node);
+                if (\count($path) > 1) {
+                    fwrite(\STDOUT, '         Caller: '.implode(' -> ', \array_slice($path, -4))."\n");
+                }
+                if (null !== $g->plan) {
+                    fwrite(\STDOUT, "         Plan: {$g->plan->headline()}".($g->plan->truncated ? ' [truncated]' : '')."\n");
+                    foreach ($g->plan->steps as $step) {
+                        fwrite(\STDOUT, "           {$step}\n");
+                    }
+                }
+                $dtorNote = $p->sqlGroupDtorSummary($g);
+                if (null !== $dtorNote) {
+                    fwrite(\STDOUT, "         Note: {$dtorNote}\n");
+                }
+            }
+        }
+
+        foreach ($p->httpGroups() as $hg) {
+            $tag = match ($hg->severity) {
+                HttpGroup::SEVERITY_N_PLUS_ONE => '[LOOP]',
+                HttpGroup::SEVERITY_SLOW => '[SLOW]',
+                default => '[HTTP]',
+            };
+            fwrite(\STDOUT, sprintf(
+                "  %s %4dx %8s  %-24s  %s\n",
+                $tag,
+                $hg->count,
+                Format::ns($hg->wallNs()),
+                Format::truncateLocation($hg->tableLocation(), 24),
+                Format::truncate($hg->normalizedUrl, 120),
+            ));
+        }
+
+        foreach ($p->redisGroups() as $rg) {
+            $tag = match (true) {
+                RedisGroup::SEVERITY_LOOP === $rg->severity => '[LOOP]',
+                RedisGroup::SEVERITY_FAIL === $rg->severity => '[FAIL]',
+                RedisGroup::SEVERITY_SLOW === $rg->severity => '[SLOW]',
+                'pipeline' === $rg->mode => '[PIPE]',
+                'multi' === $rg->mode => '[MLTI]',
+                default => '[RDS ]',
+            };
+            fwrite(\STDOUT, sprintf(
+                "  %s %4dx %8s  %-24s  %s\n",
+                $tag,
+                $rg->count,
+                Format::ns($rg->totalNs),
+                Format::truncateLocation($rg->tableLocation(), 24),
+                Format::truncate($rg->summaryLabel(), 120),
+            ));
+        }
+
+        if (null !== $savedPath && '' !== $savedPath) {
+            fwrite(\STDOUT, "  Profile: {$savedPath}\n");
+        }
+    }
+
+    /**
+     * Plain-text top function breakdown for non-TTY `zendtop view --tab=flame`.
+     */
+    public static function printFlameTab(Profile $p, ?string $savedPath = null, bool $appOnly = false): void
+    {
+        fwrite(\STDOUT, sprintf(
+            "zendtop flame - %s (PHP %s | Wall: %s | Peak RAM: %s%s)\n",
+            $p->displayScript(),
+            $p->phpVersion,
+            Format::ns($p->wallNs),
+            Format::bytes($p->peakMemBytes),
+            $appOnly ? ' | app-only' : '',
+        ));
+
+        $funcs = self::selectHotFunctions($p, $p->sortedFuncs('self_ns'), 25, $appOnly);
+        $totalTime = $p->totalMetric('time');
+        if ([] === $funcs) {
+            fwrite(\STDOUT, "  No matching functions recorded.\n");
+        } else {
+            foreach ($funcs as $f) {
+                $tag = (!$f->internal && '' !== $f->file && !$f->isVendorOrCore() && !$f->isFrameworkCache()) ? '[APP ]' : '[HOT ]';
+                self::writeHotLine($p, $f, $totalTime, $tag);
+            }
+        }
+
+        if (null !== $savedPath && '' !== $savedPath) {
+            fwrite(\STDOUT, "  Profile: {$savedPath}\n");
+        }
+    }
+
+    /**
+     * Structured JSON summary for `zendtop view --json` and `zendtop run --json`.
+     *
+     * @return array<string, mixed>
+     */
+    public static function toJsonArray(Profile $p, ?string $savedPath = null, bool $appOnly = false): array
+    {
+        $sortedFuncs = $p->sortedFuncs('self_ns');
+        $hotFuncs = self::selectHotFunctions($p, $sortedFuncs, 25, $appOnly);
+        $appFuncs = self::selectHotFunctions($p, $sortedFuncs, 25, true);
+
+        $formatFunc = static fn (\ZendTop\Profile\FunctionStat $f): array => [
+            'name' => $f->name,
+            'file' => $f->file,
+            'line' => $f->line,
+            'location' => $f->shortLocation(),
+            'internal' => $f->internal,
+            'vendor' => $f->isVendorOrCore() || $f->isFrameworkCache(),
+            'calls' => $f->calls,
+            'self_ns' => $f->selfNs,
+            'incl_ns' => $f->inclNs,
+            'self_alloc' => $f->selfAlloc,
+            'incl_alloc' => $f->inclAlloc,
+            'self_net_alloc' => $f->selfNetAlloc,
+        ];
+
+        $sqlGroups = [];
+        foreach ($p->sqlGroups() as $g) {
+            $sqlGroups[] = [
+                'severity' => $g->severity,
+                'driver' => $g->driver,
+                'count' => $g->count,
+                'total_ns' => $g->totalNs,
+                'avg_ns' => $g->avgNs(),
+                'max_ns' => $g->maxNs,
+                'location' => $g->tableLocation(),
+                'file' => $g->file,
+                'line' => $g->line,
+                'caller' => $g->caller,
+                'sql' => $g->normalizedSql,
+                'plan' => $g->plan?->toArray($g->hasActionablePlan()),
+            ];
+        }
+
+        $httpGroups = [];
+        foreach ($p->httpGroups() as $hg) {
+            $httpGroups[] = [
+                'severity' => $hg->severity,
+                'count' => $hg->count,
+                'wall_ns' => $hg->wallNs(),
+                'location' => $hg->tableLocation(),
+                'url' => $hg->normalizedUrl,
+            ];
+        }
+
+        $redisGroups = [];
+        foreach ($p->redisGroups() as $rg) {
+            $redisGroups[] = [
+                'severity' => $rg->severity,
+                'mode' => $rg->mode,
+                'count' => $rg->count,
+                'total_ns' => $rg->totalNs,
+                'location' => $rg->tableLocation(),
+                'label' => $rg->summaryLabel(),
+            ];
+        }
+
+        $diagnostics = [];
+        foreach ($p->diagnostics() as $d) {
+            $diagnostics[] = [
+                'kind' => $d->kind,
+                'badge' => $d->badge,
+                'title' => $d->title,
+                'impact' => $d->impact,
+                'location' => $d->shortLocation(),
+                'summary' => $d->summary,
+                'advice' => $d->advice,
+            ];
+        }
+
+        return [
+            'script' => $p->displayScript(),
+            'php_version' => $p->phpVersion,
+            'sapi' => $p->sapi,
+            'app' => $p->app,
+            'profile' => $savedPath,
+            'wall_ns' => $p->wallNs,
+            'cpu_ns' => $p->cpuNs,
+            'peak_mem_bytes' => $p->peakMemBytes,
+            'peak_mem_mode' => $p->peakMemMode,
+            'total_calls' => $p->totalCalls,
+            'total_sql' => $p->totalSql,
+            'total_sql_ns' => $p->totalSqlNs,
+            'total_http' => $p->totalHttp,
+            'total_http_ns' => $p->httpWallNs(),
+            'total_redis' => $p->totalRedis,
+            'total_redis_ns' => $p->totalRedisNs,
+            'gc_runs' => $p->gcRuns,
+            'gc_ns' => $p->gcNs,
+            'compile_count' => $p->compileCount,
+            'compile_ns' => $p->compileNs,
+            'processes' => $p->processes,
+            'sample_only' => $p->sampleOnly,
+            'partial_sample_only' => $p->partialSampleOnly,
+            'internals_mode' => $p->internalsMode,
+            'dropped' => [
+                'nodes' => $p->nodesDropped,
+                'sql' => $p->sqlDropped,
+                'http' => $p->httpDropped,
+                'redis' => $p->redisDropped,
+            ],
+            'diagnostics' => $diagnostics,
+            'sql_groups' => $sqlGroups,
+            'http_groups' => $httpGroups,
+            'redis_groups' => $redisGroups,
+            'hot_functions' => array_map($formatFunc, $hotFuncs),
+            'app_functions' => array_map($formatFunc, $appFuncs),
+            'line_samples' => $p->lineSamples,
+        ];
+    }
+
+    /**
+     * Structured JSON representation for `zendtop diff --json`.
+     *
+     * @return array<string, mixed>
+     */
+    public static function diffToJsonArray(ProfileDiff $diff): array
+    {
+        $b = $diff->before;
+        $a = $diff->after;
+        $fnDiffs = [];
+        foreach (\array_slice($diff->functions, 0, 25) as $fd) {
+            $fnDiffs[] = [
+                'name' => $fd->name,
+                'before_calls' => $fd->beforeCalls,
+                'after_calls' => $fd->afterCalls,
+                'calls_delta' => $fd->afterCalls - $fd->beforeCalls,
+                'before_self_ns' => $fd->beforeSelfNs,
+                'after_self_ns' => $fd->afterSelfNs,
+                'self_delta_ns' => $fd->selfDeltaNs(),
+                'before_alloc' => $fd->beforeAlloc,
+                'after_alloc' => $fd->afterAlloc,
+                'alloc_delta' => $fd->afterAlloc - $fd->beforeAlloc,
+            ];
+        }
+
+        return [
+            'before' => [
+                'script' => $b->displayScript(),
+                'php_version' => $b->phpVersion,
+                'wall_ns' => $b->wallNs,
+                'peak_mem_bytes' => $b->peakMemBytes,
+                'total_calls' => $b->totalCalls,
+                'total_sql' => $b->totalSql,
+                'total_sql_ns' => $b->totalSqlNs,
+                'n_plus_one' => $b->nPlusOneCount(),
+                'sql_plan_issues' => $b->sqlPlanIssueCount(),
+                'total_http' => $b->totalHttp,
+                'total_redis' => $b->totalRedis,
+            ],
+            'after' => [
+                'script' => $a->displayScript(),
+                'php_version' => $a->phpVersion,
+                'wall_ns' => $a->wallNs,
+                'peak_mem_bytes' => $a->peakMemBytes,
+                'total_calls' => $a->totalCalls,
+                'total_sql' => $a->totalSql,
+                'total_sql_ns' => $a->totalSqlNs,
+                'n_plus_one' => $a->nPlusOneCount(),
+                'sql_plan_issues' => $a->sqlPlanIssueCount(),
+                'total_http' => $a->totalHttp,
+                'total_redis' => $a->totalRedis,
+            ],
+            'deltas' => [
+                'wall_ns' => $a->wallNs - $b->wallNs,
+                'peak_mem_bytes' => $a->peakMemBytes - $b->peakMemBytes,
+                'total_calls' => $a->totalCalls - $b->totalCalls,
+                'total_sql' => $a->totalSql - $b->totalSql,
+                'total_sql_ns' => $a->totalSqlNs - $b->totalSqlNs,
+                'n_plus_one' => $a->nPlusOneCount() - $b->nPlusOneCount(),
+                'sql_plan_issues' => $a->sqlPlanIssueCount() - $b->sqlPlanIssueCount(),
+                'total_http' => $a->totalHttp - $b->totalHttp,
+                'total_redis' => $a->totalRedis - $b->totalRedis,
+            ],
+            'tracing_note' => $diff->tracingNote,
+            'work_changes' => $diff->workChanges,
+            'functions' => $fnDiffs,
+        ];
     }
 
     /**
