@@ -16,7 +16,7 @@ use ZendTop\Profile\SqlGroup;
  */
 class SummaryPrinter
 {
-    public static function print(Profile $p, ?string $savedPath = null): void
+    public static function print(Profile $p, ?string $savedPath = null, bool $appOnly = false): void
     {
         fwrite(\STDOUT, sprintf(
             "zendtop summary - %s (PHP %s)\n",
@@ -98,6 +98,7 @@ class SummaryPrinter
         }
 
         $shownSql = 0;
+        $overflowSql = 0;
         foreach ($p->sqlGroups() as $g) {
             $dtorNote = $p->sqlGroupDtorSummary($g);
             $hasPlan = $g->hasActionablePlan();
@@ -105,7 +106,8 @@ class SummaryPrinter
                 continue;
             }
             if ($shownSql >= 5) {
-                break;
+                $overflowSql++;
+                continue;
             }
             $shownSql++;
             $planBadge = str_pad($g->plan?->primaryBadge() ?? 'PLAN', 4);
@@ -125,7 +127,7 @@ class SummaryPrinter
                 $tag,
                 $g->count,
                 Format::ns($g->totalNs),
-                Format::truncate($g->tableLocation(), 24),
+                Format::truncateLocation($g->tableLocation(), 24),
                 Format::truncate($sqlLabel, 72),
             ));
             if ($hasPlan && null !== $g->plan) {
@@ -135,14 +137,23 @@ class SummaryPrinter
                 fwrite(\STDOUT, "         └─ {$dtorNote}\n");
             }
         }
+        if ($overflowSql > 0) {
+            fwrite(\STDOUT, sprintf(
+                "  ... and %d more SQL %s (run zendtop view --tab=sql or zendtop check)\n",
+                $overflowSql,
+                1 === $overflowSql ? 'finding' : 'findings',
+            ));
+        }
 
         $shownHttp = 0;
+        $overflowHttp = 0;
         foreach ($p->httpGroups() as $hg) {
             if (HttpGroup::SEVERITY_OK === $hg->severity) {
                 continue;
             }
             if ($shownHttp >= 3) {
-                break;
+                $overflowHttp++;
+                continue;
             }
             $shownHttp++;
             $tag = HttpGroup::SEVERITY_N_PLUS_ONE === $hg->severity ? '[LOOP]' : '[SLOW]';
@@ -151,8 +162,15 @@ class SummaryPrinter
                 $tag,
                 $hg->count,
                 Format::ns($hg->wallNs()),
-                Format::truncate($hg->tableLocation(), 24),
+                Format::truncateLocation($hg->tableLocation(), 24),
                 Format::truncate($hg->normalizedUrl, 72),
+            ));
+        }
+        if ($overflowHttp > 0) {
+            fwrite(\STDOUT, sprintf(
+                "  ... and %d more HTTP %s (run zendtop view --tab=sql or zendtop check)\n",
+                $overflowHttp,
+                1 === $overflowHttp ? 'finding' : 'findings',
             ));
         }
         foreach (\array_slice($p->httpChains(), 0, 2) as $chain) {
@@ -163,19 +181,21 @@ class SummaryPrinter
                 "  [SEQ ] %4dx %8s  %-24s  longest %s\n",
                 $chain->count,
                 Format::ns($chain->totalNs),
-                Format::truncate($chain->tableLocation(), 24),
+                Format::truncateLocation($chain->tableLocation(), 24),
                 Format::ns($chain->longestNs),
             ));
         }
 
         $shownRedis = 0;
+        $overflowRedis = 0;
         foreach ($p->redisGroups() as $rg) {
             $dtorNote = $p->redisGroupDtorSummary($rg);
             if (RedisGroup::SEVERITY_OK === $rg->severity && 'direct' === $rg->mode && null === $dtorNote) {
                 continue;
             }
             if ($shownRedis >= 4) {
-                break;
+                $overflowRedis++;
+                continue;
             }
             $shownRedis++;
             $tag = match (true) {
@@ -191,12 +211,19 @@ class SummaryPrinter
                 $tag,
                 $rg->count,
                 Format::ns($rg->totalNs),
-                Format::truncate($rg->tableLocation(), 24),
+                Format::truncateLocation($rg->tableLocation(), 24),
                 Format::truncate($rg->summaryLabel(), 72),
             ));
             if (null !== $dtorNote) {
                 fwrite(\STDOUT, "         └─ {$dtorNote}\n");
             }
+        }
+        if ($overflowRedis > 0) {
+            fwrite(\STDOUT, sprintf(
+                "  ... and %d more Redis %s (run zendtop view --tab=sql)\n",
+                $overflowRedis,
+                1 === $overflowRedis ? 'finding' : 'findings',
+            ));
         }
 
         foreach ($p->diagnostics() as $diag) {
@@ -215,7 +242,7 @@ class SummaryPrinter
                 fwrite(\STDOUT, sprintf(
                     "  [TX  ] %8s  %-24s  %s\n",
                     $diag->impact,
-                    Format::truncate($diag->shortLocation(), 24),
+                    Format::truncateLocation($diag->shortLocation(), 24),
                     $diag->summary,
                 ));
                 break;
@@ -226,7 +253,7 @@ class SummaryPrinter
                 fwrite(\STDOUT, sprintf(
                     "  [SESS] %8s  %-24s  %s\n",
                     $p->sessionMaxNs > 0 ? 'max '.Format::ns($p->sessionMaxNs) : 'total '.Format::ns($p->sessionNs),
-                    Format::truncate($diag->shortLocation(), 24),
+                    Format::truncateLocation($diag->shortLocation(), 24),
                     $diag->advice,
                 ));
                 break;
@@ -234,60 +261,23 @@ class SummaryPrinter
         }
 
         $sortedFuncs = $p->sortedFuncs('self_ns');
-        $hotFuncs = [];
-        foreach ($sortedFuncs as $f) {
-            if ($f->selfNs <= 0) {
-                continue;
-            }
-            if ($f->isEngineSynthetic()
-                || (!$p->sampleOnly && $f->internal && (
-                    str_starts_with($f->name, 'PDO')
-                    || str_starts_with($f->name, 'mysqli')
-                    || str_starts_with($f->name, 'SQLite3')
-                    || str_starts_with($f->name, 'pg_')
-                    || str_starts_with($f->name, 'curl_')
-                    || str_starts_with($f->name, 'Redis::')
-                    || str_starts_with($f->name, 'RedisCluster::')
-                ))
-            ) {
-                continue;
-            }
-            $hotFuncs[] = $f;
-            if (\count($hotFuncs) >= 3) {
-                break;
-            }
-        }
-        if ([] === $hotFuncs) {
-            foreach (\array_slice($sortedFuncs, 0, 3) as $f) {
-                if ($f->selfNs > 0) {
-                    $hotFuncs[] = $f;
-                }
-            }
-        }
+        $hotFuncs = self::selectHotFunctions($p, $sortedFuncs, 3, $appOnly);
         $totalTime = $p->totalMetric('time');
+        $hasVendorHot = false;
+        $shownIds = [];
         foreach ($hotFuncs as $f) {
-            if ($p->sampleOnly) {
-                fwrite(\STDOUT, sprintf(
-                    "  [HOT ] %5s %8s  %-24s  %s (%s %s, %s incl)\n",
-                    Format::pct($f->selfNs, $totalTime),
-                    Format::ns($f->selfNs),
-                    Format::truncate($f->shortLocation(), 24),
-                    Format::shortName($f->name, 40),
-                    Format::count($f->calls),
-                    1 === $f->calls ? 'sample' : 'samples',
-                    Format::ns($f->inclNs),
-                ));
-            } else {
-                fwrite(\STDOUT, sprintf(
-                    "  [HOT ] %5s %8s  %-24s  %s (%sx, %s incl, %s)\n",
-                    Format::pct($f->selfNs, $totalTime),
-                    Format::ns($f->selfNs),
-                    Format::truncate($f->shortLocation(), 24),
-                    Format::shortName($f->name, 40),
-                    Format::count($f->calls),
-                    Format::ns($f->inclNs),
-                    Format::bytes($f->inclAlloc),
-                ));
+            $shownIds[$f->id] = true;
+            if ($f->isVendorOrCore() || $f->isFrameworkCache()) {
+                $hasVendorHot = true;
+            }
+            self::writeHotLine($p, $f, $totalTime, '[HOT ]');
+        }
+
+        // When vendor/framework frames crowd [HOT ], surface top userland app hotspots separately.
+        if (!$appOnly && $hasVendorHot) {
+            $appFuncs = self::selectHotFunctions($p, $sortedFuncs, 3, true, $shownIds);
+            foreach ($appFuncs as $f) {
+                self::writeHotLine($p, $f, $totalTime, '[APP ]');
             }
         }
 
@@ -307,7 +297,7 @@ class SummaryPrinter
                     "  [LINE] %5s %8s  %-24s  %s (%d %s)\n",
                     Format::pct($ls['ns'], $lineTotalNs),
                     Format::ns($ls['ns']),
-                    Format::truncate($loc, 24),
+                    Format::truncateLocation($loc, 24),
                     Format::shortName($ls['func'], 40),
                     $ls['samples'],
                     1 === $ls['samples'] ? 'sample' : 'samples',
@@ -317,6 +307,81 @@ class SummaryPrinter
 
         if (null !== $savedPath && '' !== $savedPath) {
             fwrite(\STDOUT, "  Profile: {$savedPath}\n");
+        }
+    }
+
+    /**
+     * @param list<\ZendTop\Profile\FunctionStat> $sortedFuncs
+     * @param array<int, true>                    $excludeIds
+     * @return list<\ZendTop\Profile\FunctionStat>
+     */
+    private static function selectHotFunctions(Profile $p, array $sortedFuncs, int $limit, bool $appOnly, array $excludeIds = []): array
+    {
+        $result = [];
+        foreach ($sortedFuncs as $f) {
+            if ($f->selfNs <= 0 || isset($excludeIds[$f->id])) {
+                continue;
+            }
+            if ($f->isEngineSynthetic()) {
+                continue;
+            }
+            if ($appOnly) {
+                if ($f->internal || '' === $f->file || $f->isVendorOrCore() || $f->isFrameworkCache()) {
+                    continue;
+                }
+            } elseif (!$p->sampleOnly && $f->internal && (
+                str_starts_with($f->name, 'PDO')
+                || str_starts_with($f->name, 'mysqli')
+                || str_starts_with($f->name, 'SQLite3')
+                || str_starts_with($f->name, 'pg_')
+                || str_starts_with($f->name, 'curl_')
+                || str_starts_with($f->name, 'Redis::')
+                || str_starts_with($f->name, 'RedisCluster::')
+            )) {
+                continue;
+            }
+            $result[] = $f;
+            if (\count($result) >= $limit) {
+                break;
+            }
+        }
+        if ([] === $result && !$appOnly) {
+            foreach (\array_slice($sortedFuncs, 0, $limit) as $f) {
+                if ($f->selfNs > 0 && !isset($excludeIds[$f->id])) {
+                    $result[] = $f;
+                }
+            }
+        }
+
+        return $result;
+    }
+
+    private static function writeHotLine(Profile $p, \ZendTop\Profile\FunctionStat $f, int $totalTime, string $tag): void
+    {
+        if ($p->sampleOnly) {
+            fwrite(\STDOUT, sprintf(
+                "  %s %5s %8s  %-24s  %s (%s %s, %s incl)\n",
+                $tag,
+                Format::pct($f->selfNs, $totalTime),
+                Format::ns($f->selfNs),
+                Format::truncateLocation($f->shortLocation(), 24),
+                Format::shortName($f->name, 40),
+                Format::count($f->calls),
+                1 === $f->calls ? 'sample' : 'samples',
+                Format::ns($f->inclNs),
+            ));
+        } else {
+            fwrite(\STDOUT, sprintf(
+                "  %s %5s %8s  %-24s  %s (%sx, %s incl, %s)\n",
+                $tag,
+                Format::pct($f->selfNs, $totalTime),
+                Format::ns($f->selfNs),
+                Format::truncateLocation($f->shortLocation(), 24),
+                Format::shortName($f->name, 40),
+                Format::count($f->calls),
+                Format::ns($f->inclNs),
+                Format::bytes($f->inclAlloc),
+            ));
         }
     }
 
