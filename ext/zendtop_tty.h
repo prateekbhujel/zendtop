@@ -458,6 +458,7 @@ static bool zt_sigwinch_installed = false;
 static volatile sig_atomic_t zt_winch_flag = 0;
 static unsigned char zt_in_buf[64];
 static size_t zt_in_len = 0;
+static bool zt_in_eof = false;
 
 static void zt_sigwinch_handler(int sig) {
     (void)sig;
@@ -508,6 +509,7 @@ static bool zt_tty_enter_native(bool inline_mode) {
 
     zt_winch_flag = 0;
     zt_in_len = 0;
+    zt_in_eof = false;
     zt_tty_active = true;
     zt_tty_alt_screen = !inline_mode;
 
@@ -539,6 +541,7 @@ static void zt_tty_leave_native(void) {
         zt_sigwinch_installed = false;
     }
     zt_in_len = 0;
+    zt_in_eof = false;
     zt_tty_active = false;
 }
 
@@ -582,9 +585,17 @@ static bool zt_in_fill(int timeout_ms) {
     if (pfd.revents & (POLLIN | POLLHUP)) {
         ssize_t n = read(STDIN_FILENO, zt_in_buf + zt_in_len, sizeof(zt_in_buf) - zt_in_len);
         if (n > 0) {
+            zt_in_eof = false;
             zt_in_len += (size_t)n;
             return true;
         }
+        if (n == 0 || (n < 0 && errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK)) {
+            zt_in_eof = true;
+        }
+        return false;
+    }
+    if (pfd.revents & (POLLERR | POLLNVAL)) {
+        zt_in_eof = true;
     }
     return false;
 }
@@ -596,10 +607,16 @@ static zend_string *zt_tty_read_key_native(int timeout_ms) {
     }
 
     if (zt_in_len == 0) {
+        if (zt_in_eof) {
+            return zend_string_init("\x03", 1, 0);
+        }
         if (!zt_in_fill(timeout_ms < 0 ? 0 : timeout_ms)) {
             if (zt_winch_flag) {
                 zt_winch_flag = 0;
                 return zend_string_init("resize", 6, 0);
+            }
+            if (zt_in_eof) {
+                return zend_string_init("\x03", 1, 0);
             }
             return NULL;
         }
