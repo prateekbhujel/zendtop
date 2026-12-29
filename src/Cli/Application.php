@@ -1188,7 +1188,7 @@ class Application
 
     protected static function parseWebPort(string $raw): ?int
     {
-        if (!ctype_digit($raw)) {
+        if (1 !== preg_match('/^\d+$/D', $raw)) {
             return null;
         }
         $port = (int) $raw;

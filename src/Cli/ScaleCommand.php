@@ -66,7 +66,7 @@ class ScaleCommand
             if (str_starts_with($a, '--sizes=')) {
                 foreach (explode(',', substr($a, 8)) as $part) {
                     $part = trim($part);
-                    if ('' === $part || !ctype_digit($part) || (int) $part <= 0) {
+                    if (1 !== preg_match('/^\d+$/D', $part) || (int) $part <= 0) {
                         fwrite(\STDERR, "Invalid size in --sizes: {$part}\n");
 
                         return 2;
