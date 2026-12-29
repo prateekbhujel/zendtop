@@ -182,6 +182,33 @@ final readonly class SqlPlan
         return 'ok';
     }
 
+    /**
+     * Returns the most relevant EXPLAIN step causing this plan's issue, trimmed of indentation.
+     */
+    public function offendingStep(): ?string
+    {
+        if ([] === $this->steps) {
+            return null;
+        }
+        $patterns = [
+            '/\b(?:Seq Scan|SubPlan|CORRELATED|AUTOMATIC)\b/i',
+            '/^(?:SCAN|ALL)\s+/i',
+            '/\b(?:Sort|Materialize|USE TEMP B-TREE|using filesort|using temporary)\b/i',
+        ];
+        foreach ($patterns as $pattern) {
+            foreach ($this->steps as $step) {
+                $trimmed = trim($step);
+                if ('' !== $trimmed && 1 === preg_match($pattern, $trimmed)) {
+                    return $trimmed;
+                }
+            }
+        }
+
+        $first = trim($this->steps[0]);
+
+        return '' !== $first ? $first : null;
+    }
+
     public function advice(string $location): string
     {
         if ($this->hasCorrelatedSubquery) {

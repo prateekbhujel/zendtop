@@ -328,6 +328,9 @@ class SqlPlanAnalyzer
             if (null !== $rows) {
                 $line .= ' (est. '.Format::count($rows).' rows)';
             }
+            if ($isFullScan && '' !== $cond) {
+                $line .= ', Filter: '.Format::truncate(trim((string) preg_replace('/\s+/', ' ', $cond)), 80);
+            }
             $ctx['steps'][] = $indent.$line;
 
             if ('ALL' === strtoupper($access)) {
@@ -493,6 +496,12 @@ class SqlPlanAnalyzer
         }
         if (null !== $rows) {
             $line .= ' (est. '.Format::count($rows).' rows)';
+        }
+        if ('Seq Scan' === $type && '' !== $filter) {
+            $line .= ', Filter: '.Format::truncate(trim((string) preg_replace('/\s+/', ' ', $filter)), 80);
+        } elseif ('Sort' === $type && \is_array($node['Sort Key'] ?? null) && [] !== $node['Sort Key']) {
+            $keys = array_map(static fn ($k): string => Format::sanitizeText((string) $k), $node['Sort Key']);
+            $line .= ', Sort Key: '.Format::truncate(implode(', ', $keys), 80);
         }
         $ctx['steps'][] = str_repeat('  ', $depth).$line;
 
