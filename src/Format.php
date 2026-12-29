@@ -110,6 +110,41 @@ final class Format
         return self::strSub($s, 0, $max - 1).'…';
     }
 
+    /**
+     * Shortens a `file.php:123` location to fit $max characters while preserving the `:line` suffix.
+     */
+    public static function truncateLocation(string $loc, int $max): string
+    {
+        if ($max <= 0) {
+            return '';
+        }
+        if (self::strLen($loc) <= $max) {
+            return $loc;
+        }
+        if (1 === preg_match('/^(.+)(:\d+)$/', $loc, $m)) {
+            $file = $m[1];
+            $lineSuffix = $m[2];
+            $suffixLen = self::strLen($lineSuffix);
+            $fileBudget = $max - $suffixLen;
+            if ($fileBudget >= 6) {
+                $inner = $fileBudget - 1; // reserve 1 char for ellipsis
+                $head = (int) ceil($inner * 0.6);
+                $tail = $inner - $head;
+                $fileLen = self::strLen($file);
+                if ($tail > 0 && $head + $tail < $fileLen) {
+                    return self::strSub($file, 0, $head).'…'.self::strSub($file, $fileLen - $tail).$lineSuffix;
+                }
+
+                return self::strSub($file, 0, $inner).'…'.$lineSuffix;
+            }
+            if ($fileBudget >= 2) {
+                return self::strSub($file, 0, $fileBudget - 1).'…'.$lineSuffix;
+            }
+        }
+
+        return self::truncate($loc, $max);
+    }
+
     public static function reportLabel(string $label): string
     {
         $label = self::sanitizeText($label);

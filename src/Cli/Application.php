@@ -198,6 +198,7 @@ class Application
         $sampleMs = 0;
         $sampleOnly = false;
         $noExplain = false;
+        $appOnly = false;
         $initialTab = null;
         $initialTabRaw = null;
         $cmdTokens = [];
@@ -253,6 +254,10 @@ class Application
             }
             if ('--no-explain' === $a) {
                 $noExplain = true;
+                continue;
+            }
+            if ('--app-only' === $a) {
+                $appOnly = true;
                 continue;
             }
             if ('--sample-ms' === $a) {
@@ -322,6 +327,9 @@ class Application
             }
             if ($noExplain) {
                 $preserved[] = '--no-explain';
+            }
+            if ($appOnly) {
+                $preserved[] = '--app-only';
             }
 
             return $this->cmdRun([...$preserved, ...$picked]);
@@ -432,7 +440,7 @@ class Application
             }
 
             if ($summaryOnly || null !== $receivedSignal || !stream_isatty(\STDOUT) || !stream_isatty(\STDIN)) {
-                $this->printSummary($profile, $tempFile ? null : $outPath);
+                $this->printSummary($profile, $tempFile ? null : $outPath, $appOnly);
             } else {
                 $app = new App($this->createDriver());
                 $app->run($profile, null, $initialTab);
@@ -1532,9 +1540,9 @@ TEXT);
     /**
      * Print a compact plain-text summary of a captured profile.
      */
-    public function printSummary(Profile $p, ?string $savedPath = null): void
+    public function printSummary(Profile $p, ?string $savedPath = null, bool $appOnly = false): void
     {
-        SummaryPrinter::print($p, $savedPath);
+        SummaryPrinter::print($p, $savedPath, $appOnly);
     }
 
     public function createDriver(): TerminalDriver
