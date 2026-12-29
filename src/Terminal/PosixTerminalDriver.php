@@ -11,6 +11,7 @@ final class PosixTerminalDriver implements TerminalDriver
     private ?string $savedStty = null;
     private string $sttyTarget = '<&0';
     private string $inBuf = '';
+    private bool $eof = false;
     /** @var array{cols: int, rows: int}|null */
     private ?array $cachedSize = null;
     private float $lastSizeCheck = 0.0;
@@ -25,6 +26,7 @@ final class PosixTerminalDriver implements TerminalDriver
     public function enter(bool $inline = false): void
     {
         $this->altScreen = !$inline;
+        $this->eof = false;
         $saved = \function_exists('shell_exec') ? @shell_exec('stty -g <&0 2>/dev/null') : null;
         if (\is_string($saved) && '' !== trim($saved)) {
             $this->sttyTarget = '<&0';
@@ -53,6 +55,7 @@ final class PosixTerminalDriver implements TerminalDriver
             $this->savedStty = null;
         }
         $this->inBuf = '';
+        $this->eof = false;
     }
 
     public function size(): array
@@ -99,7 +102,13 @@ final class PosixTerminalDriver implements TerminalDriver
     public function readKey(float $timeoutSec = 0.05): ?string
     {
         if ('' === $this->inBuf) {
+            if ($this->eof) {
+                return "\x03";
+            }
             $this->fillBuffer($timeoutSec);
+            if ('' === $this->inBuf && $this->eof) {
+                return "\x03";
+            }
         }
 
         while ('' !== $this->inBuf) {
@@ -214,9 +223,13 @@ final class PosixTerminalDriver implements TerminalDriver
 
         $chunk = fread(\STDIN, 64);
         if (\is_string($chunk) && '' !== $chunk) {
+            $this->eof = false;
             $this->inBuf .= $chunk;
 
             return true;
+        }
+        if (false === $chunk || feof(\STDIN)) {
+            $this->eof = true;
         }
 
         return false;
