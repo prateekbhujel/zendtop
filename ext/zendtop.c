@@ -5163,15 +5163,6 @@ static char *zt_sapi_getenv_dup(const char *name, size_t len) {
     if (!sapi_module.getenv) {
         return NULL;
     }
-#if PHP_VERSION_ID >= 80700
-    zend_string *val = sapi_getenv(name, len);
-    if (!val) {
-        return NULL;
-    }
-    char *copy = zt_memdup_z(ZSTR_VAL(val), ZSTR_LEN(val));
-    zend_string_release(val);
-    return copy;
-#else
     char *val = sapi_getenv(name, len);
     if (!val) {
         return NULL;
@@ -5179,7 +5170,6 @@ static char *zt_sapi_getenv_dup(const char *name, size_t len) {
     char *copy = strdup(val);
     efree(val);
     return copy;
-#endif
 }
 
 static int zt_cmp_cstr(const void *a, const void *b) {
@@ -7048,21 +7038,12 @@ static bool zt_trigger_matches(const char *expected) {
 
     /* 1. Check X-ZendTop HTTP request header (PHP-FPM, Apache, CGI, FrankenPHP, php -S) */
     if (sapi_module.getenv) {
-#if PHP_VERSION_ID >= 80700
-        zend_string *hdr = sapi_getenv("HTTP_X_ZENDTOP", sizeof("HTTP_X_ZENDTOP") - 1);
-        if (hdr) {
-            bool ok = zt_consttime_eq(ZSTR_VAL(hdr), ZSTR_LEN(hdr), expected, exp_len);
-            zend_string_release(hdr);
-            if (ok) return true;
-        }
-#else
         char *hdr = sapi_getenv("HTTP_X_ZENDTOP", sizeof("HTTP_X_ZENDTOP") - 1);
         if (hdr) {
             bool ok = zt_consttime_eq(hdr, strlen(hdr), expected, exp_len);
             efree(hdr);
             if (ok) return true;
         }
-#endif
     } else if (SG(request_info).request_method != NULL) {
         /* SAPIs without sapi_module.getenv (e.g. php -S cli-server) expose HTTP_* via $_SERVER */
         zend_is_auto_global_str("_SERVER", sizeof("_SERVER") - 1);
