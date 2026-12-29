@@ -219,6 +219,47 @@ static void fail_with_dump(const char *msg, const char *buf) {
 }
 
 int wmain(int argc, wchar_t **argv) {
+    if (argc >= 4 && wcscmp(argv[1], L"--vti-child") == 0) {
+        HANDLE hIn = GetStdHandle(STD_INPUT_HANDLE);
+        DWORD mode = 0;
+        if (GetConsoleMode(hIn, &mode)) {
+            SetConsoleMode(hIn, mode | 0x0200); /* ENABLE_VIRTUAL_TERMINAL_INPUT */
+        }
+        wchar_t child_cmd[4096];
+        swprintf(
+            child_cmd, 4096,
+            L"\"%ls\" -d extension=\"%ls\" -r \""
+            L"zendtop_tty_enter(false);"
+            L"echo 'VTI_READY'.PHP_EOL;"
+            L"$keys=[]; $end=microtime(true)+4.0;"
+            L"while(microtime(true)<$end){"
+            L"  $k=zendtop_tty_read_key(100);"
+            L"  if($k===null) continue;"
+            L"  $keys[]=$k;"
+            L"  if($k==='x') break;"
+            L"}"
+            L"zendtop_tty_leave();"
+            L"echo 'VTI_KEYS='.implode(',',$keys).PHP_EOL;"
+            L"\"",
+            argv[2], argv[3]
+        );
+        STARTUPINFOW si;
+        memset(&si, 0, sizeof(si));
+        si.cb = sizeof(si);
+        PROCESS_INFORMATION pi;
+        memset(&pi, 0, sizeof(pi));
+        if (!CreateProcessW(NULL, child_cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi)) {
+            fprintf(stderr, "vti child CreateProcessW failed: %lu\n", GetLastError());
+            return 2;
+        }
+        WaitForSingleObject(pi.hProcess, 8000);
+        DWORD child_rc = 99;
+        GetExitCodeProcess(pi.hProcess, &child_rc);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        return (int)child_rc;
+    }
+
     if (argc < 4) {
         fwprintf(stderr, L"Usage: win_conpty_test.exe <php.exe> <php_zendtop.dll> <fixture.ztp>\n");
         return 2;
@@ -310,6 +351,24 @@ int wmain(int argc, wchar_t **argv) {
     if (!strstr(buf, "What do you want to do?")) fail_with_dump("ChoiceMenu prompt missing", buf);
     if (!strstr(buf, "cancelled")) fail_with_dump("ChoiceMenu inline cancel receipt missing", buf);
     printf("PASS: ConPTY live `zendtop` inline ChoiceMenu (arrow navigation + Esc cancel receipt)\n");
+
+    /* Test 4: VT input mode (ENABLE_VIRTUAL_TERMINAL_INPUT): ESC+q preserves 'q' and multi-param CSI never leaks stray keys. */
+    swprintf(cmd, 4096, L"\"%ls\" --vti-child \"%ls\" \"%ls\"", argv[0], php, dll);
+    ScriptStep vti_steps[] = {
+        { "VTI_READY", "\x1bq\x1b[1;5A\x1b[15~\x1b[<0;10;5M\x1b[Zx", false, 100 },
+    };
+
+    rc = 99;
+    if (!run_in_conpty(cmd, vti_steps, 1, buf, 262144, &rc) || rc != 0) {
+        fprintf(stderr, "VTI probe exit code: %lu\n", rc);
+        fail_with_dump("ConPTY VT input mode probe failed", buf);
+    }
+    const char *vti_line = strstr(buf, "VTI_KEYS=");
+    if (!vti_line) fail_with_dump("VTI_KEYS line missing", buf);
+    if (!strstr(vti_line, "escape,q,backtab,x")) {
+        fail_with_dump("Expected clean escape,q,backtab,x with zero leaked CSI bytes", buf);
+    }
+    printf("PASS: ConPTY VT input mode (ESC+q pushback, modified CSI/F-key/mouse discard, Shift+Tab)\n");
 
     free(buf);
     return 0;
