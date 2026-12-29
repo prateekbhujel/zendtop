@@ -30,11 +30,22 @@ static UINT zt_win_orig_in_cp = 0;
 static UINT zt_win_orig_out_cp = 0;
 static bool zt_win_has_in_mode = false;
 static bool zt_win_has_out_mode = false;
+static bool zt_win_has_pushback = false;
+static wchar_t zt_win_pushback = 0;
+static bool zt_win_pending_resize = false;
 
 static void zt_tty_write_raw(const char *s, size_t len) {
-    if (zt_win_out != INVALID_HANDLE_VALUE) {
+    if (zt_win_out == INVALID_HANDLE_VALUE || len == 0) {
+        return;
+    }
+    size_t off = 0;
+    while (off < len) {
+        DWORD chunk = (len - off > 65536) ? 65536 : (DWORD)(len - off);
         DWORD written = 0;
-        WriteFile(zt_win_out, s, (DWORD)len, &written, NULL);
+        if (!WriteFile(zt_win_out, s + off, chunk, &written, NULL) || written == 0) {
+            break;
+        }
+        off += (size_t)written;
     }
 }
 
@@ -68,6 +79,9 @@ static bool zt_tty_enter_native(bool inline_mode) {
         | ENABLE_EXTENDED_FLAGS;
     SetConsoleMode(zt_win_in, in_mode);
 
+    zt_win_has_pushback = false;
+    zt_win_pushback = 0;
+    zt_win_pending_resize = false;
     zt_tty_active = true;
     zt_tty_alt_screen = !inline_mode;
     if (inline_mode) {
@@ -104,6 +118,9 @@ static void zt_tty_leave_native(void) {
     if (zt_win_orig_in_cp != 0) {
         SetConsoleCP(zt_win_orig_in_cp);
     }
+    zt_win_has_pushback = false;
+    zt_win_pushback = 0;
+    zt_win_pending_resize = false;
     zt_tty_active = false;
 }
 
@@ -126,7 +143,26 @@ static bool zt_tty_size_native(int *cols, int *rows) {
     return true;
 }
 
+static void zt_win_pushback_char(wchar_t ch) {
+    zt_win_pushback = ch;
+    zt_win_has_pushback = true;
+}
+
+static zend_string *zt_win_encode_utf16(const wchar_t *wbuf, int wlen) {
+    char utf8[8];
+    int n = WideCharToMultiByte(CP_UTF8, 0, wbuf, wlen, utf8, (int)sizeof(utf8), NULL, NULL);
+    if (n <= 0) {
+        return NULL;
+    }
+    return zend_string_init(utf8, (size_t)n, 0);
+}
+
 static bool zt_win_next_char(HANDLE hIn, DWORD wait_ms, wchar_t *out_ch) {
+    if (zt_win_has_pushback) {
+        *out_ch = zt_win_pushback;
+        zt_win_has_pushback = false;
+        return true;
+    }
     ULONGLONG deadline = GetTickCount64() + wait_ms;
     for (;;) {
         ULONGLONG now = GetTickCount64();
@@ -140,11 +176,41 @@ static bool zt_win_next_char(HANDLE hIn, DWORD wait_ms, wchar_t *out_ch) {
         if (!ReadConsoleInputW(hIn, &rec, 1, &count) || count == 0) {
             return false;
         }
+        if (rec.EventType == WINDOW_BUFFER_SIZE_EVENT) {
+            zt_win_pending_resize = true;
+            continue;
+        }
         if (rec.EventType == KEY_EVENT && rec.Event.KeyEvent.bKeyDown && rec.Event.KeyEvent.uChar.UnicodeChar != 0) {
             *out_ch = rec.Event.KeyEvent.uChar.UnicodeChar;
             return true;
         }
     }
+}
+
+static zend_string *zt_win_decode_char(HANDLE hIn, wchar_t wc) {
+    if (wc == 3) {
+        return zend_string_init("\x03", 1, 0);
+    }
+    if (wc == 13 || wc == 10) {
+        return zend_string_init("enter", 5, 0);
+    }
+    if (wc == 8 || wc == 127) {
+        return zend_string_init("backspace", 9, 0);
+    }
+    if (wc == 9) {
+        return zend_string_init("tab", 3, 0);
+    }
+    if (wc >= 0xD800 && wc <= 0xDBFF) {
+        wchar_t low = 0;
+        if (zt_win_next_char(hIn, 15, &low)) {
+            if (low >= 0xDC00 && low <= 0xDFFF) {
+                wchar_t pair[2] = { wc, low };
+                return zt_win_encode_utf16(pair, 2);
+            }
+            zt_win_pushback_char(low);
+        }
+    }
+    return zt_win_encode_utf16(&wc, 1);
 }
 
 static zend_string *zt_tty_read_key_native(int timeout_ms) {
@@ -157,16 +223,43 @@ static zend_string *zt_tty_read_key_native(int timeout_ms) {
     ULONGLONG deadline = GetTickCount64() + (ULONGLONG)timeout_ms;
 
     for (;;) {
+        if (zt_win_pending_resize) {
+            zt_win_pending_resize = false;
+            return zend_string_init("resize", 6, 0);
+        }
+        if (zt_win_has_pushback) {
+            wchar_t pushed = zt_win_pushback;
+            zt_win_has_pushback = false;
+            if (pushed == 0x1B) {
+                return zend_string_init("escape", 6, 0);
+            }
+            zend_string *decoded = zt_win_decode_char(hIn, pushed);
+            if (decoded) {
+                return decoded;
+            }
+            continue;
+        }
+
         ULONGLONG now = GetTickCount64();
         DWORD rem = (now >= deadline) ? 0 : (DWORD)(deadline - now);
         DWORD w = WaitForSingleObject(hIn, rem);
+        if (w == WAIT_FAILED) {
+            return zend_string_init("\x03", 1, 0);
+        }
         if (w != WAIT_OBJECT_0) {
             return NULL;
         }
 
         INPUT_RECORD rec;
         DWORD count = 0;
-        if (!ReadConsoleInputW(hIn, &rec, 1, &count) || count == 0) {
+        if (!ReadConsoleInputW(hIn, &rec, 1, &count)) {
+            DWORD err = GetLastError();
+            if (err == ERROR_BROKEN_PIPE || err == ERROR_INVALID_HANDLE || err == ERROR_PIPE_NOT_CONNECTED) {
+                return zend_string_init("\x03", 1, 0);
+            }
+            return NULL;
+        }
+        if (count == 0) {
             return NULL;
         }
 
@@ -212,7 +305,57 @@ static zend_string *zt_tty_read_key_native(int timeout_ms) {
             /* Handle ConPTY / SSH VT sequences arriving as ESC + '[' / 'O' */
             wchar_t c1 = 0;
             if (zt_win_next_char(hIn, 15, &c1)) {
-                if (c1 == L'[' || c1 == L'O') {
+                if (c1 == L'[') {
+                    wchar_t seq[32];
+                    size_t slen = 0;
+                    wchar_t fin = 0;
+                    while (slen < sizeof(seq) / sizeof(seq[0])) {
+                        wchar_t c = 0;
+                        if (!zt_win_next_char(hIn, 15, &c)) {
+                            break;
+                        }
+                        if (c >= 0x40 && c <= 0x7E) {
+                            fin = c;
+                            break;
+                        }
+                        if (c >= 0x20 && c <= 0x3F) {
+                            seq[slen++] = c;
+                            continue;
+                        }
+                        zt_win_pushback_char(c);
+                        break;
+                    }
+                    if (fin != 0) {
+                        if (slen == 0) {
+                            if (fin == L'A') return zend_string_init("up", 2, 0);
+                            if (fin == L'B') return zend_string_init("down", 4, 0);
+                            if (fin == L'C') return zend_string_init("right", 5, 0);
+                            if (fin == L'D') return zend_string_init("left", 4, 0);
+                            if (fin == L'H') return zend_string_init("home", 4, 0);
+                            if (fin == L'F') return zend_string_init("end", 3, 0);
+                            if (fin == L'Z') return zend_string_init("backtab", 7, 0);
+                            continue;
+                        }
+                        if (fin == L'~' && slen == 1) {
+                            if (seq[0] == L'5') return zend_string_init("pageup", 6, 0);
+                            if (seq[0] == L'6') return zend_string_init("pagedown", 8, 0);
+                            if (seq[0] == L'1' || seq[0] == L'7') return zend_string_init("home", 4, 0);
+                            if (seq[0] == L'4' || seq[0] == L'8') return zend_string_init("end", 3, 0);
+                            if (seq[0] == L'3') return zend_string_init("delete", 6, 0);
+                            continue;
+                        }
+                        /* Unknown or modified CSI sequence (Ctrl+Arrow, F-keys, mouse, focus): discard cleanly */
+                        continue;
+                    }
+                    if (slen == 0) {
+                        if (!zt_win_has_pushback) {
+                            zt_win_pushback_char(c1);
+                        }
+                        return zend_string_init("escape", 6, 0);
+                    }
+                    continue;
+                }
+                if (c1 == L'O') {
                     wchar_t c2 = 0;
                     if (zt_win_next_char(hIn, 15, &c2)) {
                         if (c2 == L'A') return zend_string_init("up", 2, 0);
@@ -221,20 +364,12 @@ static zend_string *zt_tty_read_key_native(int timeout_ms) {
                         if (c2 == L'D') return zend_string_init("left", 4, 0);
                         if (c2 == L'H') return zend_string_init("home", 4, 0);
                         if (c2 == L'F') return zend_string_init("end", 3, 0);
-                        if (c2 == L'Z') return zend_string_init("backtab", 7, 0);
-                        if (c2 >= L'0' && c2 <= L'9') {
-                            wchar_t c3 = 0;
-                            if (zt_win_next_char(hIn, 15, &c3) && c3 == L'~') {
-                                if (c2 == L'5') return zend_string_init("pageup", 6, 0);
-                                if (c2 == L'6') return zend_string_init("pagedown", 8, 0);
-                                if (c2 == L'1' || c2 == L'7') return zend_string_init("home", 4, 0);
-                                if (c2 == L'4' || c2 == L'8') return zend_string_init("end", 3, 0);
-                                if (c2 == L'3') return zend_string_init("delete", 6, 0);
-                            }
-                        }
+                        continue;
                     }
-                    continue;
+                    zt_win_pushback_char(c1);
+                    return zend_string_init("escape", 6, 0);
                 }
+                zt_win_pushback_char(c1);
             }
             return zend_string_init("escape", 6, 0);
         }
@@ -242,23 +377,9 @@ static zend_string *zt_tty_read_key_native(int timeout_ms) {
         if (wc == 0) {
             continue;
         }
-        if (wc == 3) {
-            return zend_string_init("\x03", 1, 0);
-        }
-        if (wc == 13 || wc == 10) {
-            return zend_string_init("enter", 5, 0);
-        }
-        if (wc == 8 || wc == 127) {
-            return zend_string_init("backspace", 9, 0);
-        }
-        if (wc == 9) {
-            return zend_string_init("tab", 3, 0);
-        }
-
-        char utf8[8];
-        int n = WideCharToMultiByte(CP_UTF8, 0, &wc, 1, utf8, sizeof(utf8), NULL, NULL);
-        if (n > 0) {
-            return zend_string_init(utf8, (size_t)n, 0);
+        zend_string *decoded = zt_win_decode_char(hIn, wc);
+        if (decoded) {
+            return decoded;
         }
     }
 }
