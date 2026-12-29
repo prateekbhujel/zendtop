@@ -586,4 +586,53 @@ PHP);
         $this->assertStringContainsString('Depth.php:8', $out3);
         $this->assertStringContainsString('SELECT (SELECT sum(id) FROM payments WHERE id = ?)', $out3);
     }
+
+    public function testCheckCollapsesMultilineSqlShowsExplainStepAndSupportsVerboseAndJson(): void
+    {
+        $multilineSql = "SELECT\n  o.id,\n  o.customer_id,\n  o.reference_code,\n  o.status,\n  o.currency_code,\n  o.subtotal_cents,\n  o.tax_cents,\n  o.total_cents\nFROM orders o\nWHERE LOWER(o.email) = 'alice@example.com'\nORDER BY o.created_at DESC";
+        $pgPlan = json_encode([[
+            'Plan' => [
+                'Node Type' => 'Sort',
+                'Sort Key' => ['o.created_at DESC'],
+                'Plan Rows' => 1240,
+                'Total Cost' => 310.5,
+                'Plans' => [[
+                    'Node Type' => 'Seq Scan',
+                    'Relation Name' => 'orders',
+                    'Alias' => 'o',
+                    'Plan Rows' => 1240,
+                    'Filter' => '(lower(email) = ?)',
+                ]],
+            ],
+        ]], \JSON_THROW_ON_ERROR);
+
+        $file = $this->capture('multiline_scan', [
+            ['driver' => 'pgsql', 'sql' => $multilineSql, 'plan' => 0, 'file' => '/app/OrderRepo.php', 'line' => 112],
+        ], plans: [['driver' => 'pgsql', 'json' => $pgPlan]]);
+
+        // Default text output collapses newlines, keeps >80 chars, and includes the offending EXPLAIN step.
+        [$rc, $out] = self::runShell([PHP_BINARY, self::binPath(), 'check', $file, '--no-full-scans']);
+        $this->assertSame(1, $rc, $out);
+        $this->assertStringContainsString('FROM orders o WHERE LOWER(o.email) = ?', $out);
+        $this->assertStringContainsString('Plan: Seq Scan on orders o (est. 1,240 rows), Filter: (lower(email) = ?)', $out);
+
+        // --verbose prints the full normalized SQL without truncation.
+        [$rcV, $outV] = self::runShell([PHP_BINARY, self::binPath(), 'check', $file, '--no-full-scans', '--verbose']);
+        $this->assertSame(1, $rcV, $outV);
+        $this->assertStringContainsString('ORDER BY o.created_at DESC', $outV);
+
+        // --markdown renders both offender line and Plan sub-bullet cleanly.
+        [$rcMd, $outMd] = self::runShell([PHP_BINARY, self::binPath(), 'check', $file, '--no-full-scans', '--markdown']);
+        $this->assertSame(1, $rcMd, $outMd);
+        $this->assertStringContainsString('  - `Plan: Seq Scan on orders o (est. 1,240 rows), Filter: (lower(email) = ?)`', $outMd);
+
+        // --json outputs structured check results with exact exit code 1.
+        [$rcJson, $outJson] = self::runShell([PHP_BINARY, self::binPath(), 'check', $file, '--no-full-scans', '--json']);
+        $this->assertSame(1, $rcJson, $outJson);
+        $parsed = json_decode($outJson, true, 512, \JSON_THROW_ON_ERROR);
+        $this->assertFalse($parsed['passed']);
+        $this->assertSame('SQL full scans', $parsed['checks'][0]['name']);
+        $this->assertCount(1, $parsed['offenders']);
+        $this->assertStringContainsString('Plan: Seq Scan on orders o', $parsed['offenders'][0]);
+    }
 }

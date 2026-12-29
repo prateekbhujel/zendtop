@@ -29,16 +29,16 @@ On a fresh install, run `$ZT run --summary -- php -r "echo PHP_VERSION, PHP_EOL;
 
 | Situation | What to run |
 | :--- | :--- |
-| Slow PHP script, cron, Artisan command, Symfony Console, queue worker, or PHPUnit/Pest test | `$ZT run --summary -o /tmp/zt-before.ztp -- <php command>` |
+| Slow PHP script, cron, Artisan command, Symfony Console, queue worker, or PHPUnit/Pest test | `$ZT run --summary [--app-log=/tmp/job.log\|--quiet-app] [--app-only] -o /tmp/zt-before.ztp -- <php command>` |
 | Pinpoint hot source lines inside large functions or profile with minimal overhead | `$ZT run --lines --summary -- <php command>` or `$ZT run --sample-only --sample-ms=2 --summary -- <php command>` |
 | Isolate specific internal PHP calls (for example `ob_start`/`ob_get_clean` or `preg_*`) | `$ZT run --summary --internals=ob_*,preg_match -- <php command>` |
 | Local HTTP route (agent non-interactive shell) | Start `php -S` with `ZENDTOP_OUT_DIR`, hit route with `curl`, inspect with `$ZT view --summary` (see Section 4) |
 | User wants to browse their own web app interactively | Tell the user to run `zendtop serve` (or `zendtop serve --web` for the optional loopback browser view) in their terminal |
-| Saved `.ztp` file from a server or teammate | `$ZT view --summary <file.ztp>` |
-| Verify a fix with exact numbers | Capture `/tmp/zt-after.ztp`, then run `$ZT diff --markdown /tmp/zt-before.ztp /tmp/zt-after.ztp` |
+| Saved `.ztp` file from a server or teammate | `$ZT view --summary [--tab=overview\|sql\|flame] [--app-only] [--json] <file.ztp>` |
+| Verify a fix with exact numbers | Capture `/tmp/zt-after.ztp`, then run `$ZT diff --markdown /tmp/zt-before.ztp /tmp/zt-after.ztp` (or `--json`) |
 | Classify empirical SQL/HTTP/Redis/call/RAM scaling across sizes | `$ZT scale 10=n10.ztp 50=n50.ztp 200=n200.ztp --json --no-quadratic` |
 | Prove or rule out long-lived worker memory leaks across GC runs | `$ZT leaks <worker-dir> --json --fail-on-leak` |
-| Gate CI builds on N+1s, full table scans, or SQL/HTTP/RAM budgets | `$ZT check [base.ztp] pr.ztp` (reads `zendtop.json`) or `--no-n1 --no-full-scans --max-sql=30 --max-mem=64M --markdown` |
+| Gate CI builds on N+1s, full table scans, or SQL/HTTP/RAM budgets | `$ZT check [base.ztp] pr.ztp` (reads `zendtop.json`) or `--no-n1 --no-full-scans --max-sql=30 --max-mem=64M [--markdown\|--json] [--verbose]` |
 | Production VPS / PHP-FPM request | Configure `zendtop.output_dir` with `zendtop.trigger=<secret>` (or bounded `sample_rate`/`min_wall_ms`/`max_nodes`/`max_files`) and inspect via `$ZT view --summary` or `zendtop watch` (see Section 5) |
 
 ## 3. Standard fix-and-verify loop (low token budget)
@@ -49,7 +49,15 @@ On a fresh install, run `$ZT run --summary -- php -r "echo PHP_VERSION, PHP_EOL;
    ```
    `--summary` (and piped non-TTY runs) prints a compact ~8-12 line summary (~120 tokens): wall and CPU time, peak RAM, GC pauses, file compiles, SQL/HTTP/Redis counts, dropped-event warnings, `Internals:` mode, top findings (`[N+1 ]`, `[SUBQ]`, `[SCAN]`, `[SORT]`, `[SLOW]`, `[DUP ]`, `[LOOP]`, `[SEQ ]`, `[PIPE]`, `[MLTI]`, `[FAIL]`, `[TX  ]`, `[SESS]`, automatic read-only SQL `EXPLAIN` plans, and worker destructor attribution), top `[HOT ]` functions with exact `file:line`, and the saved `Profile:` path when `-o` is used. Pass `--no-explain` to disable automatic SQL query plan capture. Full detail stays in the saved `.ztp` file.
 2. Read only the files and line ranges cited by the hotspots, SQL, and HTTP findings. Avoid scanning unrelated directories.
-3. If you need memory-sorted functions or a specific query from the `.ztp` file, filter it with a one-liner instead of reading the raw JSON into context:
+3. If you need full query lists, `EXPLAIN` trees, or structured JSON without writing a custom parser, use `$ZT view --tab=sql <file.ztp>`, `$ZT view --tab=flame --app-only <file.ztp>`, or `--json` (`view`, `check`, `diff`). If you filter a raw `.ztp` file directly with `php -r`, the exact JSON schema keys are:
+   - `meta`: `wall_ns`, `cpu_ns`, `peak_mem_bytes`, `total_calls`, `total_sql`, `total_http`, `total_redis`, `gc_runs`, `gc_ns`, `compile_count`, `compile_ns`, `nodes_dropped`, `sql_dropped`, `http_dropped`, `redis_dropped`
+   - `funcs[]`: `id`, `name`, `file`, `line`, `internal`, `calls`, `self_ns`, `incl_ns`, `self_alloc`, `incl_alloc`, `self_net_alloc`, `incl_net_alloc`
+   - `sql[]`: `sql`, `ns`, `alloc`, `caller`, `file`, `line`, `start_ns`, `driver`, `async`, `node`, `process`, `dtor_call`, `plan` (int index into `sql_plans`)
+   - `sql_plans[]`: raw DB `EXPLAIN` payload (`{driver, steps}` for SQLite or `{driver, json}` for MySQL/PostgreSQL), indexed by `sql[].plan`
+   - `http[]`: `url`, `ns`, `start_ns`, `alloc`, `caller`, `file`, `line`, `node`, `status`, `method`, `in_pdo_tx`, `tx_driver`, `process`
+   - `redis[]`: `cmd`, `ns`, `start_ns`, `alloc`, `caller`, `file`, `line`, `node`, `mode`, `count`, `failed`, `process`, `dtor_call`
+
+   Example memory-sorted one-liner:
    ```sh
    php -r '
      $d = json_decode(file_get_contents("/tmp/zt-before.ztp"), true);
