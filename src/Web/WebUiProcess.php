@@ -15,14 +15,24 @@ final class WebUiProcess
     /** @var array<int, resource> */
     private array $pipes;
 
+    /** @var list<string> */
+    private array $tempFiles;
+
+    /**
+     * @param resource $proc
+     * @param array<int, resource> $pipes
+     * @param list<string> $tempFiles
+     */
     private function __construct(
         mixed $proc,
         array $pipes,
         private readonly string $url,
         private readonly int $port,
+        array $tempFiles = [],
     ) {
         $this->proc = $proc;
         $this->pipes = $pipes;
+        $this->tempFiles = $tempFiles;
     }
 
     /**
@@ -69,59 +79,99 @@ final class WebUiProcess
             $serverScript,
         ];
 
-        $proc = proc_open(
-            $cmd,
-            [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
-            $pipes,
-            $rootDir,
-            $env,
-        );
+        $isWindows = 'Windows' === \PHP_OS_FAMILY;
+        $tempFiles = [];
+        if ($isWindows) {
+            // Avoid stream_select() on anonymous Win32 pipes, which is unsupported on newer PHP builds.
+            $token = bin2hex(random_bytes(8));
+            $outFile = sys_get_temp_dir().\DIRECTORY_SEPARATOR.'zendtop-web-'.$token.'.out';
+            $errFile = sys_get_temp_dir().\DIRECTORY_SEPARATOR.'zendtop-web-'.$token.'.err';
+            $tempFiles = [$outFile, $errFile];
+            $descriptors = [
+                0 => ['pipe', 'r'],
+                1 => ['file', $outFile, 'wb'],
+                2 => ['file', $errFile, 'wb'],
+            ];
+        } else {
+            $outFile = null;
+            $errFile = null;
+            $descriptors = [
+                0 => ['pipe', 'r'],
+                1 => ['pipe', 'w'],
+                2 => ['pipe', 'w'],
+            ];
+        }
+
+        $proc = proc_open($cmd, $descriptors, $pipes, $rootDir, $env);
         if (!\is_resource($proc)) {
+            self::cleanupTempFiles($tempFiles);
             throw new \RuntimeException('Failed to start zendtop local web UI process.');
         }
 
-        stream_set_blocking($pipes[1], false);
-        stream_set_blocking($pipes[2], false);
-
         $buf = '';
         $errBuf = '';
-        $deadline = microtime(true) + 3.0;
+        $deadline = microtime(true) + ($isWindows ? 5.0 : 3.0);
         $boundUrl = null;
         $boundPort = 0;
 
-        while (microtime(true) < $deadline) {
-            $read = [$pipes[1], $pipes[2]];
-            $write = null;
-            $except = null;
-            $changed = @stream_select($read, $write, $except, 0, 50_000);
-            if ($changed > 0) {
-                if (\in_array($pipes[1], $read, true)) {
-                    $chunk = @fread($pipes[1], 1024);
-                    if (\is_string($chunk) && '' !== $chunk) {
-                        $buf .= $chunk;
-                        if (1 === preg_match('/^ZENDTOP_WEB_READY (http:\/\/127\.0\.0\.1:(\d+))\r?\n/m', $buf, $m)) {
-                            $boundUrl = $m[1];
-                            $boundPort = (int) $m[2];
-                            break;
+        if ($isWindows && null !== $outFile && null !== $errFile) {
+            while (microtime(true) < $deadline) {
+                $content = is_file($outFile) ? @file_get_contents($outFile) : false;
+                if (\is_string($content) && 1 === preg_match('/^ZENDTOP_WEB_READY (http:\/\/127\.0\.0\.1:(\d+))\r?\n/m', $content, $m)) {
+                    $boundUrl = $m[1];
+                    $boundPort = (int) $m[2];
+                    break;
+                }
+                $st = proc_get_status($proc);
+                if (!$st['running']) {
+                    $err = is_file($errFile) ? @file_get_contents($errFile) : false;
+                    $errBuf = \is_string($err) ? $err : '';
+                    break;
+                }
+                usleep(25_000);
+            }
+            if (null === $boundUrl && '' === $errBuf && is_file($errFile)) {
+                $err = @file_get_contents($errFile);
+                $errBuf = \is_string($err) ? $err : '';
+            }
+        } else {
+            stream_set_blocking($pipes[1], false);
+            stream_set_blocking($pipes[2], false);
+
+            while (microtime(true) < $deadline) {
+                $read = [$pipes[1], $pipes[2]];
+                $write = null;
+                $except = null;
+                $changed = @stream_select($read, $write, $except, 0, 50_000);
+                if ($changed > 0) {
+                    if (\in_array($pipes[1], $read, true)) {
+                        $chunk = @fread($pipes[1], 1024);
+                        if (\is_string($chunk) && '' !== $chunk) {
+                            $buf .= $chunk;
+                            if (1 === preg_match('/^ZENDTOP_WEB_READY (http:\/\/127\.0\.0\.1:(\d+))\r?\n/m', $buf, $m)) {
+                                $boundUrl = $m[1];
+                                $boundPort = (int) $m[2];
+                                break;
+                            }
+                        }
+                    }
+                    if (\in_array($pipes[2], $read, true)) {
+                        $chunk = @fread($pipes[2], 1024);
+                        if (\is_string($chunk) && '' !== $chunk) {
+                            $errBuf .= $chunk;
                         }
                     }
                 }
-                if (\in_array($pipes[2], $read, true)) {
-                    $chunk = @fread($pipes[2], 1024);
-                    if (\is_string($chunk) && '' !== $chunk) {
-                        $errBuf .= $chunk;
-                    }
+                $st = proc_get_status($proc);
+                if (!$st['running']) {
+                    $errBuf .= (string) @stream_get_contents($pipes[2]);
+                    break;
                 }
-            }
-            $st = proc_get_status($proc);
-            if (!$st['running']) {
-                $errBuf .= (string) @stream_get_contents($pipes[2]);
-                break;
             }
         }
 
         if (null === $boundUrl || $boundPort <= 0) {
-            self::terminateProc($proc, $pipes);
+            self::terminateProc($proc, $pipes, $tempFiles);
             $detail = trim($errBuf);
             throw new \RuntimeException(
                 '' !== $detail
@@ -130,7 +180,7 @@ final class WebUiProcess
             );
         }
 
-        return new self($proc, $pipes, $boundUrl, $boundPort);
+        return new self($proc, $pipes, $boundUrl, $boundPort, $tempFiles);
     }
 
     public function url(): string
@@ -153,9 +203,10 @@ final class WebUiProcess
         if (!\is_resource($this->proc)) {
             return;
         }
-        self::terminateProc($this->proc, $this->pipes);
+        self::terminateProc($this->proc, $this->pipes, $this->tempFiles);
         $this->proc = null;
         $this->pipes = [];
+        $this->tempFiles = [];
     }
 
     public function __destruct()
@@ -166,8 +217,9 @@ final class WebUiProcess
     /**
      * @param resource $proc
      * @param array<int, resource> $pipes
+     * @param list<string> $tempFiles
      */
-    private static function terminateProc(mixed $proc, array $pipes): void
+    private static function terminateProc(mixed $proc, array $pipes, array $tempFiles = []): void
     {
         $st = proc_get_status($proc);
         $pid = (int) ($st['pid'] ?? 0);
@@ -192,5 +244,16 @@ final class WebUiProcess
             }
         }
         @proc_close($proc);
+        self::cleanupTempFiles($tempFiles);
+    }
+
+    /** @param list<string> $files */
+    private static function cleanupTempFiles(array $files): void
+    {
+        foreach ($files as $file) {
+            if (is_file($file)) {
+                @unlink($file);
+            }
+        }
     }
 }
