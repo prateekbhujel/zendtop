@@ -11,6 +11,7 @@ final class Ansi
     public const RESET = "\e[0m";
     public const BOLD = "\e[1m";
     public const DIM = "\e[2m";
+    public const UNDERLINE = "\e[4m";
 
     private static bool $trueColor = true;
 
@@ -325,7 +326,7 @@ final class Ansi
     }
 
     /**
-     * Thin horizontal progress bar using `━` filled + `─` track.
+     * Stippled fill and diagonal track keep proportions visible without color.
      *
      * @param array{0: int, 1: int, 2: int}      $fillRgb
      * @param array{0: int, 1: int, 2: int}|null $bg
@@ -342,10 +343,10 @@ final class Ansi
 
         $out = '';
         if ($filled > 0) {
-            $out .= self::style($fillRgb, $bg).str_repeat('━', $filled);
+            $out .= self::style($fillRgb, $bg).str_repeat('▓', $filled);
         }
         if ($empty > 0) {
-            $out .= self::style(Theme::BORDER, $bg).str_repeat('─', $empty);
+            $out .= self::style(Theme::BORDER, $bg).self::DIM.str_repeat('╱', $empty).self::RESET;
         }
 
         return $out;

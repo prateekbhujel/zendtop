@@ -85,7 +85,8 @@
   .app-tag { color:var(--teal); font:600 11px/1.2 var(--font-mono); background:var(--teal-soft); padding:2px 6px; border-radius:4px; }
   .pin-tag { color:var(--ochre); font:600 11px/1.2 var(--font-mono); background:var(--ochre-soft); padding:2px 6px; border-radius:4px; }
   .req-wall { color:var(--fg-bright); font-weight:600; }
-  .req-io { color:var(--muted); }
+  .wall-reading { display:inline-grid; grid-template-columns:clamp(72px, 9vw, 144px) 8ch; gap:10px; align-items:center; }
+  table.req-table td.req-io { color:var(--muted); white-space:normal; }
   .row-actions { display:inline-flex; gap:6px; justify-content:flex-end; }
   .row-actions button { padding:4px 9px; font-size:11px; }
   .row-actions button.is-compare { border-color:var(--accent-border); color:var(--accent-ink); background:var(--accent-soft); }
@@ -138,6 +139,12 @@
     padding:28px 20px; color:var(--muted); font-size:13px;
   }
   .empty-state h2 { font-size:14px; font-weight:600; color:var(--fg-bright); margin-bottom:6px; }
+  @media (min-width:721px) and (max-width:1024px) {
+    table.req-table :is(th, td) { padding-inline:7px; }
+    table.req-table td.col-req { min-width:170px; }
+    .wall-reading { display:grid; grid-template-columns:1fr; gap:3px; }
+    .wall-reading .ink-meter { grid-row:2; height:5px; }
+  }
   @media (max-width:960px) {
     .shell-bar { position:static; }
   }
@@ -159,12 +166,13 @@
     table.req-table td { border:0; padding:0; }
     table.req-table td.col-req { order:1; flex:1 1 65%; min-width:0; }
     table.req-table td.col-warn { order:2; margin-left:auto; }
-    table.req-table td.col-time { order:3; }
-    table.req-table td.col-wall { order:4; }
+    table.req-table td.col-wall { order:3; width:100%; }
+    .wall-reading { width:100%; grid-template-columns:1fr 8ch; }
+    table.req-table td.col-time { order:4; }
     table.req-table td.col-mem { order:5; color:var(--muted); }
-    table.req-table td.col-io { order:6; }
+    table.req-table td.col-io { order:6; text-align:left; }
     table.req-table td.col-act { order:7; width:100%; text-align:left; margin-top:4px; }
     .req-switcher { max-width:100%; width:100%; }
     .detail-title .script { font-size:18px; }
-    .detail-actions button, .pin-actions button { padding:8px 10px; }
+    .detail-actions button, .pin-actions button, .row-actions button { padding:9px 12px; }
   }

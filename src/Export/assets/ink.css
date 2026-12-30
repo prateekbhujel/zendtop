@@ -1,0 +1,43 @@
+  :root {
+    --ink-red:#fa304b;
+    --ink-grain:radial-gradient(circle, #16040857 .55px, transparent .91px) 0 0 / 3px 3px,
+                radial-gradient(circle, #16040835 .65px, transparent 1px) 1px 1px / 4px 5px;
+    --ink-hatch:repeating-linear-gradient(128deg, transparent 0 3px, var(--border-strong) 3px 4px);
+  }
+  [data-theme="light"] { --ink-red:#ff5064; }
+
+  /* Keep the irregular edges behind the type, clear of text and focus rings. */
+  .ink-mark, .brand-accent {
+    isolation:isolate; position:relative; display:inline-block; padding:0 .14em;
+    background:transparent; color:#11090d;
+  }
+  .ink-mark::before, .brand-accent::before, .nav-pill.is-active::after, .tab-btn.active::after {
+    content:""; position:absolute; pointer-events:none;
+    background:radial-gradient(circle, #30030924 .4px, transparent .9px) 0 0 / 5px 4px, var(--ink-red);
+    clip-path:polygon(0 5%, 9% 4%, 13% 6%, 17% 3%, 26% 6%, 31% 2%, 39% 4%, 40% 1%,
+                      57% 4%, 65% 2%, 78% 6%, 81% 3%, 86% 5%, 94% 2%, 100% 4%,
+                      99.7% 45%, 100% 97%, 96% 95%, 91% 98%, 73% 95%, 66% 99%, 63% 96%,
+                      55% 98%, 49% 94%, 39% 98%, 27% 96%, 23% 99%, 20% 96%, 10% 98%, 0 96%, .3% 58%);
+  }
+  .ink-mark::before, .brand-accent::before {
+    inset:0 -.04em; z-index:-1; transform:rotate(-.65deg);
+  }
+  .brand-accent { margin-left:.09em; }
+  .nav-pill.is-active, .tab-btn.active { position:relative; }
+  .nav-pill.is-active::after, .tab-btn.active::after {
+    left:0; right:0; bottom:0; height:4px;
+    transform:rotate(-.8deg);
+  }
+  .ink-meter {
+    display:block; height:11px;
+    background:var(--ink-hatch);
+  }
+  .ink-meter::before {
+    content:""; display:block; height:100%; width:var(--share);
+    background:linear-gradient(106deg, transparent 10%, #fa304bd9 32%, transparent 73%), var(--ink-grain), var(--ink-red);
+  }
+  @media (forced-colors:active) {
+    .ink-mark, .brand-accent { color:CanvasText; }
+    .nav-pill.is-active, .tab-btn.active { text-decoration:underline; }
+    .ink-meter::before { background:CanvasText; forced-color-adjust:none; }
+  }

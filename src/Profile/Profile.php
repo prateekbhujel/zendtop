@@ -126,6 +126,7 @@ class Profile
         public readonly array $lineSamples = [],
         public readonly array $sqlPlans = [],
         public readonly bool $partialSampleOnly = false,
+        public readonly bool $compileTracked = false,
     ) {}
 
     public function hasUntracedProcesses(): bool
@@ -327,6 +328,17 @@ class Profile
     public function durationNs(): int
     {
         return $this->processes > 1 ? $this->totalMetric('time') : $this->wallNs;
+    }
+
+    /** Compile frames can be dropped, and merged compile times can overlap. */
+    public function execNs(): ?int
+    {
+        if (!$this->compileTracked || $this->processes > 1 || $this->nodesDropped > 0
+            || $this->compileNs < 0 || $this->compileNs > $this->wallNs) {
+            return null;
+        }
+
+        return $this->wallNs - $this->compileNs;
     }
 
     /** Merge overlapping HTTP intervals within each process, just like durationNs(). */

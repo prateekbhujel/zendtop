@@ -4,7 +4,7 @@
 
 ## Agent quick reference (low-token workflow)
 
-`zendtop run --summary` (and piped non-TTY runs) prints a compact ~8-12 line summary with wall and thread CPU time, peak memory, counts, dropped-event warnings, `Internals:` mode, top findings (`[N+1 ]`, `[SUBQ]`, `[SCAN]`, `[SORT]`, `[LOOP]`, `[SEQ ]`, `[PIPE]`, `[MLTI]`, `[FAIL]`, `[TX  ]`, `[SESS]`, worker destructor attribution, and automatic read-only SQL `EXPLAIN` plans), top `[HOT ]` functions with exact `file:line`, and the saved `Profile:` path when `-o` is used. `zendtop diff --markdown` also reports changed SQL writes by verb/table (`INSERT`, `UPDATE`, `DELETE`), SQL plan issue changes, Redis batch shifts, worker destructor SQL changes, and changes in HTTP calls inside database transactions. Check for dropped events before comparing profiles.
+`zendtop run --summary` (and piped non-TTY runs) prints a compact ~8-12 line summary with wall, exec (wall minus compile), and thread CPU time, peak memory, counts, dropped-event warnings, `Internals:` mode, top findings (`[N+1 ]`, `[SUBQ]`, `[SCAN]`, `[SORT]`, `[DUP ]`, `[XDUP]`, `[LOOP]`, `[SEQ ]`, `[PIPE]`, `[MLTI]`, `[FAIL]`, `[TX  ]`, `[SESS]`, worker destructor attribution, and automatic read-only SQL `EXPLAIN` plans), top `[HOT ]` functions with exact `file:line`, and the saved `Profile:` path when `-o` is used. `zendtop diff --markdown` also reports exec vs compile time deltas, changed SQL writes by verb/table (`INSERT`, `UPDATE`, `DELETE`), SQL plan issue changes, Redis batch shifts, worker destructor SQL changes, and changes in HTTP calls inside database transactions. Check for dropped events before comparing profiles.
 
 | Task | Command to run |
 | :--- | :--- |

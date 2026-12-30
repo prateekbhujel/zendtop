@@ -27,6 +27,13 @@ class SummaryPrinter
         $parts = [
             'Wall: '.Format::ns($p->wallNs),
         ];
+        $exec = $p->execNs();
+        if (null !== $exec) {
+            $parts[] = 'Exec: '.Format::ns($exec);
+        }
+        if ($p->compileCount > 0) {
+            $parts[] = sprintf('Compile: %d (%s)', $p->compileCount, Format::ns($p->compileNs));
+        }
         if ($p->cpuNs > 0) {
             $parts[] = 'CPU: '.Format::ns($p->cpuNs);
         }
@@ -58,9 +65,6 @@ class SummaryPrinter
         }
         if ($p->gcRuns > 0) {
             $parts[] = sprintf('GC: %d (%s, %s collected)', $p->gcRuns, Format::ns($p->gcNs), Format::count($p->gcCollected));
-        }
-        if ($p->compileCount > 0) {
-            $parts[] = sprintf('Compile: %d (%s)', $p->compileCount, Format::ns($p->compileNs));
         }
         if ($p->sampleIntervalMs > 0) {
             $parts[] = sprintf(
@@ -145,6 +149,8 @@ class SummaryPrinter
                 1 === $overflowSql ? 'finding' : 'findings',
             ));
         }
+
+        self::printCrossCallsiteReads($p);
 
         $shownHttp = 0;
         $overflowHttp = 0;
@@ -329,6 +335,7 @@ class SummaryPrinter
             fwrite(\STDOUT, "  Note: sample-only processes do not trace SQL, HTTP, or Redis calls.\n");
         }
 
+        self::printCrossCallsiteReads($p);
         $sqlGroups = $p->sqlGroups();
         if ([] === $sqlGroups) {
             fwrite(\STDOUT, "  No SQL queries recorded.\n");
@@ -410,6 +417,20 @@ class SummaryPrinter
 
         if (null !== $savedPath && '' !== $savedPath) {
             fwrite(\STDOUT, "  Profile: {$savedPath}\n");
+        }
+    }
+
+    private static function printCrossCallsiteReads(Profile $p): void
+    {
+        foreach ($p->diagnostics() as $diag) {
+            if ('XDUP' === $diag->badge) {
+                fwrite(\STDOUT, sprintf(
+                    "  [XDUP] %s  %s  %s\n",
+                    $diag->summary,
+                    $diag->advice,
+                    Format::truncate($diag->sqlQuery ?? '', 72),
+                ));
+            }
         }
     }
 
@@ -530,6 +551,7 @@ class SummaryPrinter
             'app' => $p->app,
             'profile' => $savedPath,
             'wall_ns' => $p->wallNs,
+            'exec_ns' => $p->execNs(),
             'cpu_ns' => $p->cpuNs,
             'peak_mem_bytes' => $p->peakMemBytes,
             'peak_mem_mode' => $p->peakMemMode,
@@ -573,6 +595,8 @@ class SummaryPrinter
     {
         $b = $diff->before;
         $a = $diff->after;
+        $beforeExec = $b->execNs();
+        $afterExec = $a->execNs();
         $fnDiffs = [];
         foreach (\array_slice($diff->functions, 0, 25) as $fd) {
             $fnDiffs[] = [
@@ -594,6 +618,8 @@ class SummaryPrinter
                 'script' => $b->displayScript(),
                 'php_version' => $b->phpVersion,
                 'wall_ns' => $b->wallNs,
+                'exec_ns' => $beforeExec,
+                'compile_ns' => $b->compileTracked ? $b->compileNs : null,
                 'peak_mem_bytes' => $b->peakMemBytes,
                 'total_calls' => $b->totalCalls,
                 'total_sql' => $b->totalSql,
@@ -607,6 +633,8 @@ class SummaryPrinter
                 'script' => $a->displayScript(),
                 'php_version' => $a->phpVersion,
                 'wall_ns' => $a->wallNs,
+                'exec_ns' => $afterExec,
+                'compile_ns' => $a->compileTracked ? $a->compileNs : null,
                 'peak_mem_bytes' => $a->peakMemBytes,
                 'total_calls' => $a->totalCalls,
                 'total_sql' => $a->totalSql,
@@ -618,6 +646,8 @@ class SummaryPrinter
             ],
             'deltas' => [
                 'wall_ns' => $a->wallNs - $b->wallNs,
+                'exec_ns' => null !== $beforeExec && null !== $afterExec ? $afterExec - $beforeExec : null,
+                'compile_ns' => $b->compileTracked && $a->compileTracked ? $a->compileNs - $b->compileNs : null,
                 'peak_mem_bytes' => $a->peakMemBytes - $b->peakMemBytes,
                 'total_calls' => $a->totalCalls - $b->totalCalls,
                 'total_sql' => $a->totalSql - $b->totalSql,

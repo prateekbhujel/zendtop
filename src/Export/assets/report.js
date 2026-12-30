@@ -299,14 +299,14 @@ window.ZendTopReport = (function () {
       const phpNs = Math.max(0, (m.durationNs ?? m.wallNs ?? 0) - sub);
       const denom = Math.max(1, phpNs + sub);
       const segs = [
-        { key:'PHP', ns:phpNs, color:'var(--copper)' },
+        { key:'PHP', ns:phpNs, color:'var(--ink-red)' },
         { key:`SQL (${m.sql ?? 0})`, ns:sqlNs, color:'var(--teal)' },
         { key:`HTTP (${m.http ?? 0})`, ns:httpWall, color:'var(--http)' },
         { key:`Redis (${m.redis ?? 0})`, ns:redisNs, color:'var(--ember)' },
         { key:`GC (${m.gcRuns ?? 0})`, ns:gcNs, color:'var(--plum)' },
         { key:`Compile (${m.compileCount ?? 0})`, ns:compileNs, color:'var(--ochre)' },
       ].filter(s => s.ns > 0);
-      const bar = segs.map(s => `<div style="width:${(s.ns/denom*100).toFixed(2)}%;background:${s.color}" title="${esc(s.key)}: ${fmtNs(s.ns)}"></div>`).join('');
+      const bar = segs.map(s => `<div style="width:${(s.ns/denom*100).toFixed(2)}%;background-color:${s.color}" title="${esc(s.key)}: ${fmtNs(s.ns)}"></div>`).join('');
       const legend = segs.map(s => `<span><i class="dot" style="background:${s.color}"></i>${esc(s.key)} <b>${fmtNs(s.ns)}</b><span class="share"> (${(s.ns/denom*100).toFixed(1)}%)</span></span>`).join('');
       anatomyEl.innerHTML = `<div class="anatomy-bar">${bar}</div><div class="anatomy-legend">${legend}</div>`;
     }
@@ -582,7 +582,7 @@ window.ZendTopReport = (function () {
         return `<details><summary class="wf-row" title="${esc(ev.label)}">`
           + `<span class="flag ${cls}">${ev.kind.toUpperCase()}</span>`
           + `<span class="wf-loc">${esc(ev.loc)}</span>`
-          + `<div class="wf-track"><div class="wf-bar" style="left:${left.toFixed(2)}%;width:${width.toFixed(2)}%;background:${color}"></div></div>`
+          + `<div class="wf-track"><div class="wf-bar" style="left:${left.toFixed(2)}%;width:${width.toFixed(2)}%;background-color:${color}"></div></div>`
           + `<span class="wf-dur">${fmtNs(ev.ns)}</span></summary>`
           + `<div class="wf-label"><span>+${fmtNs(ev.startNs)} &middot; ${esc(ev.label)}</span>${jumpBtn}</div></details>`;
       }).join('');
@@ -613,12 +613,21 @@ window.ZendTopReport = (function () {
       }
       const deltaPct = (b, a) => b === 0 ? (a === 0 ? '0.0%' : 'new') : ((a - b) / Math.abs(b) * 100).toFixed(1) + '%';
       const deltaCls = diffVal => diffVal < 0 ? ' delta-good' : (diffVal > 0 ? ' delta-bad' : '');
-      const rows = [
-        ['Wall time', fmtNs(d.beforeWallNs), fmtNs(d.afterWallNs), deltaPct(d.beforeWallNs, d.afterWallNs), d.afterWallNs - d.beforeWallNs],
+      const rows = [];
+      for (const [label, before, after] of [
+        ['Wall time', d.beforeWallNs, d.afterWallNs],
+        ['Exec time', d.beforeExecNs, d.afterExecNs],
+        ['Compile time', d.beforeCompileNs, d.afterCompileNs],
+      ]) {
+        if (before != null && after != null) {
+          rows.push([label, fmtNs(before), fmtNs(after), deltaPct(before, after), after - before]);
+        }
+      }
+      rows.push(
         ['Peak RAM', fmtB(d.beforePeakMem), fmtB(d.afterPeakMem), deltaPct(d.beforePeakMem, d.afterPeakMem), d.afterPeakMem - d.beforePeakMem],
         ['SQL queries', `${d.beforeSql} (${fmtNs(d.beforeSqlNs)})`, `${d.afterSql} (${fmtNs(d.afterSqlNs)})`, `${d.afterSql - d.beforeSql >= 0 ? '+' : ''}${d.afterSql - d.beforeSql}`, d.afterSql - d.beforeSql],
         ['SQL N+1', String(d.beforeN1), String(d.afterN1), `${d.afterN1 - d.beforeN1 >= 0 ? '+' : ''}${d.afterN1 - d.beforeN1}`, d.afterN1 - d.beforeN1],
-      ];
+      );
       if ((d.beforeSqlPlanIssues || 0) > 0 || (d.afterSqlPlanIssues || 0) > 0) {
         const bp = d.beforeSqlPlanIssues || 0;
         const ap = d.afterSqlPlanIssues || 0;

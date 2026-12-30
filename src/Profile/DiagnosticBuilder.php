@@ -201,6 +201,10 @@ class DiagnosticBuilder
             }
         }
 
+        foreach (self::crossCallsiteReads($profile) as $read) {
+            $out[] = $read;
+        }
+
         // 2. Outgoing HTTP calls inside an open DB transaction
         $txHttp = $profile->transactionHttpEvents();
         if ([] !== $txHttp) {
@@ -725,6 +729,81 @@ class DiagnosticBuilder
         }
 
         return null;
+    }
+
+    /**
+     * Compare exact reads separately from the normalized per-callsite groups used for N+1 checks.
+     *
+     * @return list<Diagnostic>
+     */
+    private static function crossCallsiteReads(Profile $profile): array
+    {
+        if ($profile->sqlRedacted || \count($profile->sqlGroups()) < 2) {
+            return [];
+        }
+
+        // Keep only the first event per statement until a second location appears.
+        $first = $counts = $sites = [];
+        foreach ($profile->sqlEvents as $event) {
+            if (null === $event->process || '' === $event->file || $event->line <= 0) {
+                continue;
+            }
+            $key = $event->process."\0".$event->driver."\0".($event->async ? '1' : '0').hash('xxh128', $event->sql, true);
+            if (3 === \count($sites) && !isset($sites[$key])) {
+                continue;
+            }
+            if (!isset($first[$key])) {
+                $first[$key] = $event;
+                continue;
+            }
+            $initial = $first[$key];
+            if (false === $initial || $initial->sql !== $event->sql) {
+                continue;
+            }
+            $counts[$key] = ($counts[$key] ?? 1) + 1;
+            if ($initial->file === $event->file && $initial->line === $event->line) {
+                continue;
+            }
+            if (!isset($sites[$key]) && (str_ends_with($event->sql, '[truncated]')
+                || QueryNormalizer::hasPlaceholders($event->sql)
+                || !self::isPureCacheableSelect($event->sql, $event->driver))) {
+                $first[$key] = false;
+                continue;
+            }
+            $sites[$key][$event->file.':'.$event->line] = $event;
+        }
+
+        $out = [];
+        foreach ($sites as $key => $others) {
+            $event = $first[$key];
+            $locations = [];
+            foreach ([$event, ...\array_slice($others, 0, 2)] as $site) {
+                $file = basename(str_replace('\\', '/', $site->file));
+                $locations[] = Format::truncateLocation($file.':'.$site->line, 32);
+            }
+            $count = 1 + \count($others);
+            if ($count > 3) {
+                $locations[] = '+'.($count - 3).' more';
+            }
+            $node = $profile->resolveEventNode($event->nodeId, $event->caller);
+            $out[] = new Diagnostic(
+                kind: Diagnostic::KIND_SQL_DUP,
+                badge: 'XDUP',
+                title: 'Repeated SQL read',
+                impact: $counts[$key].'x',
+                summary: sprintf('%dx across %d callsites', $counts[$key], $count),
+                advice: implode(', ', $locations),
+                file: $event->file,
+                line: $event->line,
+                metrics: ['Executions' => (string) $counts[$key], 'Callsites' => (string) $count],
+                callPath: $profile->callPathForNode($node),
+                sqlQuery: QueryNormalizer::normalize($event->sql, $event->driver),
+                funcId: $node?->funcId,
+                nodeId: $node?->id,
+            );
+        }
+
+        return $out;
     }
 
     /**

@@ -227,6 +227,10 @@ class HtmlFlamegraphExporter
                 'tracingNote' => $diff->tracingNote,
                 'beforeWallNs' => $b->wallNs,
                 'afterWallNs' => $a->wallNs,
+                'beforeExecNs' => $b->execNs(),
+                'afterExecNs' => $a->execNs(),
+                'beforeCompileNs' => $b->compileTracked ? $b->compileNs : null,
+                'afterCompileNs' => $a->compileTracked ? $a->compileNs : null,
                 'beforePeakMem' => $b->peakMemBytes,
                 'afterPeakMem' => $a->peakMemBytes,
                 'beforeSql' => $b->totalSql,
@@ -501,7 +505,7 @@ class HtmlFlamegraphExporter
      */
     public static function sharedCss(): string
     {
-        return self::loadAsset('report.css');
+        return self::loadAsset('report.css')."\n".self::loadAsset('ink.css');
     }
 
     /**

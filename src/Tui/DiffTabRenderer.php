@@ -54,12 +54,21 @@ class DiffTabRenderer
             $used += $len;
         }
 
-        $lines = [
-            Ansi::fitAnsi($strip, $cols, Theme::BG),
-            null === $diff->tracingNote
-                ? UiBox::rule($cols)
-                : Ansi::fitAnsi(Ansi::style(Theme::AMBER, Theme::BG).$diff->tracingNote, $cols, Theme::BG),
-        ];
+        $lines = [Ansi::fitAnsi($strip, $cols, Theme::BG)];
+        if ($b->compileTracked || $a->compileTracked) {
+            $beforeExec = $b->execNs();
+            $afterExec = $a->execNs();
+            $timing = Ansi::style(Theme::MUTED).'Exec '.Ansi::style(Theme::TEXT_BRIGHT)
+                .(null === $beforeExec ? 'n/a' : Format::ns($beforeExec)).' → '.(null === $afterExec ? 'n/a' : Format::ns($afterExec))
+                .$sep.Ansi::style(Theme::MUTED).'Compile '.Ansi::style(Theme::TEXT)
+                .($b->compileTracked ? Format::ns($b->compileNs) : 'n/a').' → '.($a->compileTracked ? Format::ns($a->compileNs) : 'n/a');
+            $lines[] = Ansi::fitAnsi($timing, $cols);
+        } elseif (null === $diff->tracingNote) {
+            $lines[] = UiBox::rule($cols);
+        }
+        if (null !== $diff->tracingNote) {
+            $lines[] = Ansi::fitAnsi(Ansi::style(Theme::AMBER, Theme::BG).$diff->tracingNote, $cols, Theme::BG);
+        }
 
         // Compact comparison bars
         $lines[] = UiBox::sectionHeader(
