@@ -635,4 +635,132 @@ PHP);
         $this->assertCount(1, $parsed['offenders']);
         $this->assertStringContainsString('Plan: Seq Scan on orders o', $parsed['offenders'][0]);
     }
+
+    public function testExcludeFileAndOnlyUnderFilterHarnessEventsAcrossChecksAndConfig(): void
+    {
+        $plans = [
+            ['driver' => 'sqlite', 'steps' => [['detail' => 'SEARCH orders USING INTEGER PRIMARY KEY (rowid=?)']]],
+            ['driver' => 'sqlite', 'steps' => [['detail' => 'SCAN users']]],
+        ];
+
+        $harnessFile = '/proj/scripts/hit_route.php';
+        $controllerFile = '/proj/app/Http/Controllers/OrderController.php';
+        $vendorAppFile = '/proj/vendor/pkg/app/Helper.php';
+
+        $sql = [
+            // Setup queries from harness: full scan + unplanned read + N+1 loop.
+            ['driver' => 'sqlite', 'sql' => 'SELECT * FROM users WHERE email = \'a@b.test\'', 'plan' => 1, 'file' => $harnessFile, 'line' => 36, 'caller' => '{main:hit_route.php}'],
+            ['driver' => 'sqlite', 'sql' => 'SELECT * FROM sessions WHERE token = \'abc\'', 'file' => $harnessFile, 'line' => 37, 'caller' => '{main:hit_route.php}'],
+        ];
+        for ($i = 1; $i <= 5; $i++) {
+            $sql[] = ['driver' => 'sqlite', 'sql' => "SELECT * FROM seed_items WHERE id = {$i}", 'plan' => 0, 'file' => $harnessFile, 'line' => 40, 'caller' => '{main:hit_route.php}'];
+        }
+        // Real route queries: 2 clean indexed reads.
+        $sql[] = ['driver' => 'sqlite', 'sql' => 'SELECT * FROM orders WHERE id = 1', 'plan' => 0, 'file' => $controllerFile, 'line' => 24, 'caller' => 'OrderController::index'];
+        $sql[] = ['driver' => 'sqlite', 'sql' => 'SELECT * FROM orders WHERE id = 2', 'plan' => 0, 'file' => $controllerFile, 'line' => 25, 'caller' => 'OrderController::index'];
+        // Vendor path containing "/app/" must NOT be included by relative --only-under=app.
+        $sql[] = ['driver' => 'sqlite', 'sql' => 'SELECT * FROM users WHERE name = \'v\'', 'plan' => 1, 'file' => $vendorAppFile, 'line' => 10, 'caller' => 'Pkg::boot'];
+
+        $http = [
+            ['url' => 'https://auth.internal/login', 'ns' => 5_000_000, 'file' => $harnessFile, 'line' => 38, 'caller' => '{main:hit_route.php}'],
+            ['url' => 'https://auth.internal/login', 'ns' => 5_000_000, 'file' => $harnessFile, 'line' => 38, 'caller' => '{main:hit_route.php}'],
+            ['url' => 'https://auth.internal/login', 'ns' => 5_000_000, 'file' => $harnessFile, 'line' => 38, 'caller' => '{main:hit_route.php}'],
+            ['url' => 'https://api.stripe.com/v1/charges', 'ns' => 5_000_000, 'file' => $controllerFile, 'line' => 30, 'caller' => 'OrderController::index'],
+        ];
+
+        $pr = $this->capture('harness_pr', $sql, $http, plans: $plans);
+
+        // Without filters: fails budgets, N+1, HTTP loops, and full scans.
+        [$rawRc] = self::runShell([
+            PHP_BINARY, self::binPath(), 'check', $pr,
+            '--no-n1', '--no-full-scans', '--no-http-loops', '--max-sql=2', '--max-http=1',
+        ]);
+        $this->assertSame(1, $rawRc);
+
+        // Excluding harness + vendor passes all checks cleanly and records filter note.
+        [$exRc, $exOut] = self::runShell([
+            PHP_BINARY, self::binPath(), 'check', $pr,
+            '--no-n1', '--no-full-scans', '--no-http-loops', '--max-sql=2', '--max-http=1',
+            '--exclude-file=hit_route.php',
+            '--exclude-file=**/vendor/**',
+        ]);
+        $this->assertSame(0, $exRc, $exOut);
+        $this->assertStringContainsString('zendtop check [PASS]', $exOut);
+        $this->assertStringContainsString('File filter excluded 8 SQL and 3 HTTP events on target profile.', $exOut);
+
+        // --only-under=app keeps only controller events and excludes both harness and vendor/pkg/app.
+        [$onlyRc, $onlyOut] = self::runShell([
+            PHP_BINARY, self::binPath(), 'check', $pr,
+            '--no-n1', '--no-full-scans', '--no-http-loops', '--max-sql=2', '--max-http=1',
+            '--only-under=app',
+        ]);
+        $this->assertSame(0, $onlyRc, $onlyOut);
+        $this->assertStringContainsString('zendtop check [PASS]', $onlyOut);
+
+        // Baseline delta applies the same filter to both profiles.
+        $base = $this->capture('harness_base', [
+            ['driver' => 'sqlite', 'sql' => 'SELECT * FROM orders WHERE id = 1', 'plan' => 0, 'file' => $controllerFile, 'line' => 24, 'caller' => 'OrderController::index'],
+            ['driver' => 'sqlite', 'sql' => 'SELECT * FROM orders WHERE id = 2', 'plan' => 0, 'file' => $controllerFile, 'line' => 25, 'caller' => 'OrderController::index'],
+        ], [
+            ['url' => 'https://api.stripe.com/v1/charges', 'ns' => 5_000_000, 'file' => $controllerFile, 'line' => 30, 'caller' => 'OrderController::index'],
+        ], plans: $plans);
+
+        [$deltaRc, $deltaOut] = self::runShell([
+            PHP_BINARY, self::binPath(), 'check', $base, $pr,
+            '--no-new-n1', '--no-new-http-loops', '--max-sql-delta=0', '--max-http-delta=0',
+            '--only-under=app',
+        ]);
+        $this->assertSame(0, $deltaRc, $deltaOut);
+
+        // Fail closed when SQL events were dropped even with a file filter active.
+        $dropped = $this->capture('harness_dropped', [
+            ['driver' => 'sqlite', 'sql' => 'SELECT * FROM orders WHERE id = 1', 'plan' => 0, 'file' => $controllerFile, 'line' => 24],
+        ], [], ['total_sql' => 1, 'sql_dropped' => 2], $plans);
+        [$dropRc, $dropOut] = self::runShell([
+            PHP_BINARY, self::binPath(), 'check', $dropped, '--max-sql=5', '--only-under=app',
+        ]);
+        $this->assertSame(1, $dropRc, $dropOut);
+        $this->assertStringContainsString('incomplete', $dropOut);
+
+        // zendtop.json supports exclude_files and only_under, and CLI filter works with zendtop.json budgets.
+        $cfgDir = $this->tmpDir().'/filter-cfg';
+        mkdir($cfgDir, 0777, true);
+        file_put_contents($cfgDir.'/zendtop.json', json_encode([
+            'check' => [
+                'no_n1' => true,
+                'no_full_scans' => true,
+                'max_sql' => 2,
+                'exclude_files' => ['scripts/hit_*.php', '**/vendor/**'],
+            ],
+        ], \JSON_THROW_ON_ERROR));
+
+        [$cfgRc, $cfgOut] = self::runShell([PHP_BINARY, self::binPath(), 'check', $pr], cwd: $cfgDir);
+        $this->assertSame(0, $cfgRc, $cfgOut);
+
+        // Local directory --only-under resolves real paths and excludes local vendor/pkg/app.
+        $localProj = $this->tmpDir().'/local-proj';
+        mkdir($localProj.'/app/Http', 0777, true);
+        mkdir($localProj.'/vendor/pkg/app', 0777, true);
+        file_put_contents($localProj.'/app/Http/Ctrl.php', '<?php');
+        file_put_contents($localProj.'/vendor/pkg/app/Helper.php', '<?php');
+        $this->assertTrue(ProfileChecker::matchesFileFilter($localProj.'/app/Http/Ctrl.php', [], ['app'], $localProj));
+        $this->assertFalse(ProfileChecker::matchesFileFilter($localProj.'/vendor/pkg/app/Helper.php', [], ['app'], $localProj));
+        $this->assertFalse(ProfileChecker::matchesFileFilter('', [], ['app'], $localProj));
+        $this->assertTrue(ProfileChecker::matchesFileFilter('/proj/app/Order.php', ['hit_route.php'], [], $localProj));
+        $this->assertFalse(ProfileChecker::matchesFileFilter('/proj/scripts/hit_route.php', ['*hit_*'], [], $localProj));
+
+        // Invalid empty filter flag exits 2.
+        [$badRc] = self::runShell([PHP_BINARY, self::binPath(), 'check', $pr, '--max-sql=5', '--exclude-file=']);
+        $this->assertSame(2, $badRc);
+
+        // Filter-only zendtop.json without any budget rule exits 2.
+        $badCfgDir = $this->tmpDir().'/filter-only-cfg';
+        mkdir($badCfgDir, 0777, true);
+        file_put_contents($badCfgDir.'/zendtop.json', json_encode([
+            'check' => ['only_under' => 'app'],
+        ], \JSON_THROW_ON_ERROR));
+        [$badCfgRc, , $badCfgErr] = self::runShell([PHP_BINARY, self::binPath(), 'check', $pr], cwd: $badCfgDir);
+        $this->assertSame(2, $badCfgRc);
+        $this->assertStringContainsString('at least one budget rule', $badCfgErr);
+    }
 }

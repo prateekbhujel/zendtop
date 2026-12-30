@@ -7,6 +7,7 @@ namespace ZendTop\Profile;
 use ZendTop\Export\MarkdownDiffExporter;
 use ZendTop\Format;
 use ZendTop\Sql\QueryNormalizer;
+use ZendTop\Sql\UrlNormalizer;
 
 final class ProfileChecker
 {
@@ -27,6 +28,9 @@ final class ProfileChecker
      *     max_http_delta?: array{kind: 'abs', value: int}|array{kind: 'pct', value: float},
      *     max_mem_delta?: array{kind: 'abs', value: int}|array{kind: 'pct', value: float},
      *     max_wall_delta?: array{kind: 'abs', value: int}|array{kind: 'pct', value: float},
+     *     exclude_files?: list<string>,
+     *     only_under?: list<string>,
+     *     filter_cwd?: string,
      *     verbose?: bool,
      * } $rules
      *
@@ -42,6 +46,15 @@ final class ProfileChecker
         $checks = [];
         $offenders = [];
         $notes = [];
+        $excludeFiles = array_values(array_filter($rules['exclude_files'] ?? [], static fn (string $v): bool => '' !== trim($v)));
+        $onlyUnder = array_values(array_filter($rules['only_under'] ?? [], static fn (string $v): bool => '' !== trim($v)));
+        $hasFileFilter = [] !== $excludeFiles || [] !== $onlyUnder;
+        $filterCwd = isset($rules['filter_cwd']) && '' !== $rules['filter_cwd'] ? $rules['filter_cwd'] : (getcwd() ?: null);
+
+        $filteredSql = [];
+        $filteredHttp = [];
+        $filteredSqlGroups = [];
+        $filteredHttpGroups = [];
 
         foreach (['target' => $target, 'baseline' => $baseline] as $side => $profile) {
             if (null === $profile) {
@@ -49,6 +62,43 @@ final class ProfileChecker
             }
             if ($profile->wallNs <= 0 && $profile->peakMemBytes <= 0 && !$profile->nodes && !$profile->sqlEvents && !$profile->httpEvents && !$profile->redisEvents) {
                 throw new \RuntimeException(sprintf('Empty %s profile "%s".', $side, $profile->sourcePath));
+            }
+            if ($hasFileFilter) {
+                $keptSql = array_values(array_filter(
+                    $profile->sqlEvents,
+                    static fn (SqlEvent $ev): bool => self::matchesFileFilter($ev->file, $excludeFiles, $onlyUnder, $filterCwd),
+                ));
+                $keptHttp = array_values(array_filter(
+                    $profile->httpEvents,
+                    static fn (HttpEvent $ev): bool => self::matchesFileFilter($ev->file, $excludeFiles, $onlyUnder, $filterCwd),
+                ));
+                $filteredSql[$side] = $keptSql;
+                $filteredHttp[$side] = $keptHttp;
+                $filteredSqlGroups[$side] = QueryNormalizer::analyze($keptSql, sqlPlans: $profile->sqlPlans);
+                $filteredHttpGroups[$side] = UrlNormalizer::analyze($keptHttp);
+
+                $droppedSqlByFilter = \count($profile->sqlEvents) - \count($keptSql);
+                $droppedHttpByFilter = \count($profile->httpEvents) - \count($keptHttp);
+                if ($droppedSqlByFilter > 0 || $droppedHttpByFilter > 0) {
+                    $excludedParts = [];
+                    if ($droppedSqlByFilter > 0) {
+                        $excludedParts[] = sprintf('%d SQL', $droppedSqlByFilter);
+                    }
+                    if ($droppedHttpByFilter > 0) {
+                        $excludedParts[] = sprintf('%d HTTP', $droppedHttpByFilter);
+                    }
+                    $notes[] = sprintf(
+                        'File filter excluded %s %s on %s profile.',
+                        implode(' and ', $excludedParts),
+                        1 === ($droppedSqlByFilter + $droppedHttpByFilter) ? 'event' : 'events',
+                        $side,
+                    );
+                }
+            } else {
+                $filteredSql[$side] = $profile->sqlEvents;
+                $filteredHttp[$side] = $profile->httpEvents;
+                $filteredSqlGroups[$side] = $profile->sqlGroups();
+                $filteredHttpGroups[$side] = $profile->httpGroups();
             }
             if ($profile->sqlDropped || $profile->httpDropped || $profile->redisDropped || $profile->nodesDropped) {
                 $redisPart = $profile->redisDropped ? sprintf(', %d Redis', $profile->redisDropped) : '';
@@ -94,13 +144,14 @@ final class ProfileChecker
 
             $sql = 'no_n1' === $absolute;
             $name = $sql ? 'SQL N+1' : 'HTTP loops';
-            $groups = self::loops($target, $sql);
+            $groups = self::loopsFromGroups($sql ? $filteredSqlGroups['target'] : $filteredHttpGroups['target'], $sql);
             $partial = self::incomplete($target, $sql);
             if (!empty($rules[$absolute])) {
                 $checks[] = self::loopCheck($name, \count($groups), $partial);
             }
             if ($compare) {
-                $new = self::newLoops($groups, self::loops($baseline, $sql));
+                $baseGroups = self::loopsFromGroups($sql ? $filteredSqlGroups['baseline'] : $filteredHttpGroups['baseline'], $sql);
+                $new = self::newLoops($groups, $baseGroups);
                 $checks[] = self::loopCheck($name.' delta', \count($new), $partial || self::incomplete($baseline, $sql), true);
                 if (empty($rules[$absolute])) {
                     $groups = $new;
@@ -126,12 +177,14 @@ final class ProfileChecker
 
         // A dropped node or sample-only mode skips driver hooks, even if no event drops were counted.
         $missingIo = $target->nodesDropped > 0 || $target->hasUntracedProcesses();
-        $targetSql = $target->totalSql + $target->sqlDropped;
-        $targetHttp = $target->totalHttp + $target->httpDropped;
+        $missingSql = $missingIo || ($hasFileFilter && ($target->sqlDropped > 0 || $target->totalSql !== \count($target->sqlEvents)));
+        $missingHttp = $missingIo || ($hasFileFilter && ($target->httpDropped > 0 || $target->totalHttp !== \count($target->httpEvents)));
+        $targetSql = $hasFileFilter ? \count($filteredSql['target']) : ($target->totalSql + $target->sqlDropped);
+        $targetHttp = $hasFileFilter ? \count($filteredHttp['target']) : ($target->totalHttp + $target->httpDropped);
 
         if (!empty($rules['no_full_scans'])) {
-            $missingRead = self::findMissingReadPlan($target);
-            $truncatedPlan = self::findTruncatedPlan($target);
+            $missingRead = self::findMissingReadPlan($filteredSql['target'], $target->sqlPlans);
+            $truncatedPlan = self::findTruncatedPlan($filteredSql['target'], $target->sqlPlans);
             $scanPartial = $missingIo || $target->sqlDropped > 0
                 || $target->totalSql !== \count($target->sqlEvents)
                 || null !== $missingRead
@@ -150,7 +203,7 @@ final class ProfileChecker
                 );
             }
             $scanGroups = [];
-            foreach ($target->sqlGroups() as $g) {
+            foreach ($filteredSqlGroups['target'] as $g) {
                 if ($g->hasActionablePlan() && null !== $g->plan && ($g->plan->hasFullScan() || $g->plan->hasSubqueryProblem())) {
                     $scanGroups[] = $g;
                 }
@@ -182,8 +235,8 @@ final class ProfileChecker
             $ok = $targetSql <= $rules['max_sql'];
             $checks[] = [
                 'name' => 'SQL queries',
-                'passed' => !$missingIo && $ok,
-                'actual' => $missingIo ? 'incomplete' : Format::count($targetSql),
+                'passed' => !$missingSql && $ok,
+                'actual' => $missingSql ? 'incomplete' : Format::count($targetSql),
                 'limit' => '<= '.Format::count($rules['max_sql']),
             ];
         }
@@ -192,8 +245,8 @@ final class ProfileChecker
             $ok = $targetHttp <= $rules['max_http'];
             $checks[] = [
                 'name' => 'HTTP calls',
-                'passed' => !$missingIo && $ok,
-                'actual' => $missingIo ? 'incomplete' : Format::count($targetHttp),
+                'passed' => !$missingHttp && $ok,
+                'actual' => $missingHttp ? 'incomplete' : Format::count($targetHttp),
                 'limit' => '<= '.Format::count($rules['max_http']),
             ];
         }
@@ -232,8 +285,11 @@ final class ProfileChecker
         }
 
         if (null !== $baseline) {
-            $baseSql = $baseline->totalSql + $baseline->sqlDropped;
-            $baseHttp = $baseline->totalHttp + $baseline->httpDropped;
+            $baseMissingIo = $baseline->nodesDropped > 0 || $baseline->hasUntracedProcesses();
+            $baseMissingSql = $baseMissingIo || ($hasFileFilter && ($baseline->sqlDropped > 0 || $baseline->totalSql !== \count($baseline->sqlEvents)));
+            $baseMissingHttp = $baseMissingIo || ($hasFileFilter && ($baseline->httpDropped > 0 || $baseline->totalHttp !== \count($baseline->httpEvents)));
+            $baseSql = $hasFileFilter ? \count($filteredSql['baseline']) : ($baseline->totalSql + $baseline->sqlDropped);
+            $baseHttp = $hasFileFilter ? \count($filteredHttp['baseline']) : ($baseline->totalHttp + $baseline->httpDropped);
 
             if (isset($rules['max_sql_delta'])) {
                 $checks[] = self::evalDelta(
@@ -243,7 +299,7 @@ final class ProfileChecker
                     $rules['max_sql_delta'],
                     static fn (int $v): string => Format::count($v),
                     static fn (int $d): string => ($d > 0 ? '+' : '').Format::count($d),
-                    $missingIo || $baseline->nodesDropped > 0 || $baseline->hasUntracedProcesses(),
+                    $missingSql || $baseMissingSql,
                 );
             }
 
@@ -255,7 +311,7 @@ final class ProfileChecker
                     $rules['max_http_delta'],
                     static fn (int $v): string => Format::count($v),
                     static fn (int $d): string => ($d > 0 ? '+' : '').Format::count($d),
-                    $missingIo || $baseline->nodesDropped > 0 || $baseline->hasUntracedProcesses(),
+                    $missingHttp || $baseMissingHttp,
                 );
             }
 
@@ -523,15 +579,17 @@ final class ProfileChecker
     }
 
     /**
+     * @param list<SqlEvent>              $events
+     * @param array<int, \ZendTop\Sql\SqlPlan> $sqlPlans
      * @return array{count: int, first: SqlEvent}|null
      */
-    private static function findMissingReadPlan(Profile $profile): ?array
+    private static function findMissingReadPlan(array $events, array $sqlPlans): ?array
     {
         // One group can mix indexed lookups with reads that reached the plan cap.
         $count = 0;
         $first = null;
-        foreach ($profile->sqlEvents as $event) {
-            if (null !== $event->planId && isset($profile->sqlPlans[$event->planId])) {
+        foreach ($events as $event) {
+            if (null !== $event->planId && isset($sqlPlans[$event->planId])) {
                 continue;
             }
             $sql = QueryNormalizer::normalize($event->sql, $event->driver);
@@ -545,17 +603,19 @@ final class ProfileChecker
     }
 
     /**
+     * @param list<SqlEvent>              $events
+     * @param array<int, \ZendTop\Sql\SqlPlan> $sqlPlans
      * @return array{count: int, first: SqlEvent}|null
      */
-    private static function findTruncatedPlan(Profile $profile): ?array
+    private static function findTruncatedPlan(array $events, array $sqlPlans): ?array
     {
         $count = 0;
         $first = null;
-        foreach ($profile->sqlEvents as $event) {
+        foreach ($events as $event) {
             if (null === $event->planId) {
                 continue;
             }
-            $plan = $profile->sqlPlans[$event->planId] ?? null;
+            $plan = $sqlPlans[$event->planId] ?? null;
             if (null !== $plan && $plan->truncated) {
                 $count++;
                 $first ??= $event;
@@ -652,12 +712,250 @@ final class ProfileChecker
         ];
     }
 
-    /** @return array<int, SqlGroup|HttpGroup> */
-    private static function loops(Profile $profile, bool $sql): array
+    /**
+     * @param list<SqlGroup|HttpGroup> $groups
+     * @return array<int, SqlGroup|HttpGroup>
+     */
+    private static function loopsFromGroups(array $groups, bool $sql): array
     {
         return $sql
-            ? array_filter($profile->sqlGroups(), static fn (SqlGroup $g) => SqlGroup::SEVERITY_N_PLUS_ONE === $g->severity && !$g->identicalRaw)
-            : array_filter($profile->httpGroups(), static fn (HttpGroup $g) => HttpGroup::SEVERITY_N_PLUS_ONE === $g->severity);
+            ? array_filter($groups, static fn (SqlGroup|HttpGroup $g) => $g instanceof SqlGroup && SqlGroup::SEVERITY_N_PLUS_ONE === $g->severity && !$g->identicalRaw)
+            : array_filter($groups, static fn (SqlGroup|HttpGroup $g) => $g instanceof HttpGroup && HttpGroup::SEVERITY_N_PLUS_ONE === $g->severity);
+    }
+
+    /**
+     * Returns whether an event's source file passes optional only-under and exclude-file filters.
+     *
+     * @param list<string> $excludeFiles
+     * @param list<string> $onlyUnder
+     */
+    public static function matchesFileFilter(string $eventFile, array $excludeFiles, array $onlyUnder, ?string $cwd = null): bool
+    {
+        $normFile = self::normalizePath($eventFile);
+        $realFile = '' !== $eventFile ? @realpath($eventFile) : false;
+        $fileCandidates = '' !== $normFile ? [$normFile] : [];
+        if (\is_string($realFile) && '' !== $realFile) {
+            $normReal = self::normalizePath($realFile);
+            if (!\in_array($normReal, $fileCandidates, true)) {
+                $fileCandidates[] = $normReal;
+            }
+        }
+
+        $baseCwd = null !== $cwd && '' !== $cwd ? self::normalizePath($cwd) : null;
+        $realCwd = null !== $cwd && '' !== $cwd ? @realpath($cwd) : false;
+        $cwdCandidates = null !== $baseCwd ? [rtrim($baseCwd, '/')] : [];
+        if (\is_string($realCwd) && '' !== $realCwd) {
+            $normRealCwd = rtrim(self::normalizePath($realCwd), '/');
+            if (!\in_array($normRealCwd, $cwdCandidates, true)) {
+                $cwdCandidates[] = $normRealCwd;
+            }
+        }
+
+        $ci = 'Windows' === \PHP_OS_FAMILY;
+        $startsWith = static fn (string $haystack, string $prefix): bool => $ci
+            ? str_starts_with(strtolower($haystack), strtolower($prefix))
+            : str_starts_with($haystack, $prefix);
+        $endsWith = static fn (string $haystack, string $suffix): bool => $ci
+            ? str_ends_with(strtolower($haystack), strtolower($suffix))
+            : str_ends_with($haystack, $suffix);
+        $equals = static fn (string $a, string $b): bool => $ci ? 0 === strcasecmp($a, $b) : $a === $b;
+
+        if ([] !== $onlyUnder) {
+            if ([] === $fileCandidates) {
+                return false;
+            }
+            $matchedDir = false;
+            foreach ($onlyUnder as $rawDir) {
+                $dir = rtrim(self::normalizePath(trim($rawDir)), '/');
+                if ('' === $dir) {
+                    continue;
+                }
+                $isAbs = self::isAbsolutePath($dir);
+                if ($isAbs) {
+                    $prefixes = [$dir.'/'];
+                    $realDir = @realpath($rawDir);
+                    if (\is_string($realDir) && '' !== $realDir) {
+                        $prefixes[] = rtrim(self::normalizePath($realDir), '/').'/';
+                    }
+                    foreach ($fileCandidates as $cand) {
+                        foreach ($prefixes as $prefix) {
+                            if ($startsWith($cand, $prefix)) {
+                                $matchedDir = true;
+                                break 3;
+                            }
+                        }
+                    }
+                    continue;
+                }
+
+                $rel = ltrim(preg_replace('#^(?:\./)+#', '', $dir) ?? $dir, '/');
+                if ('' === $rel) {
+                    continue;
+                }
+                $localAbs = null !== $baseCwd ? rtrim($baseCwd, '/').'/'.$rel : null;
+                if (null !== $localAbs && is_dir($localAbs)) {
+                    $prefixes = [$localAbs.'/'];
+                    $realDir = @realpath($localAbs);
+                    if (\is_string($realDir) && '' !== $realDir) {
+                        $prefixes[] = rtrim(self::normalizePath($realDir), '/').'/';
+                    }
+                    foreach ($fileCandidates as $cand) {
+                        foreach ($prefixes as $prefix) {
+                            if ($startsWith($cand, $prefix)) {
+                                $matchedDir = true;
+                                break 3;
+                            }
+                        }
+                    }
+                    continue;
+                }
+
+                $allowsVendor = str_contains(strtolower($rel), 'vendor');
+                foreach ($fileCandidates as $cand) {
+                    $lc = strtolower($cand);
+                    if (!$allowsVendor && (str_contains($lc, '/vendor/') || str_starts_with($lc, 'vendor/'))) {
+                        continue;
+                    }
+                    $hay = '/'.ltrim($cand, '/');
+                    $needle = '/'.$rel.'/';
+                    if ($ci ? str_contains(strtolower($hay), strtolower($needle)) : str_contains($hay, $needle)) {
+                        $matchedDir = true;
+                        break 2;
+                    }
+                }
+            }
+            if (!$matchedDir) {
+                return false;
+            }
+        }
+
+        if ([] !== $excludeFiles && [] !== $fileCandidates) {
+            $relCandidates = [];
+            foreach ($fileCandidates as $cand) {
+                foreach ($cwdCandidates as $cw) {
+                    if ($startsWith($cand, $cw.'/')) {
+                        $relCandidates[] = substr($cand, \strlen($cw) + 1);
+                    }
+                }
+            }
+
+            foreach ($excludeFiles as $rawPat) {
+                $pat = self::normalizePath(trim($rawPat));
+                $pat = preg_replace('#^(?:\./)+#', '', $pat) ?? $pat;
+                if ('' === $pat) {
+                    continue;
+                }
+                $hasWildcard = str_contains($pat, '*') || str_contains($pat, '?');
+                if ($hasWildcard) {
+                    $regex = self::globToRegex($pat, $ci);
+                    $hasSlash = str_contains($pat, '/');
+                    foreach ($fileCandidates as $cand) {
+                        if (1 === preg_match($regex, $cand)) {
+                            return false;
+                        }
+                        if (!$hasSlash && 1 === preg_match($regex, basename($cand))) {
+                            return false;
+                        }
+                    }
+                    if ($hasSlash) {
+                        foreach ($relCandidates as $relCand) {
+                            if (1 === preg_match($regex, $relCand)) {
+                                return false;
+                            }
+                        }
+                        if (!self::isAbsolutePath($pat)) {
+                            $suffixRegex = self::globToRegex('**/'.$pat, $ci);
+                            foreach ($fileCandidates as $cand) {
+                                if (1 === preg_match($suffixRegex, $cand)) {
+                                    return false;
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+
+                $exactTargets = [$pat];
+                if (self::isAbsolutePath($pat)) {
+                    $realPat = @realpath($rawPat);
+                    if (\is_string($realPat) && '' !== $realPat) {
+                        $exactTargets[] = self::normalizePath($realPat);
+                    }
+                    foreach ($fileCandidates as $cand) {
+                        foreach ($exactTargets as $target) {
+                            if ($equals($cand, $target)) {
+                                return false;
+                            }
+                        }
+                    }
+                    continue;
+                }
+
+                if (null !== $baseCwd) {
+                    $resolved = rtrim($baseCwd, '/').'/'.$pat;
+                    if (is_file($resolved)) {
+                        $exactTargets[] = $resolved;
+                        $realPat = @realpath($resolved);
+                        if (\is_string($realPat) && '' !== $realPat) {
+                            $exactTargets[] = self::normalizePath($realPat);
+                        }
+                    }
+                }
+                foreach ($fileCandidates as $cand) {
+                    foreach ($exactTargets as $target) {
+                        if ($equals($cand, $target)) {
+                            return false;
+                        }
+                    }
+                    if ($endsWith($cand, '/'.$pat)) {
+                        return false;
+                    }
+                }
+            }
+        }
+
+        return true;
+    }
+
+    private static function normalizePath(string $path): string
+    {
+        $norm = str_replace('\\', '/', $path);
+        $norm = preg_replace('#/{2,}#', '/', $norm) ?? $norm;
+
+        return $norm;
+    }
+
+    private static function isAbsolutePath(string $normPath): bool
+    {
+        return str_starts_with($normPath, '/') || 1 === preg_match('/^[A-Za-z]:\//', $normPath);
+    }
+
+    private static function globToRegex(string $pattern, bool $caseInsensitive): string
+    {
+        $len = \strlen($pattern);
+        $rx = '^';
+        for ($i = 0; $i < $len; $i++) {
+            $ch = $pattern[$i];
+            if ('*' === $ch) {
+                if (($i + 1) < $len && '*' === $pattern[$i + 1]) {
+                    if (($i + 2) < $len && '/' === $pattern[$i + 2]) {
+                        $rx .= '(?:.*/)?';
+                        $i += 2;
+                    } else {
+                        $rx .= '.*';
+                        $i++;
+                    }
+                } else {
+                    $rx .= '[^/]*';
+                }
+            } elseif ('?' === $ch) {
+                $rx .= '[^/]';
+            } else {
+                $rx .= preg_quote($ch, '#');
+            }
+        }
+
+        return '#'.$rx.'$#'.($caseInsensitive ? 'i' : '');
     }
 
     /**

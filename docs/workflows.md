@@ -126,7 +126,10 @@ Press `2` in the terminal or open the **Flamegraph** tab in the browser UI. Wide
 ```sh
 zendtop run --summary -- php artisan test --filter=OrdersTest
 zendtop run --summary -- vendor/bin/phpunit tests/Feature/OrdersTest.php
+zendtop request --summary -o route.ztp -H "Accept: application/json" /api/orders
 ```
+
+`zendtop request` profiles one local HTTP route without opening the interactive TUI (starting an ephemeral `php -S` on a free port, forwarding method/headers/cookies/body, saving `-o`, and cleaning up automatically). When profiling through a PHP bootstrap harness under `zendtop run`, use `zendtop check --exclude-file=hit_route.php` or `--only-under=app` so setup queries do not pollute route budgets.
 
 Child PHP processes inherit profiling settings automatically and merge into one profile. Untracked internal PHP functions roll into their caller's self time; pass `--internals=ob_*,preg_match` to isolate specific internals without `--all-internals` overhead.
 

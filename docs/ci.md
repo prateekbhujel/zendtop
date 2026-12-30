@@ -44,6 +44,10 @@ Available flags:
 - `--no-new-n1`, `--no-new-http-loops`: compare normalized loop identities (driver, normalized SQL/URL, caller, file) rather than raw counts, so replacing one loop with another elsewhere still fails while line shifts and checkout paths match
 - `--max-sql-delta=0|10%`, `--max-http-delta=0|10%`, `--max-mem-delta=5M|10%`, `--max-wall-delta=50ms|20%`: allowed growth vs baseline
 - `--markdown`: format output as Markdown for PR comments or job summaries
+- `--json`: emit structured JSON check results for CI scripts and coding agents
+- `--verbose`: print full untruncated normalized SQL and offending `EXPLAIN` plan steps
+- `--exclude-file=PATTERN`: exclude SQL and HTTP events from matching files or globs (repeatable; useful for test or route harness bootstrap files)
+- `--only-under=DIR`: evaluate SQL and HTTP checks only on events originating under `DIR` (repeatable)
 
 Passing two profile files requires at least one baseline flag, and you can combine absolute budgets with baseline rules (for example `--no-n1 --no-full-scans --max-sql-delta=0`). To check multiple profiles independently, run `zendtop check` on each file.
 
@@ -67,7 +71,8 @@ Run `zendtop check pr.ztp`, pick your checks and press F, then Enter to save the
     "no_full_scans": true,
     "no_http_loops": true,
     "max_sql": 30,
-    "max_mem": "64M"
+    "max_mem": "64M",
+    "exclude_files": ["scripts/hit_route.php"]
   },
   "compare": {
     "no_new_n1": true,
