@@ -119,7 +119,7 @@ class Application
             'check' => $this->cmdCheck($args),
             'html' => $this->cmdHtml($args),
             'bench' => $this->cmdBench($args),
-            'build' => $this->cmdBuild(),
+            'build' => $this->cmdBuild($args),
             'doctor' => $this->cmdDoctor(),
             '-v', '--version', 'version' => $this->cmdVersion(),
             'help', '-h', '--help' => $this->cmdHelp($hasCmd),
@@ -1558,8 +1558,15 @@ class Application
         return 0;
     }
 
-    protected function cmdBuild(): int
+    /** @param list<string> $args */
+    protected function cmdBuild(array $args = []): int
     {
+        if (\in_array('-h', $args, true) || \in_array('--help', $args, true)) {
+            fwrite(\STDOUT, "Usage: zendtop build\n\nCompile the zendtop C extension from local source with phpize.\n");
+
+            return 0;
+        }
+
         return $this->extensions()->buildFromSource();
     }
 
@@ -1640,12 +1647,12 @@ TEXT);
   serve      --host=127.0.0.1  --port=8000  --docroot=public  --web[=PORT]  [router.php]
   request    -X GET  -H "K: V"  -b "k=v"  -d BODY  --docroot=public  --router=FILE  -o out.ztp  <path>
   serve/run  --lines  --sample-ms=2  --sample-only  --no-explain  --redis-streams  --internals=ob_*  --all-internals
-  run        -o saved.ztp  --html=report.html  -- php <command>
-  run/view   --summary  --tab=overview|flame|sql
-  diff       --markdown
+  run        -o saved.ztp  --html=report.html  --app-log=file.log|--quiet-app  -- php <command>
+  run/view   --summary  --json  --app-only  --tab=overview|flame|sql
+  diff       --markdown  --json
   scale      N1=a.ztp N2=b.ztp ... | --sizes=10,50,200 -- php script.php {n}
   leaks      <dir | files...>  --json  --fail-on-leak  --fail-on-likely
-  check      [base.ztp] pr.ztp  --no-n1  --no-full-scans  --max-sql=30  --max-mem=64M  --markdown
+  check      [base.ztp] pr.ztp  --no-n1  --no-full-scans  --max-sql=30  --max-mem=64M  --exclude-file=PAT  --only-under=DIR  --markdown|--json  --verbose
   html       -o report.html
   bench      --runs=5
 

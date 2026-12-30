@@ -178,7 +178,7 @@ final class WatchApp
                         'dirIdx' => $dirIdx,
                         'app' => $target['app'],
                         'sig' => self::fileSignature($stat),
-                        'verify' => $stat['mtime'] === $now || $stat['ctime'] === $now,
+                        'verify' => $stat['mtime'] >= $now - 1 || $stat['ctime'] >= $now - 1,
                     ];
                 }
             }

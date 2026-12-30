@@ -1108,7 +1108,7 @@ PHP);
     public function testGitattributesAndInstallScriptExcludeNonRuntimeBloat(): void
     {
         $attrs = (string) file_get_contents(self::rootDir().'/.gitattributes');
-        foreach (['/demo export-ignore', '/docs export-ignore', '/examples export-ignore', '/tests export-ignore', '/.github export-ignore'] as $rule) {
+        foreach (['* text=auto eol=lf', '*.png binary', '*.gif binary', '/demo/*.html linguist-generated=true', '/demo export-ignore', '/docs export-ignore', '/examples export-ignore', '/tests export-ignore', '/.github export-ignore'] as $rule) {
             $this->assertStringContainsString($rule, $attrs);
         }
         $this->assertStringNotContainsString('/src export-ignore', $attrs);
@@ -1224,5 +1224,32 @@ PHP);
             $this->assertCount(1, $filtered['requests']);
             $this->assertSame('api.php', $filtered['requests'][0]['display']);
         }
+    }
+
+    public function testCaptureStoreRechecksRecentPreviousSecondPartialWriteAndBuildHelpPrintsUsage(): void
+    {
+        $dir = $this->tmpDir().'/clock-boundary';
+        mkdir($dir, 0700, true);
+        $file = $dir.'/late.ztp';
+        $valid = '{"version":1,"meta":{"wall_ns":333}}';
+        $prevSec = time() - 1;
+
+        file_put_contents($file, str_repeat(' ', \strlen($valid)));
+        touch($file, $prevSec);
+
+        $store = new CaptureStore($dir, maxEntries: 4);
+        $this->assertSame([], $store->listRequests()['requests']);
+
+        // Overwriting with the same byte size and same previous-second mtime must recover.
+        file_put_contents($file, $valid);
+        touch($file, $prevSec);
+        $recovered = $store->listRequests()['requests'];
+        $this->assertCount(1, $recovered);
+        $this->assertSame(333, $recovered[0]['wallNs']);
+
+        // zendtop build --help must print usage without compiling.
+        [$rc, $out] = self::runShell([PHP_BINARY, self::binPath(), 'build', '--help']);
+        $this->assertSame(0, $rc);
+        $this->assertStringContainsString('Usage: zendtop build', $out);
     }
 }

@@ -179,9 +179,11 @@ jobs:
               i=0
               while [ "$i" -lt 25 ]; do
                 if [ -f ./zt-mintty.out ] && grep -q "What do you want to do?" ./zt-mintty.out 2>/dev/null; then
-                  sleep 0.3
+                  sleep 0.4
                   printf '\x1b'
-                  break
+                  if grep -q "cancelled" ./zt-mintty.out 2>/dev/null; then
+                    break
+                  fi
                 fi
                 sleep 0.4
                 i=$((i + 1))

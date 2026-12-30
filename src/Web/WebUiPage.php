@@ -40,7 +40,7 @@ class WebUiPage
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect x='2' y='2' width='60' height='60' rx='12' fill='%230d0e11' stroke='%23262830' stroke-width='2'/%3E%3Crect x='12' y='14' width='40' height='9' rx='2' fill='%23e0243c'/%3E%3Crect x='12' y='27' width='28' height='9' rx='2' fill='%23e05b38'/%3E%3Crect x='43' y='27' width='9' height='9' rx='2' fill='%232d3039'/%3E%3Crect x='12' y='40' width='18' height='9' rx='2' fill='%23d98236'/%3E%3Crect x='33' y='40' width='11' height='9' rx='2' fill='%232d3039'/%3E%3C/svg%3E">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect x='2' y='2' width='60' height='60' rx='12' fill='%230d0e11' stroke='%23262830' stroke-width='2'/%3E%3Crect x='12' y='14' width='40' height='9' rx='2' fill='%23fa304b'/%3E%3Crect x='12' y='27' width='28' height='9' rx='2' fill='%23e05b38'/%3E%3Crect x='43' y='27' width='9' height='9' rx='2' fill='%232d3039'/%3E%3Crect x='12' y='40' width='18' height='9' rx='2' fill='%23d98236'/%3E%3Crect x='33' y='40' width='11' height='9' rx='2' fill='%232d3039'/%3E%3C/svg%3E">
 <title>{{TITLE}}</title>
 <style>
 {{SHARED_CSS}}
