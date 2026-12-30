@@ -124,8 +124,7 @@ class DashboardRenderer
         $ioAlerts = $p->nPlusOneCount() + $p->httpNPlusOneCount() + $p->redisLoopCount() + $planOnly;
         $ioLabel = ($p->totalHttp > 0 || $p->totalRedis > 0) ? 'I/O' : 'SQL';
 
-        $left = ' '.Ansi::style(Theme::TEXT_BRIGHT, $bg, true).'zend'
-            .Ansi::style(Theme::CRIMSON, $bg, true).'top '
+        $left = ' '.Ansi::brand($bg).' '
             .Ansi::style(Theme::BORDER, $bg).'│ ';
 
         $tabs = [
@@ -189,6 +188,10 @@ class DashboardRenderer
 
         $items = [];
         $items[] = Ansi::style(Theme::MUTED, Theme::BG).'wall '.Ansi::style($p->wallNs >= 50_000_000 ? Theme::AMBER : Theme::TEXT_BRIGHT, Theme::BG, true).Format::ns($p->wallNs);
+        $execNs = $p->execNs();
+        if (null !== $execNs && $cmpSignificant) {
+            $items[] = Ansi::style(Theme::MUTED, Theme::BG).'exec '.Ansi::style(Theme::TEXT_BRIGHT, Theme::BG).Format::ns($execNs);
+        }
         if ($p->sqlDropped || $p->httpDropped || $p->redisDropped) {
             $items[] = Ansi::style(Theme::AMBER, Theme::BG, true).self::compactCount($p->sqlDropped + $p->httpDropped + $p->redisDropped).' dropped';
         }
@@ -273,7 +276,7 @@ class DashboardRenderer
         $denom = max(1, $phpNs + $subTotal);
 
         $segments = [
-            ['ns' => $phpNs, 'rgb' => Theme::BRAND],
+            ['ns' => $phpNs, 'rgb' => Theme::CRIMSON],
             ['ns' => $sqlNs, 'rgb' => Theme::TEAL],
             ['ns' => $httpNs, 'rgb' => Theme::HTTP],
             ['ns' => $redisNs, 'rgb' => Theme::AMBER],

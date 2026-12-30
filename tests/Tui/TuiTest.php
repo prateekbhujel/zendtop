@@ -809,17 +809,17 @@ final class TuiTest extends TestCase
             // Respect user's terminal background (no solid 48;2; / 48;5; fills outside flamegraph bars).
             $this->assertStringNotContainsString('48;2;', $frame, "Tab {$tab} must not emit TrueColor background fills");
             $this->assertStringNotContainsString('48;5;', $frame, "Tab {$tab} must not emit 256-color background fills");
-            $this->assertStringContainsString('38;2;224;36;60', $frame, "Tab {$tab} should use #e0243c crimson accents");
+            $this->assertStringContainsString('38;2;250;48;75', $frame, "Tab {$tab} should use #fa304b crimson ink accents");
             if (AppState::TAB_SQL === $tab) {
-                $this->assertStringContainsString('38;2;224;36;60;49mSCAN', $frame);
-                $this->assertStringContainsString('38;2;224;36;60;49mSUBQ', $frame);
+                $this->assertStringContainsString('38;2;250;48;75;49mSCAN', $frame);
+                $this->assertStringContainsString('38;2;250;48;75;49mSUBQ', $frame);
             }
         }
 
         // Flamegraph bars use colored background fills, with crimson selected bar.
         $state->tab = AppState::TAB_FLAME;
         $flame = DashboardRenderer::renderFrame($state, 120, 32);
-        $this->assertStringContainsString('48;2;224;36;60', $flame);
+        $this->assertStringContainsString('48;2;250;48;75', $flame);
 
         // WatchApp handles bracketed directory names (important on Windows & POSIX), flags HTTP 500 in crimson, and has zero bg fills.
         $dir = $this->tmpDir().'/app[win]';
@@ -851,7 +851,7 @@ final class TuiTest extends TestCase
         $watchFrame = $watch->renderFrame(120, 26);
         $this->assertStringNotContainsString('48;2;', $watchFrame);
         $this->assertStringNotContainsString('48;5;', $watchFrame);
-        $this->assertStringContainsString('38;2;224;36;60', $watchFrame);
+        $this->assertStringContainsString('38;2;250;48;75', $watchFrame);
         $watchPlain = Ansi::strip($watchFrame);
         $this->assertStringContainsString('ERR 500', $watchPlain);
     }
@@ -943,6 +943,37 @@ final class TuiTest extends TestCase
             $apiRows = array_values(array_filter($multi->profiles, static fn (WatchEntry $e): bool => 'api' === $e->app));
             $this->assertCount(1, $apiRows);
             $this->assertSame('health.php', $apiRows[0]->displayScript());
+        }
+    }
+
+    public function testInkBrandStampAnatomyColorAndWatchWallMeters(): void
+    {
+        $demo = self::demoProfiles();
+        $state = new AppState($demo['slow'], null, 'test');
+
+        $overview = DashboardRenderer::renderFrame($state, 128, 32);
+        $this->assertStringContainsString("\e[7mtop\e[0m", $overview);
+        $this->assertStringContainsString('38;2;250;48;75;49m', $overview);
+        $this->assertStringContainsString('zendtop', Ansi::strip($overview));
+
+        $dir = $this->tmpDir().'/watch-ink-meters';
+        mkdir($dir, 0700, true);
+        file_put_contents($dir.'/1-slow.ztp', json_encode(['version' => 1, 'meta' => ['script' => 'slow.php', 'wall_ns' => 40_000_000, 'peak_mem_bytes' => 2_000_000]], \JSON_THROW_ON_ERROR));
+        file_put_contents($dir.'/2-fast.ztp', json_encode(['version' => 1, 'meta' => ['script' => 'fast.php', 'wall_ns' => 10_000_000, 'peak_mem_bytes' => 1_000_000]], \JSON_THROW_ON_ERROR));
+
+        $watch = new WatchApp(self::dummyDriver(), $dir, 'watch', $dir, '');
+        $watch->pollDirectory();
+
+        $wide = $watch->renderFrame(128, 28);
+        $this->assertStringContainsString("\e[7mtop\e[0m", $wide);
+        $this->assertStringContainsString('▓', $wide);
+        $this->assertStringContainsString('╱', $wide);
+
+        $narrow = $watch->renderFrame(80, 22);
+        preg_match_all('/\e\[(\d+);1H(.*?)\e\[K/s', $narrow, $rowsMatch, \PREG_SET_ORDER);
+        $this->assertSame(22, \count($rowsMatch));
+        foreach ($rowsMatch as $rm) {
+            $this->assertLessThan(81, Ansi::visibleLen($rm[2]), "Watch row {$rm[1]} exceeded 80 cols");
         }
     }
 }

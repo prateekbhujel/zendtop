@@ -489,8 +489,7 @@ final class WatchApp
     {
         $bg = Theme::BAR_BG;
         $maxTarget = max(14, $cols - 42);
-        $left = ' '.Ansi::style(Theme::TEXT_BRIGHT, $bg, true).'zend'
-            .Ansi::style(Theme::CRIMSON, $bg, true).'top '
+        $left = ' '.Ansi::brand($bg).' '
             .Ansi::style(Theme::MUTED, $bg).$this->modeTitle.' '
             .Ansi::style(Theme::BORDER, $bg).'│ '
             .Ansi::style(Theme::GREEN, $bg, true).'● live '
@@ -601,6 +600,7 @@ final class WatchApp
         $lines[] = UiBox::sectionHeader('Live Requests', $cols, $rightTag, Theme::TEXT_BRIGHT);
 
         $compact = $cols < 96;
+        $wallBarW = $cols >= 110 ? 7 : 0;
         $timeW = 8;
         $appW = $showAppCol ? ($compact ? 9 : 13) : 0;
         $statW = $compact ? 4 : 6;
@@ -609,7 +609,7 @@ final class WatchApp
         $memW = $compact ? 7 : 9;
         $sqlW = $compact ? 5 : 6;
         $issW = 8;
-        $fixedW = 2 + $timeW + ($appW > 0 ? 1 + $appW : 0) + 1 + $statW + 1 + $methW + 1 + 1 + $wallW + 1 + $memW + 1 + $sqlW + 1 + $issW;
+        $fixedW = 2 + $timeW + ($appW > 0 ? 1 + $appW : 0) + 1 + $statW + 1 + $methW + 1 + ($wallBarW > 0 ? 1 + $wallBarW : 0) + 1 + $wallW + 1 + $memW + 1 + $sqlW + 1 + $issW;
         $uriW = max(10, $cols - $fixedW);
 
         $lines[] = Ansi::style(Theme::SUBTLE, Theme::BG, true)
@@ -618,6 +618,7 @@ final class WatchApp
             .' '.Ansi::pad($compact ? 'Code' : 'Status', $statW)
             .' '.Ansi::pad($compact ? 'Mth' : 'Method', $methW)
             .' '.Ansi::pad('Endpoint / Script', $uriW)
+            .($wallBarW > 0 ? ' '.str_repeat(' ', $wallBarW) : '')
             .' '.sprintf('%'.$wallW.'s', 'Wall')
             .' '.sprintf('%'.$memW.'s', $compact ? 'RAM' : 'Peak RAM')
             .' '.sprintf('%'.$sqlW.'s', 'SQL')
@@ -695,6 +696,9 @@ final class WatchApp
 
                 $wallColor = $p->wallNs >= 100_000_000 ? Theme::RED : ($p->wallNs >= 20_000_000 ? Theme::AMBER : Theme::TEXT_BRIGHT);
                 $memStr = $compact ? self::compactBytes($p->peakMemBytes) : Format::bytes($p->peakMemBytes);
+                $wallMeter = $wallBarW > 0
+                    ? ' '.Ansi::slimBar($p->wallNs / max(1, $slowest), $wallBarW, Theme::CRIMSON, $rowBg)
+                    : '';
 
                 $lines[] = $gutter.' '
                     .Ansi::style($sel ? Theme::TEXT : Theme::SUBTLE, $rowBg).Ansi::pad($timeStr, $timeW)
@@ -702,6 +706,7 @@ final class WatchApp
                     .' '.Ansi::style($statusColor, $rowBg, true).Ansi::pad(Format::truncate($status, $statW), $statW)
                     .' '.Ansi::style(Theme::BRAND, $rowBg, $sel).Ansi::pad(Format::truncate($method, $methW), $methW)
                     .' '.Ansi::style($sel ? Theme::TEXT_BRIGHT : Theme::TEXT, $rowBg, $sel).Ansi::pad(Format::truncate($endpoint, $uriW), $uriW)
+                    .$wallMeter
                     .' '.Ansi::style($wallColor, $rowBg, $sel || $p->wallNs >= 20_000_000).sprintf('%'.$wallW.'s', Format::ns($p->wallNs))
                     .' '.Ansi::style(Theme::PURPLE, $rowBg).sprintf('%'.$memW.'s', $memStr)
                     .' '.Ansi::style($p->totalSql > 20 ? Theme::TEAL : ($sel ? Theme::TEXT : Theme::MUTED), $rowBg).sprintf('%'.$sqlW.'s', Format::count($p->totalSql))
