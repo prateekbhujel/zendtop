@@ -20,6 +20,8 @@ class CheckCommand
         $json = false;
         $verbose = false;
         $rules = [];
+        $excludeFiles = [];
+        $onlyUnder = [];
         $usesBaselineRule = false;
 
         $usage = <<<'TEXT'
@@ -36,6 +38,10 @@ Baseline comparison (requires two profile files):
   --no-new-n1, --no-new-http-loops
   --max-sql-delta=0|10%, --max-http-delta=0|10%
   --max-mem-delta=5M|10%, --max-wall-delta=50ms|20%
+
+Filters (applies to SQL and HTTP checks):
+  --exclude-file=PATTERN   Exclude events from matching files/globs (repeatable)
+  --only-under=DIR         Keep only events under DIR (repeatable)
 
 Output:
   --markdown, --md, --json, --verbose
@@ -193,6 +199,30 @@ TEXT;
                 $usesBaselineRule = true;
                 continue;
             }
+            if ('--exclude-file' === $flag) {
+                $raw = $nextValue($args, $i, $flag);
+                if (null === $raw || '' === trim($raw)) {
+                    if (null !== $raw) {
+                        fwrite(\STDERR, "Invalid empty pattern for {$flag}.\n");
+                    }
+
+                    return 2;
+                }
+                $excludeFiles[] = trim($raw);
+                continue;
+            }
+            if ('--only-under' === $flag) {
+                $raw = $nextValue($args, $i, $flag);
+                if (null === $raw || '' === trim($raw)) {
+                    if (null !== $raw) {
+                        fwrite(\STDERR, "Invalid empty directory for {$flag}.\n");
+                    }
+
+                    return 2;
+                }
+                $onlyUnder[] = trim($raw);
+                continue;
+            }
             if (str_starts_with($a, '-')) {
                 fwrite(\STDERR, "Unknown option: {$a}\n{$usage}");
 
@@ -241,7 +271,14 @@ TEXT;
 
         $cliHint = null;
         if ([] === $rules) {
-            try {
+            if ([] !== $excludeFiles) {
+            $rules['exclude_files'] = array_values(array_merge($rules['exclude_files'] ?? [], $excludeFiles));
+        }
+        if ([] !== $onlyUnder) {
+            $rules['only_under'] = $onlyUnder;
+        }
+
+        try {
                 $fromConfig = ConfigLoader::loadRulesFromCwd(2 === \count($files));
             } catch (\RuntimeException $e) {
                 fwrite(\STDERR, 'zendtop: '.$e->getMessage()."\n");
@@ -253,7 +290,14 @@ TEXT;
                 $rules = $fromConfig;
                 $usesBaselineRule = 2 === \count($files);
             } elseif ($app->isInteractiveTty()) {
-                try {
+                if ([] !== $excludeFiles) {
+            $rules['exclude_files'] = array_values(array_merge($rules['exclude_files'] ?? [], $excludeFiles));
+        }
+        if ([] !== $onlyUnder) {
+            $rules['only_under'] = $onlyUnder;
+        }
+
+        try {
                     $picked = $app->pickInteractiveCheckPreset($files);
                 } catch (\RuntimeException $e) {
                     fwrite(\STDERR, 'zendtop: '.$e->getMessage()."\n");
@@ -284,6 +328,13 @@ TEXT;
             fwrite(\STDERR, "Two profile files require a baseline rule (for example --no-new-n1 or --max-sql-delta=0). Run zendtop check separately for each file.\n");
 
             return 2;
+        }
+
+        if ([] !== $excludeFiles) {
+            $rules['exclude_files'] = array_values(array_merge($rules['exclude_files'] ?? [], $excludeFiles));
+        }
+        if ([] !== $onlyUnder) {
+            $rules['only_under'] = $onlyUnder;
         }
 
         try {

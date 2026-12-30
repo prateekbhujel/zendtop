@@ -214,6 +214,7 @@ final class ConfigLoader
     {
         $section = $baselineMode ? 'compare' : 'check';
         $rules = [];
+        $hasBudgetRule = false;
         $hasBaselineRule = false;
 
         foreach ($rawRules as $key => $val) {
@@ -226,6 +227,7 @@ final class ConfigLoader
                     }
                     if ($val) {
                         $rules[$key] = true;
+                        $hasBudgetRule = true;
                     }
                     break;
 
@@ -239,6 +241,7 @@ final class ConfigLoader
                     }
                     if ($val) {
                         $rules[$key] = true;
+                        $hasBudgetRule = true;
                         $hasBaselineRule = true;
                     }
                     break;
@@ -252,6 +255,7 @@ final class ConfigLoader
                         throw new \RuntimeException("Invalid {$section}.{$key} in {$path}: expected non-negative integer.");
                     }
                     $rules[$key] = $parsed;
+                    $hasBudgetRule = true;
                     break;
 
                 case 'max_mem':
@@ -262,6 +266,7 @@ final class ConfigLoader
                         throw new \RuntimeException("Invalid {$section}.{$key} in {$path}: expected size like \"64M\".");
                     }
                     $rules['max_mem_bytes'] = $parsed;
+                    $hasBudgetRule = true;
                     break;
 
                 case 'max_wall':
@@ -270,6 +275,7 @@ final class ConfigLoader
                         throw new \RuntimeException("Invalid {$section}.{$key} in {$path}: expected duration like \"200ms\".");
                     }
                     $rules['max_wall_ns'] = $parsed;
+                    $hasBudgetRule = true;
                     break;
 
                 case 'max_sql_delta':
@@ -283,6 +289,7 @@ final class ConfigLoader
                         throw new \RuntimeException("Invalid {$section}.{$key} in {$path}: expected delta like \"0\" or \"10%\".");
                     }
                     $rules[$key] = $parsed;
+                    $hasBudgetRule = true;
                     $hasBaselineRule = true;
                     break;
 
@@ -296,6 +303,7 @@ final class ConfigLoader
                         throw new \RuntimeException("Invalid {$section}.{$key} in {$path}: expected delta like \"5M\" or \"10%\".");
                     }
                     $rules['max_mem_delta'] = $parsed;
+                    $hasBudgetRule = true;
                     $hasBaselineRule = true;
                     break;
 
@@ -309,12 +317,35 @@ final class ConfigLoader
                         throw new \RuntimeException("Invalid {$section}.{$key} in {$path}: expected delta like \"50ms\" or \"20%\".");
                     }
                     $rules['max_wall_delta'] = $parsed;
+                    $hasBudgetRule = true;
                     $hasBaselineRule = true;
+                    break;
+
+                case 'exclude_files':
+                case 'only_under':
+                    $items = \is_string($val) ? [$val] : (\is_array($val) && array_is_list($val) ? $val : null);
+                    if (null === $items) {
+                        throw new \RuntimeException("Invalid {$section}.{$key} in {$path}: expected string or list of non-empty strings.");
+                    }
+                    $clean = [];
+                    foreach ($items as $item) {
+                        if (!\is_string($item) || '' === trim($item)) {
+                            throw new \RuntimeException("Invalid {$section}.{$key} in {$path}: expected non-empty strings.");
+                        }
+                        $clean[] = trim($item);
+                    }
+                    if ([] !== $clean) {
+                        $rules[$key] = $clean;
+                    }
                     break;
 
                 default:
                     throw new \RuntimeException("Unknown rule \"{$section}.{$key}\" in {$path}.");
             }
+        }
+
+        if ([] !== $rules && !$hasBudgetRule) {
+            throw new \RuntimeException("Section \"{$section}\" in {$path} requires at least one budget rule alongside filters.");
         }
 
         if ($baselineMode && [] !== $rules && !$hasBaselineRule) {

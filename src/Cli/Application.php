@@ -27,7 +27,7 @@ class Application
     public const VERSION = '0.4.3';
 
     // An explicit CLI capture should also work with a worker's php.ini.
-    protected const CAPTURE_SETTINGS = ['zendtop.worker=0', 'zendtop.sample_rate=1', 'zendtop.min_wall_ms=0'];
+    public const CAPTURE_SETTINGS = ['zendtop.worker=0', 'zendtop.sample_rate=1', 'zendtop.min_wall_ms=0'];
 
     protected ?ExtensionManager $extensions = null;
 
@@ -109,6 +109,7 @@ class Application
         return match ($cmd) {
             '' => $this->isInteractiveTty() ? $this->cmdInteractiveHome() : $this->cmdHelp(false),
             'run' => $this->cmdRun($args),
+            'request' => RequestCommand::run($this, $args),
             'serve' => $this->cmdServe($args),
             'watch' => $this->cmdWatch($args),
             'view' => $this->cmdView($args),
@@ -164,7 +165,7 @@ class Application
         if ('' === $needle || str_starts_with($needle, '-')) {
             return null;
         }
-        $commands = ['run', 'serve', 'watch', 'view', 'diff', 'scale', 'leaks', 'check', 'html', 'bench', 'build', 'doctor', 'version', 'help'];
+        $commands = ['run', 'request', 'serve', 'watch', 'view', 'diff', 'scale', 'leaks', 'check', 'html', 'bench', 'build', 'doctor', 'version', 'help'];
         $best = null;
         $bestDist = 3;
         foreach ($commands as $cand) {
@@ -1281,7 +1282,7 @@ class Application
         return 0;
     }
 
-    protected function printNonTtyView(Profile $profile, ?string $savedPath, ?int $tab, bool $appOnly): void
+    public function printNonTtyView(Profile $profile, ?string $savedPath, ?int $tab, bool $appOnly): void
     {
         if (AppState::TAB_SQL === $tab) {
             SummaryPrinter::printSqlTab($profile, $savedPath);
@@ -1400,7 +1401,7 @@ class Application
         return self::writeHtml(ProfileLoader::loadFile($in), $out) ? 0 : 1;
     }
 
-    protected static function writeHtml(Profile $profile, string $out): bool
+    public static function writeHtml(Profile $profile, string $out): bool
     {
         if (is_file($out) && realpath($out) === realpath($profile->sourcePath)) {
             fwrite(\STDERR, "Choose a different HTML path. {$out} is the profile.\n");
@@ -1591,6 +1592,7 @@ class Application
 zendtop v{$ver} - PHP profiler
 
   zendtop serve                     Profile a local web app
+  zendtop request /path             Profile one HTTP route non-interactively
   zendtop run report.php            Profile a script
   zendtop view saved.ztp            Open a profile
   zendtop diff a.ztp b.ztp          Compare two runs
@@ -1614,6 +1616,7 @@ TEXT);
   zendtop doctor                    Check the installation
 
   serve      --host=127.0.0.1  --port=8000  --docroot=public  --web[=PORT]  [router.php]
+  request    -X GET  -H "K: V"  -b "k=v"  -d BODY  --docroot=public  --router=FILE  -o out.ztp  <path>
   serve/run  --lines  --sample-ms=2  --sample-only  --no-explain  --internals=ob_*  --all-internals
   run        -o saved.ztp  --html=report.html  -- php <command>
   run/view   --summary  --tab=overview|flame|sql
@@ -1785,6 +1788,29 @@ TEXT);
             }
 
             return true;
+        }
+        if ('request' === $cmd) {
+            $hasPositional = false;
+            $nonTty = false;
+            for ($i = 0, $n = \count($args); $i < $n; $i++) {
+                $a = $args[$i];
+                if ('--' === $a) {
+                    $hasPositional = $hasPositional || ($i + 1 < $n);
+                    break;
+                }
+                if (\in_array($a, ['-h', '--help', '--summary', '--json'], true) || '--tab' === $a || str_starts_with($a, '--tab=')) {
+                    $nonTty = true;
+                }
+                if (\in_array($a, ['-X', '--method', '-H', '--header', '-b', '--cookie', '-d', '--data', '-t', '--docroot', '--router', '--host', '--port', '-p', '--timeout', '-o', '--out', '--html', '--tab', '--sample-ms', '--internals'], true)) {
+                    $i++;
+                    continue;
+                }
+                if (!str_starts_with($a, '-')) {
+                    $hasPositional = true;
+                }
+            }
+
+            return $hasPositional && !$nonTty;
         }
         if (\in_array($cmd, ['serve', 'watch', 'view', 'diff'], true)) {
             foreach ($args as $a) {
@@ -2500,7 +2526,7 @@ require \$indexReal;
 PHP;
     }
 
-    protected static function saveProfileFile(string $src, string $dest): bool
+    public static function saveProfileFile(string $src, string $dest): bool
     {
         if (@rename($src, $dest)) {
             return true;
@@ -2726,6 +2752,11 @@ PHP;
         return $key.'="'.self::sanitizeIniValue($value).'"';
     }
 
+    public static function sanitizeIni(string $value): string
+    {
+        return self::sanitizeIniValue($value);
+    }
+
     protected static function sanitizeIniValue(string $value): string
     {
         return str_replace(['"', "\r", "\n", "\0"], '', $value);
@@ -2793,6 +2824,11 @@ PHP;
             }
         }
         @rmdir($dir);
+    }
+
+    public function parseTabOption(string $name): int
+    {
+        return $this->parseTab($name);
     }
 
     protected function parseTab(string $name): int

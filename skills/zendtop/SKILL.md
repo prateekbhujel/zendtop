@@ -32,13 +32,13 @@ On a fresh install, run `$ZT run --summary -- php -r "echo PHP_VERSION, PHP_EOL;
 | Slow PHP script, cron, Artisan command, Symfony Console, queue worker, or PHPUnit/Pest test | `$ZT run --summary [--app-log=/tmp/job.log\|--quiet-app] [--app-only] -o /tmp/zt-before.ztp -- <php command>` |
 | Pinpoint hot source lines inside large functions or profile with minimal overhead | `$ZT run --lines --summary -- <php command>` or `$ZT run --sample-only --sample-ms=2 --summary -- <php command>` |
 | Isolate specific internal PHP calls (for example `ob_start`/`ob_get_clean` or `preg_*`) | `$ZT run --summary --internals=ob_*,preg_match -- <php command>` |
-| Local HTTP route (agent non-interactive shell) | Start `php -S` with `ZENDTOP_OUT_DIR`, hit route with `curl`, inspect with `$ZT view --summary` (see Section 4) |
+| Local HTTP route (agent non-interactive shell) | `$ZT request --summary [-H "Accept: application/json"] [-b "sid=..."] [-o /tmp/route.ztp] /orders [router.php]` (see Section 4) |
 | User wants to browse their own web app interactively | Tell the user to run `zendtop serve` (or `zendtop serve --web` for the optional loopback browser view) in their terminal |
 | Saved `.ztp` file from a server or teammate | `$ZT view --summary [--tab=overview\|sql\|flame] [--app-only] [--json] <file.ztp>` |
 | Verify a fix with exact numbers | Capture `/tmp/zt-after.ztp`, then run `$ZT diff --markdown /tmp/zt-before.ztp /tmp/zt-after.ztp` (or `--json`) |
 | Classify empirical SQL/HTTP/Redis/call/RAM scaling across sizes | `$ZT scale 10=n10.ztp 50=n50.ztp 200=n200.ztp --json --no-quadratic` |
 | Prove or rule out long-lived worker memory leaks across GC runs | `$ZT leaks <worker-dir> --json --fail-on-leak` |
-| Gate CI builds on N+1s, full table scans, or SQL/HTTP/RAM budgets | `$ZT check [base.ztp] pr.ztp` (reads `zendtop.json`) or `--no-n1 --no-full-scans --max-sql=30 --max-mem=64M [--markdown\|--json] [--verbose]` |
+| Gate CI builds on N+1s, full table scans, or SQL/HTTP/RAM budgets | `$ZT check [base.ztp] pr.ztp` (reads `zendtop.json`) or `--no-n1 --no-full-scans --max-sql=30 --max-mem=64M [--exclude-file=harness.php] [--only-under=app] [--markdown\|--json] [--verbose]` |
 | Production VPS / PHP-FPM request | Configure `zendtop.output_dir` with `zendtop.trigger=<secret>` (or bounded `sample_rate`/`min_wall_ms`/`max_nodes`/`max_files`) and inspect via `$ZT view --summary` or `zendtop watch` (see Section 5) |
 
 ## 3. Standard fix-and-verify loop (low token budget)
@@ -83,23 +83,15 @@ On a fresh install, run `$ZT run --summary -- php -r "echo PHP_VERSION, PHP_EOL;
 
 ## 4. Profiling a local HTTP route non-interactively
 
-Do not run `zendtop serve` in a non-TTY agent shell because it opens a persistent interactive TUI. Instead, run PHP's built-in server briefly with `ZENDTOP_OUT_DIR`:
+Do not run `zendtop serve` in a non-TTY agent shell because it opens a persistent interactive TUI. Use `zendtop request` instead:
 
 ```sh
-EXT_PATH=$($ZT doctor | sed -n 's/^[[:space:]]*zendtop ext[[:space:]]*:[[:space:]]*//p')
-OUT_DIR=$(mktemp -d)
-ZENDTOP_OUT_DIR="$OUT_DIR" php -d "extension=$EXT_PATH" -d "zendtop.trigger=" -S 127.0.0.1:18080 -t public &
-SRV_PID=$!
-sleep 0.5
-curl -fsS http://127.0.0.1:18080/slow-route >/dev/null
-kill "$SRV_PID" 2>/dev/null || true
-wait "$SRV_PID" 2>/dev/null || true
-LATEST=$(ls -t "$OUT_DIR"/*.ztp | head -n1)
-$ZT view --summary "$LATEST"
-rm -rf "$OUT_DIR"
+$ZT request --summary -o /tmp/zt-route.ztp /orders
 ```
 
-Note: if the project uses a custom router (for example Laravel `public/index.php`), pass a router file or profile the route via a Feature/PHPUnit test with `$ZT run --summary`.
+Pass `--docroot=public`, `--router=router.php`, `-X POST`, `-H "Accept: application/json"`, `-b "session=..."`, `-d '{"id":1}'`, or `--json` when needed. `zendtop request` starts an ephemeral local PHP server on a free loopback port, sends one request, captures the `.ztp` profile, and stops the server automatically.
+
+When profiling via a PHP harness script under `$ZT run` (for example booting Laravel's HTTP kernel and logging in a user before dispatching a route), exclude harness setup queries in `$ZT check` with `--exclude-file=hit_route.php` or `--only-under=app`.
 
 ## 5. Production VPS safety rules
 
