@@ -2,6 +2,30 @@
 
 All notable changes to `zendtop` are documented in this file.
 
+## [0.4.3] - 2026-12-30
+
+Adds agent-friendly CLI views and structured JSON output, separates execution time from PHP file compilation, detects cross-callsite duplicate SQL reads (`[XDUP]`), unifies the docs, Web UI, HTML reports, terminal TUI, and logos around the new crimson ink design, and fixes runtime, TTY, watch, and SQL `EXPLAIN` bugs across Linux, macOS, and Windows.
+
+### CLI, diagnostics, and agent workflows
+
+- Added non-TTY `--tab=overview|sql|flame`, `--json` output for `view`, `run`, `check`, and `diff`, `--app-log` / `--quiet-app` stdout separation, userland `[APP]` hotspots alongside `[HOT]` functions, SQL finding overflow counts, line-number preservation on truncated paths, offending `EXPLAIN` step details in `check --verbose`, and `.ztp` JSON schema documentation in `llms.txt` and `skills/zendtop/SKILL.md`. ([#55](https://github.com/prateekbhujel/zendtop/issues/55), [#57](https://github.com/prateekbhujel/zendtop/issues/57), [#63](https://github.com/prateekbhujel/zendtop/issues/63), [#64](https://github.com/prateekbhujel/zendtop/issues/64), [#66](https://github.com/prateekbhujel/zendtop/issues/66), [#67](https://github.com/prateekbhujel/zendtop/issues/67), [#68](https://github.com/prateekbhujel/zendtop/issues/68))
+- Separated execution time (`Wall - Compile`) from PHP file compile time across CLI `--summary`, `--json`, Markdown diffs, TUI diffs, and HTML/Web UI comparisons, omitting exec deltas when compile timing is missing, nodes were dropped, or multi-process timings overlap. ([#59](https://github.com/prateekbhujel/zendtop/issues/59))
+- Added cross-callsite duplicate SQL read detection (`[XDUP]`) across `--summary`, SQL views, and diagnostics when identical cacheable read queries run from multiple source files/lines in one process, while skipping redacted SQL, parameterized statements, writes, locking reads, and truncated queries. ([#65](https://github.com/prateekbhujel/zendtop/issues/65))
+
+### Ink UX across Terminal, Web UI, HTML reports, and Docs
+
+- Added shared `src/Export/assets/ink.css` styling (`#fa304b` crimson ink marks, grained meters, diagonal hatched tracks, and active tab underlines) across the docs homepage, offline HTML exports, and live Web UI, including relative wall-time meters in the Web UI request list.
+- Aligned the terminal TUI with the ink design: updated crimson accents to `#fa304b`, added crimson-stamped `zendtop` via SGR reverse video (`Ansi::brand()`) while preserving transparent dark/light and 256-color terminal support, switched progress/anatomy bars to stippled `▓` fills over dim `╱` diagonal tracks with underlined active tabs, and added inline wall-time meters in `WatchApp` on wide terminals (`>= 110` cols).
+- Updated brand SVG logos (`demo/icon.svg`, `demo/logo-banner.svg`, `demo/logo-dark.svg`, `demo/logo-light.svg`), regenerated all 8 Web/HTML and PTY terminal screenshots plus `demo/zendtop-demo.gif`, and refreshed the interactive Laravel 13 HTML demos.
+
+### C extension, Windows/POSIX TTY, Watch, and EXPLAIN fixes
+
+- Fixed Windows VT input parsing, lost `ESC` follow-ups, console resize drops, partial writes, and Windows FFI driver delegation (`ext/zendtop_tty.h`, `ZendTopTerminalDriver`), avoided `stream_select()` on Windows `proc_open` pipes in `WebUiProcess`, fixed POSIX stdin EOF spinning at 100% CPU, and fixed `sapi_getenv()` return type compatibility for PHP 8.7 (`ext/zendtop.c`).
+- Fixed sampler signal deferral and `run` `SIGTERM` forwarding, prevented SQLite3 authorizer callbacks from running twice during automatic `EXPLAIN`, removed the 20-level PostgreSQL JSON plan depth limit, and refined PostgreSQL `--no-full-scans` checks for tiny/RLS tables. ([#54](https://github.com/prateekbhujel/zendtop/issues/54), [#56](https://github.com/prateekbhujel/zendtop/issues/56), [#73](https://github.com/prateekbhujel/zendtop/issues/73))
+- Fixed `WatchApp` and `CaptureStore` same-second capture starvation across multi-app directories, replaced-file refresh on same-size/same-second overwrites, unbounded `seqByPath` growth during capture rotation, and dropped an undeclared `ext-ctype` dependency in CLI port/scale parsing. ([#60](https://github.com/prateekbhujel/zendtop/issues/60), [#61](https://github.com/prateekbhujel/zendtop/issues/61), [#62](https://github.com/prateekbhujel/zendtop/issues/62))
+
+[Full diff](https://github.com/prateekbhujel/zendtop/compare/v0.4.2...v0.4.3)
+
 ## [0.4.2] - 2026-12-28
 
 Unifies the Web UI, HTML exports, and TUI around an obsidian and crimson theme, hardens Windows (ConPTY and Git Bash) and cross-distro Linux compatibility (glibc 2.34+ and ARM64), fixes runtime correctness issues across `EXPLAIN`, `scale`, and `leaks`, and makes agent files opt-in in `install.sh`.
