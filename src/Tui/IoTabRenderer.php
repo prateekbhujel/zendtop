@@ -195,6 +195,7 @@ class IoTabRenderer
                     [$flag, $flagColor] = match (true) {
                         RedisGroup::SEVERITY_LOOP === $rg->severity => ['LOOP', Theme::RED],
                         RedisGroup::SEVERITY_FAIL === $rg->severity => ['FAIL', Theme::RED],
+                        RedisGroup::SEVERITY_TIMEOUT === $rg->severity => ['WAIT', Theme::TEAL],
                         RedisGroup::SEVERITY_SLOW === $rg->severity => ['SLOW', Theme::AMBER],
                         'pipeline' === $rg->mode => ['PIPE', Theme::GREEN],
                         'multi' === $rg->mode => ['MLTI', Theme::PURPLE],
@@ -371,6 +372,7 @@ class IoTabRenderer
                 RedisGroup::SEVERITY_LOOP === $rg->severity => sprintf('direct Redis loop (%dx)', $rg->count),
                 $rg->discarded => 'discarded batch',
                 $rg->failed => 'failed execution',
+                $rg->timedOut => 'blocking read timeout (no messages)',
                 RedisGroup::SEVERITY_SLOW === $rg->severity => 'slow Redis (>10ms)',
                 'pipeline' === $rg->mode => 'pipelined batch',
                 'multi' === $rg->mode => 'MULTI/EXEC transaction',

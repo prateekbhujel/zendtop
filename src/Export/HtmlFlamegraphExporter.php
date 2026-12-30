@@ -113,6 +113,8 @@ class HtmlFlamegraphExporter
                 'totalNs' => $rg->totalNs,
                 'avgNs' => $rg->avgNs(),
                 'maxNs' => $rg->maxNs,
+                'timedOut' => $rg->timedOut,
+                'failed' => $rg->failed,
                 'loc' => self::location($rg->file, $rg->line, $rg->caller),
                 'caller' => $rg->displayCaller(),
                 'nodeId' => null !== $resolved ? $resolved->id : null,
@@ -186,9 +188,10 @@ class HtmlFlamegraphExporter
                 $label = QueryNormalizer::normalize($ev->sql, $ev->driver);
                 $kind = 'sql';
             } elseif ($ev instanceof RedisEvent) {
+                $suffix = $ev->failed ? ' [FAILED]' : ($ev->timedOut ? ' [TIMEOUT]' : '');
                 $label = 'direct' === $ev->mode
-                    ? ($ev->keys > 0 ? sprintf('%s (%d keys)', $ev->cmd, $ev->keys) : $ev->cmd)
-                    : sprintf('%s (%d cmds, %d keys)', $ev->cmd, $ev->cmds, $ev->keys);
+                    ? ($ev->keys > 0 ? sprintf('%s%s (%d %s)', $ev->cmd, $suffix, $ev->keys, 1 === $ev->keys ? 'key' : 'keys') : $ev->cmd.$suffix)
+                    : sprintf('%s%s (%d cmds, %d keys)', $ev->cmd, $suffix, $ev->cmds, $ev->keys);
                 $kind = 'redis';
             } else {
                 $label = UrlNormalizer::normalize($ev->url);

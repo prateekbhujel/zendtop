@@ -191,7 +191,7 @@ class Profile
         if (null === $this->redisGroupDtorNotes) {
             $this->redisGroupDtorNotes = $this->buildRedisGroupDtorNotes();
         }
-        $key = $group->mode."\0".$group->cmd."\0".$group->ops."\0".($group->discarded ? '1' : '0')."\0".($group->failed ? '1' : '0')."\0".$group->caller."\0".$group->file."\0".$group->line;
+        $key = RedisGroup::bucketKey($group->mode, $group->cmd, $group->ops, $group->discarded, $group->failed, $group->timedOut, $group->caller, $group->file, $group->line);
 
         return $this->redisGroupDtorNotes[$key] ?? null;
     }
@@ -202,7 +202,7 @@ class Profile
         /** @var array<string, array{total: int, inDtor: int, funcs: array<string, true>, origins: array<string, int>}> $buckets */
         $buckets = [];
         foreach ($this->redisEvents as $ev) {
-            $key = $ev->mode."\0".$ev->cmd."\0".$ev->ops."\0".($ev->discarded ? '1' : '0')."\0".($ev->failed ? '1' : '0')."\0".$ev->caller."\0".$ev->file."\0".$ev->line;
+            $key = RedisGroup::bucketKey($ev->mode, $ev->cmd, $ev->ops, $ev->discarded, $ev->failed, $ev->timedOut, $ev->caller, $ev->file, $ev->line);
             if (!isset($buckets[$key])) {
                 $buckets[$key] = ['total' => 0, 'inDtor' => 0, 'funcs' => [], 'origins' => []];
             }

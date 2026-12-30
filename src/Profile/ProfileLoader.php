@@ -218,6 +218,7 @@ final class ProfileLoader
                 nodeId: isset($r['node']) ? (int) $r['node'] : -1,
                 process: isset($r['process']) ? (int) $r['process'] : ($processes > 1 ? null : 0),
                 dtorCall: isset($r['dtor_call']) ? max(0, (int) $r['dtor_call']) : 0,
+                timedOut: (bool) ($r['timed_out'] ?? false),
             );
         }
 

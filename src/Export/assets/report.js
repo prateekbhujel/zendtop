@@ -331,9 +331,9 @@ window.ZendTopReport = (function () {
         if (chips.length >= 6) break;
       }
       for (const g of (data.redis || [])) {
-        if (g.severity === 'ok' && !g.dtorNote) continue;
-        const tag = g.severity === 'loop' ? 'LOOP' : g.severity === 'fail' ? 'FAIL' : 'SLOW';
-        const cls = (g.severity === 'loop' || g.severity === 'fail') ? 'flag-n1' : 'flag-slow';
+        if ((g.severity === 'ok' || g.severity === 'timeout') && !g.dtorNote) continue;
+        const tag = g.severity === 'loop' ? 'LOOP' : g.severity === 'fail' ? 'FAIL' : g.severity === 'timeout' ? 'WAIT' : 'SLOW';
+        const cls = (g.severity === 'loop' || g.severity === 'fail') ? 'flag-n1' : g.severity === 'timeout' ? 'flag-ok' : 'flag-slow';
         chips.push({ tag, cls, count: `${g.count}x`, loc: g.loc, caller: g.caller, nodeId: g.nodeId, context: `Redis ${tag} ${g.count}x` });
         if (chips.length >= 6) break;
       }
@@ -776,7 +776,7 @@ window.ZendTopReport = (function () {
       if (redis.length) {
         const rows = redis.map((g, idx) => {
           const cls = g.severity === 'loop' || g.severity === 'fail' ? 'flag-n1' : g.severity === 'slow' ? 'flag-slow' : 'flag-ok';
-          const tag = g.severity === 'loop' ? 'LOOP' : g.severity === 'fail' ? 'FAIL' : g.severity === 'slow' ? 'SLOW' : g.mode === 'pipeline' ? 'PIPE' : g.mode === 'multi' ? 'MLTI' : 'OK';
+          const tag = g.severity === 'loop' ? 'LOOP' : g.severity === 'fail' ? 'FAIL' : g.severity === 'timeout' ? 'WAIT' : g.severity === 'slow' ? 'SLOW' : g.mode === 'pipeline' ? 'PIPE' : g.mode === 'multi' ? 'MLTI' : 'OK';
           const dtorHtml = g.dtorNote ? `<div style="margin-top:2px;font-size:11px;color:var(--ochre)">${esc(g.dtorNote)}</div>` : '';
           const linked = g.nodeId !== null && g.nodeId !== undefined;
           const callerLine = g.caller ? `<span class="caller-hint">${esc(g.caller)}</span>` : '';

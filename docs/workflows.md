@@ -39,7 +39,7 @@ One query loads 300 orders. Fetching each customer separately adds 300 more quer
 
 For `curl_exec`, `curl_multi_*`, `file_get_contents`, and HTTP/HTTPS stream functions (`fopen`, `readfile`, `file`, `copy`, `get_headers`), overlapping concurrent calls count elapsed wall time once per process.
 
-For `phpredis` (`Redis` and `RedisCluster`), `zendtop` separates direct commands, multi-key operations (`MGET`, `MSET`, `DEL`, `UNLINK`, `EXISTS`), `pipeline()`, `multi(Redis::PIPELINE)`, `multi()`/`exec()`, `discard()`, and failed batches without capturing keys, values, or credentials.
+For `phpredis` (`Redis` and `RedisCluster`), `zendtop` separates direct commands, multi-key operations (`MGET`, `MSET`, `DEL`, `UNLINK`, `EXISTS`), `pipeline()`, `multi(Redis::PIPELINE)`, `multi()`/`exec()`, `discard()`, and failed batches without capturing keys, values, or credentials. Pass `--redis-streams` (or set `zendtop.redis_streams=1`) to also profile Redis Streams consumer group commands (`XREADGROUP`, `XPENDING`, `XACK`) and distinguish blocking read timeouts (`[WAIT]` / `[TIMEOUT]`) from failed reads (`[FAIL]`) without recording stream keys, group names, or message payloads.
 
 ![Overview highlighting an HTTP call inside a PDO transaction with source line](../demo/screen-6-tx-overview.png)
 
