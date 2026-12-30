@@ -12,6 +12,7 @@ final class Ansi
     public const BOLD = "\e[1m";
     public const DIM = "\e[2m";
     public const UNDERLINE = "\e[4m";
+    public const REVERSE = "\e[7m";
 
     private static bool $trueColor = true;
 
@@ -323,6 +324,19 @@ final class Ansi
         }
 
         return $ansiText.self::RESET;
+    }
+
+    /**
+     * Render `zend` + crimson ink-stamped `top` using SGR reverse video so
+     * transparent dark, light, and 256-color terminals need no solid RGB fill.
+     *
+     * @param array{0: int, 1: int, 2: int}|null $bg
+     */
+    public static function brand(?array $bg = Theme::BAR_BG): string
+    {
+        return self::style(Theme::TEXT_BRIGHT, $bg, true).'zend'
+            .self::style(Theme::CRIMSON, $bg, true).self::REVERSE.'top'.self::RESET
+            .self::bgRgb($bg);
     }
 
     /**

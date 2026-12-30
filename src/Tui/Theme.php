@@ -33,10 +33,10 @@ final class Theme
     /** @var array{0: int, 1: int, 2: int} */
     public const SUBTLE = [112, 110, 124];
 
-    /** @var array{0: int, 1: int, 2: int} Crimson (#e0243c): alerts ([SUBQ], [SCAN], [N+1]), brand top, active focus. */
-    public const CRIMSON = [224, 36, 60];
+    /** @var array{0: int, 1: int, 2: int} Crimson ink (#fa304b): alerts ([SUBQ], [SCAN], [N+1]), brand top, active focus. */
+    public const CRIMSON = [250, 48, 75];
     /** @var array{0: int, 1: int, 2: int} */
-    public const RED = [224, 36, 60];
+    public const RED = [250, 48, 75];
 
     /** @var array{0: int, 1: int, 2: int} Warm ember accent for primary non-alert highlights and app bars. */
     public const BRAND = [198, 92, 36];
