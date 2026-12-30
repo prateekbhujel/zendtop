@@ -4,7 +4,7 @@
 
 <p align="center">
   <a href="https://github.com/prateekbhujel/zendtop/actions/workflows/ci.yml"><img src="https://github.com/prateekbhujel/zendtop/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="https://github.com/prateekbhujel/zendtop/releases/latest"><img src="https://img.shields.io/github/v/release/prateekbhujel/zendtop?color=e0243c&label=release" alt="Latest release"></a>
+  <a href="https://github.com/prateekbhujel/zendtop/releases/latest"><img src="https://img.shields.io/github/v/release/prateekbhujel/zendtop?color=fa304b&label=release" alt="Latest release"></a>
   <a href="https://packagist.org/packages/prateekbhujel/zendtop"><img src="https://img.shields.io/badge/PHP-8.2%20--%208.6-777bb4" alt="PHP 8.2 to 8.6"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-2ea043" alt="MIT license"></a>
 </p>
