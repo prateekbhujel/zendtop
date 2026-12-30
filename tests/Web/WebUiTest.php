@@ -11,11 +11,37 @@ use ZendTop\Tests\TestCase;
 use ZendTop\Tui\Ansi;
 use ZendTop\Tui\WatchApp;
 use ZendTop\Web\CaptureStore;
+use ZendTop\Web\WebUiPage;
 use ZendTop\Web\WebUiProcess;
 use ZendTop\Web\WebUiServer;
 
 final class WebUiTest extends TestCase
 {
+    public function testReportAndLiveViewerShareStylesAndCompareOnlyMeasuredTimes(): void
+    {
+        $cold = ProfileLoader::fromJson('{"version":1,"meta":{"wall_ns":120000000,"compile_ns":80000000,"compile_count":10}}');
+        $warm = ProfileLoader::fromJson('{"version":1,"meta":{"wall_ns":40000000,"compile_ns":0}}');
+        $legacy = ProfileLoader::fromJson('{"version":1,"meta":{"wall_ns":50000000}}');
+
+        $diff = ProfileDiff::compare($cold, $warm);
+        $data = HtmlFlamegraphExporter::buildViewModel($warm, $diff)['diff'];
+        $this->assertSame(40_000_000, $data['beforeExecNs']);
+        $this->assertSame(40_000_000, $data['afterExecNs']);
+        $this->assertSame(80_000_000, $data['beforeCompileNs']);
+        $this->assertSame(0, $data['afterCompileNs']);
+        $partial = HtmlFlamegraphExporter::buildViewModel($legacy, ProfileDiff::compare($cold, $legacy))['diff'];
+        $this->assertNull($partial['afterExecNs']);
+        $this->assertNull($partial['afterCompileNs']);
+
+        $viewer = WebUiPage::render('watch', 'shop');
+        $this->assertStringContainsString('class="ink-meter" aria-hidden="true"', $viewer);
+        foreach ([$viewer, HtmlFlamegraphExporter::export($warm, $diff)] as $html) {
+            $this->assertStringContainsString('--ink-grain:', $html);
+            $this->assertStringContainsString('--ink-hatch:', $html);
+            $this->assertStringContainsString('d.beforeExecNs', $html);
+        }
+    }
+
     public function testCaptureStoreBoundsListHandlesTwoAppsSameFilenameAndPinSurvivesReplaceAndDelete(): void
     {
         $apiDir = $this->tmpDir().'/api';

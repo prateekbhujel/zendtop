@@ -38,6 +38,18 @@ final class MarkdownDiffExporter
         $lines[] = '| Metric | Before | After | Delta |';
         $lines[] = '| :--- | ---: | ---: | ---: |';
         $lines[] = sprintf('| Wall Time | %s | %s | **%s** |', Format::ns($b->wallNs), Format::ns($a->wallNs), Format::deltaPct($b->wallNs, $a->wallNs));
+        $beforeExec = $b->execNs();
+        $afterExec = $a->execNs();
+        if (null !== $beforeExec && null !== $afterExec) {
+            $lines[] = sprintf('| Exec Time | %s | %s | **%s** |', Format::ns($beforeExec), Format::ns($afterExec), Format::deltaPct($beforeExec, $afterExec));
+        }
+        if ($b->compileCount > 0 || $a->compileCount > 0) {
+            $lines[] = sprintf('| Compiled Files | %s | %s | %s |',
+                $b->compileTracked ? sprintf('%d (%s)', $b->compileCount, Format::ns($b->compileNs)) : 'n/a',
+                $a->compileTracked ? sprintf('%d (%s)', $a->compileCount, Format::ns($a->compileNs)) : 'n/a',
+                $b->compileTracked && $a->compileTracked ? '**'.Format::deltaPct($b->compileNs, $a->compileNs).'**' : 'n/a',
+            );
+        }
         if ($b->cpuNs > 0 || $a->cpuNs > 0) {
             $lines[] = sprintf('| CPU Time | %s | %s | **%s** |', Format::ns($b->cpuNs), Format::ns($a->cpuNs), Format::deltaPct($b->cpuNs, $a->cpuNs));
         }
@@ -59,9 +71,6 @@ final class MarkdownDiffExporter
         }
         if ($b->gcRuns > 0 || $a->gcRuns > 0) {
             $lines[] = sprintf('| GC Pauses | %d (%s) | %d (%s) | **%s** |', $b->gcRuns, Format::ns($b->gcNs), $a->gcRuns, Format::ns($a->gcNs), Format::deltaPct($b->gcNs, $a->gcNs));
-        }
-        if ($b->compileCount > 0 || $a->compileCount > 0) {
-            $lines[] = sprintf('| Compiled Files | %d (%s) | %d (%s) | **%s** |', $b->compileCount, Format::ns($b->compileNs), $a->compileCount, Format::ns($a->compileNs), Format::deltaPct($b->compileNs, $a->compileNs));
         }
         $lines[] = '';
         if ([] !== $diff->workChanges) {

@@ -28,6 +28,7 @@ One query loads 300 orders. Fetching each customer separately adds 300 more quer
 | SORT | Filesort or temporary B-tree for `ORDER BY` / `GROUP BY`. Check composite index order. |
 | N+1 | Five or more queries with varying values or placeholders from one line in one process. Batch with `IN (...)` or eager loading (`with()`). |
 | DUP | Identical SQL repeated without writes in between. Can the caller reuse one result? |
+| XDUP | The same read appeared at multiple source locations in one process. Check whether each caller needs it. Zendtop skips redacted SQL and statements with placeholders. |
 | TX | An HTTP call started inside an open PDO, `mysqli`, or `ext-pgsql` transaction. Move external network calls outside the transaction so database locks are not held waiting on HTTP. |
 | LOOP | Three or more calls to one HTTP endpoint, or five or more direct Redis calls, from one line in a process. Numeric URL path IDs group together. |
 | RDS | Direct Redis loops, failed or discarded `MULTI`/`PIPELINE` batches, or slow Redis calls. Keys and values are never recorded. |
@@ -53,6 +54,10 @@ zendtop run -o before.ztp report.php
 zendtop run -o after.ztp report.php
 zendtop diff before.ztp after.ztp
 ```
+
+Compare **Wall** (elapsed time), **Compile** (PHP file compilation) and **Exec** (Wall minus Compile, including I/O). For example, if Wall drops from 120 ms to 50 ms and Compile drops from 80 ms to 10 ms, Exec stays at 40 ms. Zendtop omits the Exec comparison when compile timing is missing, call nodes were dropped or a capture combines processes whose compile times may overlap.
+
+For a warm comparison, run the same read-only workload once before measuring each version. A new CLI process still has startup costs. To measure a warm worker, profile a later job in that worker. Zendtop runs your command once, so you control any repeat that could change data.
 
 Check **Changed calls** in diffs. If `INSERT audit_log` dropped from 6 to 0 after a refactor, verify you did not silently bypass model observers or audit writes. Diffs also surface SQL plan issue changes (`SUBQ`/`SCAN`), Redis direct-vs-batch shifts, HTTP calls inside database transactions, and worker destructor SQL attributed to earlier captures.
 

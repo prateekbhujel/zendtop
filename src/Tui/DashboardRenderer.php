@@ -141,7 +141,7 @@ class DashboardRenderer
             $active = ($state->tab === $id);
             if ($active) {
                 $left .= Ansi::style(Theme::CRIMSON, $bg, true).'▸ '
-                    .Ansi::style(Theme::TEXT_BRIGHT, $bg, true).$num.' '.$label;
+                    .Ansi::UNDERLINE.$num.' '.$label.Ansi::RESET;
                 if (null !== $badge) {
                     $left .= ' '.Ansi::style(Theme::RED, $bg, true).'('.$badge.')';
                 }
@@ -322,7 +322,7 @@ class DashboardRenderer
         $out = '';
         foreach ($segments as $i => $seg) {
             if ($cells[$i] > 0) {
-                $out .= Ansi::style($seg['rgb'], Theme::BG).str_repeat('█', $cells[$i]);
+                $out .= Ansi::style($seg['rgb'], Theme::BG).str_repeat('▓', $cells[$i]);
             }
         }
 

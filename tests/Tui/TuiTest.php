@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace ZendTop\Tests\Tui;
 
+use ZendTop\Profile\Profile;
 use ZendTop\Profile\ProfileDiff;
 use ZendTop\Profile\ProfileLoader;
 use ZendTop\Terminal\WindowsTerminalDriver;
@@ -13,6 +14,7 @@ use ZendTop\Tui\App;
 use ZendTop\Tui\AppState;
 use ZendTop\Tui\DashboardRenderer;
 use ZendTop\Tui\FlamegraphLayout;
+use ZendTop\Tui\Theme;
 use ZendTop\Tui\WatchApp;
 use ZendTop\Tui\WatchEntry;
 
@@ -333,6 +335,50 @@ final class TuiTest extends TestCase
         $frame = Ansi::strip(DashboardRenderer::renderFrame($state, 80, 22));
         $this->assertStringNotContainsString('Tracing settings differ', $frame);
         $this->assertMatchesRegularExpression('/Calls +13 .*? 13 .*?0\.0%/', $frame);
+    }
+
+    public function testActiveTabAndTimingBarsKeepTheirWidthWithoutFillingTheBackground(): void
+    {
+        $profile = ProfileLoader::fromJson('{"version":1,"meta":{"wall_ns":1000000}}');
+        $state = new AppState($profile);
+        try {
+            foreach ([true, false] as $trueColor) {
+                Ansi::setTrueColor($trueColor);
+                foreach ([AppState::TAB_OVERVIEW => '1 Overview', AppState::TAB_SQL => '3 SQL'] as $tab => $label) {
+                    $state->tab = $tab;
+                    $frame = DashboardRenderer::renderFrame($state, 80, 22);
+                    $this->assertSame(1, substr_count($frame, "\e[4m"));
+                    $this->assertStringContainsString(Ansi::style(Theme::CRIMSON, null, true)."▸ \e[4m".$label.Ansi::RESET, $frame);
+                    $this->assertStringNotContainsString('48;2;', $frame);
+                    $this->assertStringNotContainsString('48;5;', $frame);
+                }
+                $bar = Ansi::slimBar(0.4, 5, Theme::CRIMSON);
+                $this->assertSame('▓▓╱╱╱', Ansi::strip($bar));
+                $this->assertSame(5, Ansi::visibleLen($bar));
+            }
+        } finally {
+            Ansi::setTrueColor(true);
+        }
+    }
+
+    public function testCompactDiffSeparatesExecutionFromCompileTime(): void
+    {
+        $before = ProfileLoader::fromJson('{"version":1,"meta":{"wall_ns":12000000,"compile_count":2,"compile_ns":9000000}}');
+        $after = ProfileLoader::fromJson('{"version":1,"meta":{"wall_ns":5000000,"compile_count":1,"compile_ns":1000000}}');
+        $legacy = ProfileLoader::fromJson('{"version":1,"meta":{"wall_ns":8000000,"internals_mode":"all"}}');
+        $merged = ProfileLoader::fromJson('{"version":1,"meta":{"wall_ns":8000000,"compile_count":3,"compile_ns":6000000,"processes":2}}');
+        $render = static function (Profile $b, Profile $a): string {
+            $state = new AppState($a, ProfileDiff::compare($b, $a));
+
+            return Ansi::strip(DashboardRenderer::renderFrame($state, 80, 22));
+        };
+        $this->assertStringContainsString('Exec 3.00ms → 4.00ms · Compile 9.00ms → 1.00ms', $render($before, $after));
+        $mixed = $render($legacy, $after);
+        $this->assertStringContainsString('Exec n/a → 4.00ms · Compile n/a → 1.00ms', $mixed);
+        $this->assertStringContainsString('Tracing settings differ', $mixed);
+        $this->assertStringContainsString('Exec 3.00ms → n/a · Compile 9.00ms → n/a', $render($before, $legacy));
+        $this->assertStringContainsString('Exec n/a → 4.00ms · Compile 6.00ms → 1.00ms', $render($merged, $after));
+        $this->assertStringNotContainsString('Exec ', $render($legacy, $legacy));
     }
 
     public function testCompactDiffAndWatchIncludeGcAndHttp(): void

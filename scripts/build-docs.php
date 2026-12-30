@@ -320,6 +320,7 @@ function renderLayout(string $title, string $activeNav, string $bodyHtml, string
     }
 
     $pageTitle = 'home' === $activeNav ? 'zendtop - PHP profiler with automatic SQL EXPLAIN' : $title.' - zendtop';
+    $inkCss = file_get_contents(__DIR__.'/../src/Export/assets/ink.css');
 
     return <<<HTML
 <!DOCTYPE html>
@@ -337,6 +338,7 @@ try {
 } catch (e) {}
 </script>
 <style>
+{$inkCss}
 :root, html[data-theme="dark"] {
   --bg: #0a0a0d;
   --surface: #111116;
@@ -418,7 +420,6 @@ a:hover { text-decoration: underline; }
   letter-spacing: -0.02em;
   color: var(--ink);
 }
-.brand-accent { color: var(--accent); }
 .brand-icon {
   width: 24px;
   height: 24px;
@@ -614,23 +615,60 @@ img {
   display: block;
   margin: 14px 0;
 }
+.intro {
+  font: 700 clamp(26px, 3.1vw, 39px)/1.3 var(--mono);
+  letter-spacing: -.065em;
+  margin-bottom: 16px;
+}
 .lead {
-  font-size: 16px;
+  font: 15px/1.7 var(--mono);
   color: var(--text);
-  margin-bottom: 18px;
+  max-width: 78ch;
+  margin-bottom: 22px;
+}
+.sample {
+  margin: 32px 0 26px;
+  font: 13px/1.5 var(--mono);
+  font-variant-numeric: tabular-nums;
+}
+.sample h2 {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  margin: 0 0 8px;
+  font: 600 15px/1.5 var(--mono);
+}
+.sample h2 a { font-size: 13px; font-weight: 500; }
+.sample-line {
+  display: grid;
+  align-items: center;
+  grid-template-columns: 13ch 1fr 10ch 10ch;
+  gap: 14px;
+  padding: 6px 0;
+  text-align: right;
+}
+.sample-line > :first-child { text-align: left; }
+.sample-line b { color: var(--ink); }
+.sample-head { color: var(--muted); font-size: inherit; }
+.sample-head > :nth-child(2) { text-align: left; }
+.sample-line .ink-meter { height: 14px; }
+@media (max-width: 600px) {
+  .sample { font-size: 12px; }
+  .sample-line { grid-template-columns: 1fr 9ch 9ch; gap: 6px; }
+  .sample-line .ink-meter { grid-column: 1/-1; grid-row: 2; height: 9px; }
+  .sample-head > :nth-child(2) { display: none; }
 }
 .card-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 12px;
+  gap: 20px 30px;
   margin: 22px 0 26px;
 }
 .card {
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-top: 2px solid var(--accent);
-  border-radius: 4px;
-  padding: 14px 16px;
+  border-top: 1px solid var(--border-strong);
+  padding-top: 12px;
 }
 .card-tag {
   font-family: var(--mono);
@@ -701,7 +739,6 @@ img {
 }
 .tab-btn:hover { color: var(--ink); }
 .tab-btn.active {
-  border-bottom-color: var(--accent);
   color: var(--ink);
   font-weight: 600;
 }
@@ -738,7 +775,10 @@ figcaption { margin-top: 8px; font-size: 13.5px; color: var(--muted); }
   .nav { flex-direction: row; flex-wrap: wrap; gap: 6px 14px; }
   .nav a { border-left: none; padding: 3px 0; background: none; }
   .nav a.active { border-left: none; color: var(--accent-hover); background: none; }
-  .side-meta { display: none; }
+  .side-meta { position: absolute; top: 15px; right: 18px; margin: 0; padding: 0; border: 0; }
+  .side-meta a { display: none; }
+  .sidebar { position: relative; }
+  .brand-row { justify-content: flex-start; gap: 14px; }
   main { padding: 24px 18px 40px; max-width: 100%; }
   h1 { font-size: 24px; }
   .card-grid { grid-template-columns: minmax(0, 1fr); }
@@ -878,36 +918,44 @@ foreach ($views as $label => [$file, $caption]) {
 }
 
 $homeHtml = <<<HTML
-<p class="kicker">PHP 8.2 to 8.6 · zend_observer C extension · MIT</p>
-<h1>Catch bad SQL plans, O(N²) loops, and worker leaks before prod.</h1>
-<p class="lead">Fast on your laptop does not mean safe at 5 million rows. <code>zendtop</code> hooks PHP's native observer API with zero <code>php.ini</code> edits and opens in your terminal or local browser.</p>
+<p class="kicker">PHP 8.2 to 8.6 · zend_observer · MIT</p>
+<h1 class="intro">See where PHP <mark class="ink-mark">spends its time.</mark></h1>
+<p class="lead">Trace a request from a slow SQL query back to the PHP line that called it. Inspect the flamegraph in your terminal or browser, then check the fix in CI.</p>
 
 <div data-tabs id="install">
   <div class="tabs">{$installTabs}</div>
   {$installPanels}
 </div>
-<p>Open <a href="http://127.0.0.1:8000">127.0.0.1:8000</a> to hit your app and inspect live profiles, or run bare <code>zendtop</code> for the interactive menu. <a href="{$baseUrl}/getting-started/">Getting started guide</a></p>
+<p>Visit <a href="http://127.0.0.1:8000">127.0.0.1:8000</a> to capture a request. <a href="{$baseUrl}/getting-started/">Getting started guide</a></p>
+
+<section class="sample" aria-label="Laravel 13 example">
+  <h2>Laravel 13 · GET /orders/report <a href="{$baseUrl}/demo/diff.html">Inspect the diff ↗</a></h2>
+  <div class="sample-line sample-head"><span>Metric</span><span>After / before</span><span>Before</span><span>After</span></div>
+  <div class="sample-line"><span>Wall time</span><span class="ink-meter" aria-hidden="true" style="--share:32.43%"></span><span>20.13 ms</span><b>6.53 ms</b></div>
+  <div class="sample-line"><span>SQL time</span><span class="ink-meter" aria-hidden="true" style="--share:4.83%"></span><span>763.2 µs</span><b>36.9 µs</b></div>
+  <div class="sample-line"><span>SQL queries</span><span class="ink-meter" aria-hidden="true" style="--share:1.10%"></span><span>181</span><b>2</b></div>
+</section>
 
 <div class="card-grid">
   <div class="card">
     <div class="card-tag">SUBQ · SCAN · SORT</div>
-    <h3>Automatic SQL EXPLAIN</h3>
-    <p>Runs read-only <code>EXPLAIN</code> on SQLite, MySQL, and PostgreSQL queries by default to catch correlated subqueries and missing indexes locally and in CI (<code>--no-full-scans</code>).</p>
+    <h3>Read the query plan</h3>
+    <p>See which tables SQLite, MySQL or PostgreSQL scanned and which indexes it used. Follow a query back to its caller.</p>
   </div>
   <div class="card">
     <div class="card-tag">scale · leaks</div>
-    <h3>Scaling &amp; Worker Leak Proof</h3>
-    <p>Classify empirical <code>O(1)</code>, <code>O(N)</code>, and <code>O(N²)</code> growth across sizes with <code>zendtop scale</code>, and prove long-lived worker memory leaks across GC cycles with <code>zendtop leaks</code>.</p>
+    <h3>Test larger workloads</h3>
+    <p>Compare query counts as your input grows. Track memory across jobs to see what a worker keeps after garbage collection.</p>
   </div>
   <div class="card">
     <div class="card-tag">--lines · --sample-only</div>
-    <h3>1ms Line Sampling</h3>
-    <p>Pinpoint exact hot source lines inside large functions via signal-free <code>vm_interrupt</code> sampling, or run low-overhead production sampling compatible with OPcache JIT.</p>
+    <h3>Find the busiest lines</h3>
+    <p>Sample the PHP stack inside a long function. Switch to sample-only mode when you can skip individual calls and I/O events.</p>
   </div>
   <div class="card">
     <div class="card-tag">TUI · Web UI · Agents</div>
-    <h3>Terminal, Browser, and CI</h3>
-    <p>Inspect flamegraphs, classes, and I/O waterfalls in the terminal or loopback browser UI, export offline HTML diffs, or feed compact ~120-token summaries to coding agents.</p>
+    <h3>Check a change</h3>
+    <p>Compare two requests, share an offline report or give a coding agent the short summary. Set query and time budgets in CI.</p>
   </div>
 </div>
 

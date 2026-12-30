@@ -83,7 +83,7 @@ class WebUiPage
           <tr>
             <th>Time</th>
             <th>Request</th>
-            <th class="num">Wall</th>
+            <th class="num" title="Bars are relative to the slowest request in this list">Wall</th>
             <th class="num">Memory</th>
             <th class="num">I/O</th>
             <th>Warnings</th>

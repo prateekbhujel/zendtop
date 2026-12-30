@@ -420,6 +420,7 @@ final class ProfileLoader
             gcFreedBytes: (int) ($meta['gc_freed_bytes'] ?? 0),
             compileCount: (int) ($meta['compile_count'] ?? 0),
             compileNs: (int) ($meta['compile_ns'] ?? 0),
+            compileTracked: isset($meta['compile_ns'], $meta['wall_ns']),
             totalHttp: (int) ($meta['total_http'] ?? \count($httpEvents)),
             totalHttpNs: (int) ($meta['total_http_ns'] ?? array_sum(array_column($httpEvents, 'ns'))),
             httpDropped: (int) ($meta['http_dropped'] ?? 0),

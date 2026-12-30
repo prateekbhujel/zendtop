@@ -85,9 +85,9 @@
 
   function fmtIoSummary(r) {
     const parts = [];
-    if (r.totalSql > 0) parts.push(`${r.totalSql} SQL`);
-    if (r.totalHttp > 0) parts.push(`${r.totalHttp} HTTP`);
-    if (r.totalRedis > 0) parts.push(`${r.totalRedis} Redis`);
+    if (r.totalSql > 0) parts.push(`${r.totalSql}\u00a0SQL`);
+    if (r.totalHttp > 0) parts.push(`${r.totalHttp}\u00a0HTTP`);
+    if (r.totalRedis > 0) parts.push(`${r.totalRedis}\u00a0Redis`);
     return parts.length ? parts.join(' · ') : '0';
   }
 
@@ -255,6 +255,7 @@
     reqTableWrapEl.hidden = state.requests.length === 0;
 
     const pinnedCaptureId = state.pinned ? state.pinned.captureId : null;
+    const maxWallNs = state.requests.reduce((max, r) => Math.max(max, r.wallNs), 1);
     reqTbodyEl.innerHTML = state.requests.map((r, idx) => {
       const sel = r.id === state.selectedId;
       const isPin = r.id === pinnedCaptureId;
@@ -270,7 +271,9 @@
       return `<tr class="req-row${sel ? ' is-selected' : ''}${isPin ? ' is-pinned' : ''}${isNew ? ' is-new' : ''}" data-id="${esc(r.id)}">`
         + `<td class="col-time">${fmtTime(r.startedAt)}</td>`
         + `<td class="col-req"><button type="button" class="req-open" data-id="${esc(r.id)}" data-idx="${idx}">${status}${seqTag}<span>${esc(r.display)}</span>${appTag}${pinTag}</button></td>`
-        + `<td class="num col-wall req-wall">${fmtNs(r.wallNs)}</td>`
+        + `<td class="num col-wall req-wall"><span class="wall-reading">`
+        + `<span class="ink-meter" aria-hidden="true" style="--share:${(100 * r.wallNs / maxWallNs).toFixed(2)}%"></span>`
+        + `${fmtNs(r.wallNs)}</span></td>`
         + `<td class="num col-mem">${fmtB(r.peakMemBytes)}</td>`
         + `<td class="num col-io req-io">${esc(fmtIoSummary(r))}</td>`
         + `<td class="col-warn">${issueBadge(r)}</td>`
