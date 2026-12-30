@@ -501,4 +501,311 @@ PHP);
         $this->assertStringContainsString('[PIPE]', $stdout);
         $this->assertStringContainsString('PIPELINE (8 GET · 8 keys)', $stdout);
     }
+
+    public function testRedisStreamsConsumerGroupEventsBlockingTimeoutVsFailureAndOptInFlag(): void
+    {
+        $workerFile = $this->tmpDir().'/StreamWorker.php';
+        file_put_contents($workerFile, "<?php\nclass StreamWorker {\n    public function poll(): void {}\n}\n");
+
+        // 6 blocking XREADGROUP timeouts (250ms each, > 10ms slow & >= 5 loop threshold)
+        // must classify as SEVERITY_TIMEOUT, never FAIL, SLOW, or LOOP.
+        $events = [];
+        for ($i = 0; $i < 6; $i++) {
+            $events[] = [
+                'cmd' => 'XREADGROUP',
+                'mode' => 'direct',
+                'cmds' => 1,
+                'keys' => 1,
+                'timed_out' => true,
+                'start_ns' => 1_000_000 + $i * 260_000_000,
+                'ns' => 250_000_000,
+                'alloc' => 0,
+                'caller' => 'StreamWorker::poll',
+                'file' => $workerFile,
+                'line' => 3,
+                'node' => 0,
+            ];
+        }
+        $events[] = [
+            'cmd' => 'XREADGROUP',
+            'mode' => 'direct',
+            'cmds' => 1,
+            'keys' => 2,
+            'failed' => true,
+            'start_ns' => 1_600_000_000,
+            'ns' => 1_200_000,
+            'alloc' => 0,
+            'caller' => 'StreamWorker::poll',
+            'file' => $workerFile,
+            'line' => 3,
+            'node' => 0,
+        ];
+        $events[] = [
+            'cmd' => 'XPENDING',
+            'mode' => 'direct',
+            'cmds' => 1,
+            'keys' => 1,
+            'start_ns' => 1_602_000_000,
+            'ns' => 400_000,
+            'alloc' => 0,
+            'caller' => 'StreamWorker::poll',
+            'file' => $workerFile,
+            'line' => 3,
+            'node' => 0,
+        ];
+        $events[] = [
+            'cmd' => 'XACK',
+            'mode' => 'direct',
+            'cmds' => 1,
+            'keys' => 1,
+            'start_ns' => 1_603_000_000,
+            'ns' => 300_000,
+            'alloc' => 0,
+            'caller' => 'StreamWorker::poll',
+            'file' => $workerFile,
+            'line' => 3,
+            'node' => 0,
+        ];
+
+        $ztpPath = $this->tmpDir().'/streams.ztp';
+        file_put_contents($ztpPath, json_encode([
+            'version' => 1,
+            'meta' => [
+                'php_version' => PHP_VERSION,
+                'sapi' => 'cli',
+                'script' => 'StreamWorker.php',
+                'wall_ns' => 1_700_000_000,
+                'peak_mem_bytes' => 2_000_000,
+                'total_calls' => 10,
+                'total_sql' => 0,
+                'total_http' => 0,
+                'total_redis' => \count($events),
+                'total_redis_ns' => 1_501_900_000,
+            ],
+            'funcs' => [['id' => 0, 'name' => 'StreamWorker::poll', 'file' => $workerFile, 'line' => 3, 'internal' => false, 'calls' => 1, 'self_ns' => 10_000_000, 'incl_ns' => 1_700_000_000]],
+            'nodes' => [['id' => 0, 'parent' => -1, 'func' => 0, 'calls' => 1, 'self_ns' => 10_000_000, 'incl_ns' => 1_700_000_000]],
+            'sql' => [],
+            'http' => [],
+            'redis' => $events,
+        ], \JSON_THROW_ON_ERROR));
+
+        $profile = ProfileLoader::loadFile($ztpPath);
+        $groups = $profile->redisGroups();
+        $this->assertCount(4, $groups);
+
+        $byLabel = [];
+        foreach ($groups as $g) {
+            $byLabel[$g->summaryLabel()] = $g;
+        }
+        $this->assertTrue(isset($byLabel['XREADGROUP [FAILED] (2 keys)']));
+        $this->assertSame(RedisGroup::SEVERITY_FAIL, $byLabel['XREADGROUP [FAILED] (2 keys)']->severity);
+        $this->assertTrue(isset($byLabel['XREADGROUP [TIMEOUT] (6 keys)']));
+        $this->assertSame(RedisGroup::SEVERITY_TIMEOUT, $byLabel['XREADGROUP [TIMEOUT] (6 keys)']->severity);
+        $this->assertTrue($byLabel['XREADGROUP [TIMEOUT] (6 keys)']->timedOut);
+        $this->assertFalse($byLabel['XREADGROUP [TIMEOUT] (6 keys)']->failed);
+        $this->assertTrue(isset($byLabel['XPENDING (1 key)']));
+        $this->assertSame(RedisGroup::SEVERITY_OK, $byLabel['XPENDING (1 key)']->severity);
+        $this->assertTrue(isset($byLabel['XACK (1 key)']));
+        $this->assertSame(RedisGroup::SEVERITY_OK, $byLabel['XACK (1 key)']->severity);
+
+        // Diagnostics flag only the failed read, NOT the blocking timeouts.
+        $rdsDiags = array_values(array_filter($profile->diagnostics(), static fn (Diagnostic $d): bool => Diagnostic::KIND_REDIS === $d->kind));
+        $this->assertCount(1, $rdsDiags);
+        $this->assertStringContainsString('FAILED', $rdsDiags[0]->title);
+
+        // Summary shows [WAIT] for blocking timeouts and [FAIL] for errors; --tab=sql lists all 4 commands.
+        [$rcSum, $sumOut] = self::runShell([PHP_BINARY, self::binPath(), 'view', $ztpPath, '--summary']);
+        $this->assertSame(0, $rcSum);
+        $this->assertStringContainsString('[WAIT]', $sumOut);
+        $this->assertStringContainsString('XREADGROUP [TIMEOUT]', $sumOut);
+        $this->assertStringContainsString('[FAIL]', $sumOut);
+        $this->assertStringContainsString('XREADGROUP [FAILED]', $sumOut);
+
+        [$rcTab, $tabOut] = self::runShell([PHP_BINARY, self::binPath(), 'view', $ztpPath, '--tab=sql']);
+        $this->assertSame(0, $rcTab);
+        $this->assertStringContainsString('XPENDING (1 key)', $tabOut);
+        $this->assertStringContainsString('XACK (1 key)', $tabOut);
+
+        [$rcJson, $jsonOut] = self::runShell([PHP_BINARY, self::binPath(), 'view', $ztpPath, '--json']);
+        $this->assertSame(0, $rcJson);
+        $parsed = json_decode($jsonOut, true, 64, \JSON_THROW_ON_ERROR);
+        $timeoutRows = array_values(array_filter($parsed['redis_groups'], static fn (array $r): bool => true === ($r['timed_out'] ?? false)));
+        $this->assertCount(1, $timeoutRows);
+        $this->assertSame('timeout', $timeoutRows[0]['severity']);
+
+        // TUI I/O tab renders WAIT badge and blocking timeout description.
+        $state = new AppState($profile);
+        $state->tab = AppState::TAB_SQL;
+        $state->sqlCursor = 1; // index 0 = FAIL, index 1 = TIMEOUT
+        $frame = Ansi::strip(DashboardRenderer::renderFrame($state, 120, 32));
+        $this->assertStringContainsString('WAIT', $frame);
+        $this->assertStringContainsString('blocking read timeout (no messages)', $frame);
+
+        // HTML export includes timedOut metadata, WAIT badge logic, and [TIMEOUT] waterfall label.
+        $html = HtmlFlamegraphExporter::export($profile);
+        $this->assertStringContainsString('"timedOut":true', $html);
+        $this->assertStringContainsString('XREADGROUP [TIMEOUT]', $html);
+
+        // Multi-process merge preserves timed_out flag.
+        $mergedPath = $this->tmpDir().'/streams-merged.ztp';
+        $this->assertSame(1, ProfileLoader::mergeFilesToFile([$ztpPath], $mergedPath));
+        $merged = ProfileLoader::loadFile($mergedPath);
+        $this->assertTrue($merged->redisEvents[0]->timedOut);
+
+        // CLI --redis-streams enables zendtop.redis_streams=1 while default keeps it off.
+        [$rcDef, $outDef] = self::runShell([
+            PHP_BINARY, self::binPath(), 'run', '--summary', '--',
+            PHP_BINARY, '-r', 'echo "RS=".ini_get("zendtop.redis_streams").PHP_EOL;',
+        ]);
+        $this->assertSame(0, $rcDef);
+        $this->assertStringContainsString('RS=0', $outDef);
+
+        [$rcOpt, $outOpt] = self::runShell([
+            PHP_BINARY, self::binPath(), 'run', '--summary', '--redis-streams', '--',
+            PHP_BINARY, '-r', 'echo "RS=".ini_get("zendtop.redis_streams").PHP_EOL;',
+        ]);
+        $this->assertSame(0, $rcOpt);
+        $this->assertStringContainsString('RS=1', $outOpt);
+    }
+
+    public function testLivePhpRedisStreamsOptInAndTimeoutVsFailure(): void
+    {
+        if (!\extension_loaded('redis')) {
+            $this->markTestSkipped('phpredis extension not installed');
+        }
+
+        $mockServer = $this->tmpDir().'/mock_redis.php';
+        $port = self::allocateFreePort();
+        file_put_contents($mockServer, <<<PHP
+<?php
+\$srv = stream_socket_server('tcp://127.0.0.1:{$port}', \$errno, \$errstr);
+if (!\$srv) { exit(1); }
+stream_set_timeout(\$srv, 5);
+\$readResp = static function (\$conn): ?array {
+    \$line = fgets(\$conn);
+    if (false === \$line) return null;
+    if ('*' !== \$line[0]) return [trim(\$line)];
+    \$n = (int) substr(\$line, 1);
+    \$args = [];
+    for (\$i = 0; \$i < \$n; \$i++) {
+        \$lenLine = fgets(\$conn);
+        if (false === \$lenLine) return null;
+        \$len = (int) substr(\$lenLine, 1);
+        \$data = '';
+        while (strlen(\$data) < \$len + 2) {
+            \$chunk = fread(\$conn, (\$len + 2) - strlen(\$data));
+            if (false === \$chunk || '' === \$chunk) return null;
+            \$data .= \$chunk;
+        }
+        \$args[] = substr(\$data, 0, \$len);
+    }
+    return \$args;
+};
+\$bulk = static fn (string \$s): string => '\$'.strlen(\$s)."\\r\\n".\$s."\\r\\n";
+while (\$conn = @stream_socket_accept(\$srv, 4)) {
+    while (null !== (\$cmd = \$readResp(\$conn))) {
+        \$op = strtoupper(\$cmd[0] ?? '');
+        if ('XADD' === \$op) {
+            fwrite(\$conn, \$bulk('1-0'));
+        } elseif ('XREAD' === \$op) {
+            // Blocking XREAD times out with nil multibulk; non-blocking returns one message.
+            if (in_array('BLOCK', \$cmd, true)) {
+                fwrite(\$conn, "*-1\\r\\n");
+            } else {
+                fwrite(\$conn, "*1\\r\\n*2\\r\\n".\$bulk('secret-stream')."*1\\r\\n*2\\r\\n".\$bulk('1-0')."*2\\r\\n".\$bulk('payload').\$bulk('secret-value'));
+            }
+        } elseif ('XREADGROUP' === \$op) {
+            \$group = \$cmd[2] ?? '';
+            if ('missing-group' === \$group) {
+                fwrite(\$conn, "-NOGROUP No such key or consumer group\\r\\n");
+            } elseif (in_array('BLOCK', \$cmd, true) && 'idle-consumer' === (\$cmd[3] ?? '')) {
+                fwrite(\$conn, "*-1\\r\\n");
+            } else {
+                fwrite(\$conn, "*1\\r\\n*2\\r\\n".\$bulk('secret-stream')."*1\\r\\n*2\\r\\n".\$bulk('1-0')."*2\\r\\n".\$bulk('payload').\$bulk('secret-value'));
+            }
+        } elseif ('XPENDING' === \$op) {
+            fwrite(\$conn, "*4\\r\\n:1\\r\\n".\$bulk('1-0').\$bulk('1-0')."*1\\r\\n*2\\r\\n".\$bulk('secret-worker').\$bulk('1'));
+        } elseif ('XACK' === \$op) {
+            \$id = \$cmd[3] ?? '';
+            fwrite(\$conn, '0-0' === \$id ? ":0\\r\\n" : ":1\\r\\n");
+        } else {
+            fwrite(\$conn, "+OK\\r\\n");
+        }
+    }
+    fclose(\$conn);
+}
+PHP);
+
+        $nullDev = self::nullDevice();
+        $proc = proc_open([PHP_BINARY, $mockServer], [0 => ['file', $nullDev, 'r'], 1 => ['file', $nullDev, 'w'], 2 => ['file', $nullDev, 'w']], $pipes);
+
+        try {
+            $this->assertTrue(self::waitForPort($port));
+            $client = $this->tmpDir().'/stream_client_redis.php';
+            file_put_contents($client, <<<PHP
+<?php
+\$r = new Redis();
+\$r->connect('127.0.0.1', {$port}, 2.0);
+\$r->xAdd('secret-stream', '*', ['payload' => 'secret-value']);
+\$r->xRead(['secret-stream' => '0-0'], 1);
+\$r->xRead(['secret-stream' => '$'], 1, 50);
+\$r->xReadGroup('secret-group', 'secret-worker', ['secret-stream' => '>'], 1, 50);
+\$r->xReadGroup('secret-group', 'idle-consumer', ['secret-stream' => '>'], 1, 50);
+try {
+    \$r->xReadGroup('missing-group', 'secret-worker', ['secret-stream' => '>'], 1, 50);
+} catch (Throwable) {
+}
+\$r->xPending('secret-stream', 'secret-group');
+\$r->xAck('secret-stream', 'secret-group', ['1-0']);
+\$r->xAck('secret-stream', 'secret-group', ['0-0']);
+PHP);
+
+            // Default (opt-in OFF): XADD and XREAD captured, consumer group commands skipped.
+            $offOut = $this->tmpDir().'/redis_streams_off.ztp';
+            [$rcOff, $outOff, $errOff] = self::runShell([
+                PHP_BINARY, '-d', 'extension="'.self::extPath().'"', '-d', 'zendtop.output="'.$offOut.'"', $client,
+            ]);
+            $this->assertSame(0, $rcOff, $errOff."\n".$outOff);
+            $offProf = ProfileLoader::loadFile($offOut);
+            $offCmds = array_map(static fn ($e): string => $e->cmd, $offProf->redisEvents);
+            $this->assertSame(['XADD', 'XREAD', 'XREAD'], $offCmds);
+
+            // Opt-in ON: XREADGROUP, XPENDING, XACK captured, timeouts vs failures separated, no sensitive strings stored.
+            $onOut = $this->tmpDir().'/redis_streams_on.ztp';
+            [$rcOn, $outOn, $errOn] = self::runShell([
+                PHP_BINARY, '-d', 'extension="'.self::extPath().'"', '-d', 'zendtop.redis_streams=1', '-d', 'zendtop.output="'.$onOut.'"', $client,
+            ]);
+            $this->assertSame(0, $rcOn, $errOn."\n".$outOn);
+            $rawOn = (string) file_get_contents($onOut);
+            $this->assertStringNotContainsString('secret-stream', $rawOn);
+            $this->assertStringNotContainsString('secret-group', $rawOn);
+            $this->assertStringNotContainsString('secret-worker', $rawOn);
+            $this->assertStringNotContainsString('secret-value', $rawOn);
+
+            $onProf = ProfileLoader::loadFile($onOut);
+            $onCmds = array_map(static fn ($e): string => $e->cmd, $onProf->redisEvents);
+            $this->assertSame(['XADD', 'XREAD', 'XREAD', 'XREADGROUP', 'XREADGROUP', 'XREADGROUP', 'XPENDING', 'XACK', 'XACK'], $onCmds);
+
+            // XREAD non-blocking: ok; XREAD blocking empty: timed_out.
+            $this->assertFalse($onProf->redisEvents[1]->timedOut);
+            $this->assertFalse($onProf->redisEvents[1]->failed);
+            $this->assertTrue($onProf->redisEvents[2]->timedOut);
+            $this->assertFalse($onProf->redisEvents[2]->failed);
+
+            // XREADGROUP delivered: ok; idle blocking: timed_out; NOGROUP: failed (NOT timed_out).
+            $this->assertFalse($onProf->redisEvents[3]->timedOut);
+            $this->assertFalse($onProf->redisEvents[3]->failed);
+            $this->assertTrue($onProf->redisEvents[4]->timedOut);
+            $this->assertFalse($onProf->redisEvents[4]->failed);
+            $this->assertFalse($onProf->redisEvents[5]->timedOut);
+            $this->assertTrue($onProf->redisEvents[5]->failed);
+
+            // XPENDING ok; XACK returning 1 and 0 both ok (not failed).
+            $this->assertFalse($onProf->redisEvents[6]->failed);
+            $this->assertFalse($onProf->redisEvents[7]->failed);
+            $this->assertFalse($onProf->redisEvents[8]->failed);
+        } finally {
+            self::terminateProcess($proc);
+        }
+    }
 }

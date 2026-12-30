@@ -208,6 +208,7 @@ class SummaryPrinter
             $tag = match (true) {
                 RedisGroup::SEVERITY_LOOP === $rg->severity => '[LOOP]',
                 RedisGroup::SEVERITY_FAIL === $rg->severity => '[FAIL]',
+                RedisGroup::SEVERITY_TIMEOUT === $rg->severity => '[WAIT]',
                 RedisGroup::SEVERITY_SLOW === $rg->severity => '[SLOW]',
                 'pipeline' === $rg->mode => '[PIPE]',
                 'multi' === $rg->mode => '[MLTI]',
@@ -400,6 +401,7 @@ class SummaryPrinter
             $tag = match (true) {
                 RedisGroup::SEVERITY_LOOP === $rg->severity => '[LOOP]',
                 RedisGroup::SEVERITY_FAIL === $rg->severity => '[FAIL]',
+                RedisGroup::SEVERITY_TIMEOUT === $rg->severity => '[WAIT]',
                 RedisGroup::SEVERITY_SLOW === $rg->severity => '[SLOW]',
                 'pipeline' === $rg->mode => '[PIPE]',
                 'multi' === $rg->mode => '[MLTI]',
@@ -526,6 +528,8 @@ class SummaryPrinter
                 'mode' => $rg->mode,
                 'count' => $rg->count,
                 'total_ns' => $rg->totalNs,
+                'timed_out' => $rg->timedOut,
+                'failed' => $rg->failed,
                 'location' => $rg->tableLocation(),
                 'label' => $rg->summaryLabel(),
             ];

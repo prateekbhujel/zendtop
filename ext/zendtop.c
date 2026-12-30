@@ -191,7 +191,10 @@ typedef enum {
     ZT_REDIS_CMD_MULTI_VAR = 8,
     ZT_REDIS_CMD_EVAL = 9,
     ZT_REDIS_CMD_RAW = 10,
-    ZT_REDIS_CMD_NOKEY = 11
+    ZT_REDIS_CMD_NOKEY = 11,
+    ZT_REDIS_CMD_STREAM_READ = 12,
+    ZT_REDIS_CMD_STREAM_READGROUP = 13,
+    ZT_REDIS_CMD_STREAM_GROUP = 14
 } zt_redis_kind;
 
 typedef struct {
@@ -462,6 +465,7 @@ typedef struct {
     uint8_t mode; /* 0 = direct, 1 = multi, 2 = pipeline */
     bool discarded;
     bool failed;
+    bool timed_out;
     uint8_t tx_flags;
     uint32_t cmds;
     uint32_t keys;
@@ -713,6 +717,8 @@ ZEND_BEGIN_MODULE_GLOBALS(zendtop)
 
     /* Automatic SQL EXPLAIN plan capture (safe, read-only, deduplicated). */
     bool ini_explain;
+    bool ini_redis_streams;
+    bool redis_streams_enabled;
     bool explain_enabled;
     bool in_explain;
     uint64_t explain_ns;
@@ -1829,6 +1835,17 @@ static zt_redis_kind zt_classify_redis_func(zend_function *func) {
         || strcasecmp(fn, "time") == 0
         || strcasecmp(fn, "unwatch") == 0) {
         return ZT_REDIS_CMD_NOKEY;
+    }
+    if (ZTG(redis_streams_enabled)) {
+        if (strcasecmp(fn, "xRead") == 0) {
+            return ZT_REDIS_CMD_STREAM_READ;
+        }
+        if (strcasecmp(fn, "xReadGroup") == 0) {
+            return ZT_REDIS_CMD_STREAM_READGROUP;
+        }
+        if (strcasecmp(fn, "xPending") == 0 || strcasecmp(fn, "xAck") == 0) {
+            return ZT_REDIS_CMD_STREAM_GROUP;
+        }
     }
     if (strcasecmp(fn, "get") == 0
         || strcasecmp(fn, "set") == 0
@@ -3400,6 +3417,7 @@ static void zt_append_redis_event(
     uint8_t mode,
     bool discarded,
     bool failed,
+    bool timed_out,
     uint32_t cmds,
     uint32_t keys,
     uint64_t start_offset_ns,
@@ -3435,6 +3453,7 @@ static void zt_redis_batch_zval_dtor(zval *zv) {
                 b->primary_cmd,
                 b->mode,
                 true,
+                false,
                 false,
                 b->queued_cmds,
                 b->queued_keys,
@@ -3552,12 +3571,22 @@ static void zt_redis_format_cmd(zend_execute_data *ex, zt_redis_kind kind, char 
 
 static uint32_t zt_redis_key_count(zend_execute_data *ex, zt_redis_kind kind) {
     uint32_t nargs = ZEND_CALL_NUM_ARGS(ex);
-    if (kind == ZT_REDIS_CMD_SINGLE) {
+    if (kind == ZT_REDIS_CMD_SINGLE || kind == ZT_REDIS_CMD_STREAM_GROUP) {
         return nargs >= 1 ? 1U : 0U;
     }
-    if (kind == ZT_REDIS_CMD_MULTI_ARR) {
+    if (kind == ZT_REDIS_CMD_MULTI_ARR || kind == ZT_REDIS_CMD_STREAM_READ) {
         if (nargs >= 1) {
             zval *a = ZEND_CALL_ARG(ex, 1);
+            ZVAL_DEREF(a);
+            if (Z_TYPE_P(a) == IS_ARRAY) {
+                return zend_hash_num_elements(Z_ARRVAL_P(a));
+            }
+        }
+        return 0U;
+    }
+    if (kind == ZT_REDIS_CMD_STREAM_READGROUP) {
+        if (nargs >= 3) {
+            zval *a = ZEND_CALL_ARG(ex, 3);
             ZVAL_DEREF(a);
             if (Z_TYPE_P(a) == IS_ARRAY) {
                 return zend_hash_num_elements(Z_ARRVAL_P(a));
@@ -3588,12 +3617,25 @@ static uint32_t zt_redis_key_count(zend_execute_data *ex, zt_redis_kind kind) {
     return 0U;
 }
 
+static bool zt_redis_is_blocking_stream_read(zend_execute_data *ex, zt_redis_kind kind) {
+    uint32_t block_arg_idx = (kind == ZT_REDIS_CMD_STREAM_READ)
+        ? 3U
+        : ((kind == ZT_REDIS_CMD_STREAM_READGROUP) ? 5U : 0U);
+    if (block_arg_idx == 0U || ZEND_CALL_NUM_ARGS(ex) < block_arg_idx) {
+        return false;
+    }
+    zval *arg = ZEND_CALL_ARG(ex, block_arg_idx);
+    ZVAL_DEREF(arg);
+    return Z_TYPE_P(arg) == IS_LONG && Z_LVAL_P(arg) >= 0;
+}
+
 static void zt_append_redis_event(
     const char *cmd,
     const char *ops,
     uint8_t mode,
     bool discarded,
     bool failed,
+    bool timed_out,
     uint32_t cmds,
     uint32_t keys,
     uint64_t start_offset_ns,
@@ -3632,6 +3674,7 @@ static void zt_append_redis_event(
     ev->mode = mode;
     ev->discarded = discarded;
     ev->failed = failed;
+    ev->timed_out = timed_out;
     ev->tx_flags = tx_flags;
     ev->cmds = cmds;
     ev->keys = keys;
@@ -3671,6 +3714,7 @@ static void zt_redis_flush_abandoned(void) {
                 b->primary_cmd,
                 b->mode,
                 true,
+                false,
                 false,
                 b->queued_cmds,
                 b->queued_keys,
@@ -3871,6 +3915,7 @@ static void zt_handle_redis(
             mode,
             discarded,
             failed,
+            false,
             cmds,
             keys,
             ev_start_ns,
@@ -3911,6 +3956,31 @@ static void zt_handle_redis(
         return;
     }
 
+    bool is_failed = (EG(exception) != NULL);
+    bool is_timed_out = false;
+    if (kind == ZT_REDIS_CMD_STREAM_READ || kind == ZT_REDIS_CMD_STREAM_READGROUP) {
+        zval *rv = retval;
+        if (rv) {
+            ZVAL_DEREF(rv);
+        }
+        if (!rv || Z_TYPE_P(rv) == IS_FALSE) {
+            is_failed = true;
+        } else if (!is_failed && zt_redis_is_blocking_stream_read(ex, kind)) {
+            if (Z_TYPE_P(rv) == IS_NULL
+                || (Z_TYPE_P(rv) == IS_ARRAY && zend_hash_num_elements(Z_ARRVAL_P(rv)) == 0)) {
+                is_timed_out = true;
+            }
+        }
+    } else if (kind == ZT_REDIS_CMD_STREAM_GROUP) {
+        zval *rv = retval;
+        if (rv) {
+            ZVAL_DEREF(rv);
+        }
+        if (!rv || Z_TYPE_P(rv) == IS_FALSE) {
+            is_failed = true;
+        }
+    }
+
     char *caller_name = NULL;
     size_t caller_name_len = 0;
     const char *caller_file = "";
@@ -3923,7 +3993,8 @@ static void zt_handle_redis(
         "",
         0,
         false,
-        EG(exception) != NULL,
+        is_failed,
+        is_timed_out,
         1U,
         key_count,
         start_offset_ns,
@@ -6266,6 +6337,9 @@ static bool zt_flush_profile(void) {
         if (ev->failed) {
             fputs(",\"failed\":true", fp);
         }
+        if (ev->timed_out) {
+            fputs(",\"timed_out\":true", fp);
+        }
         if (ev->tx_flags) {
             const char *tx_drv = (ev->tx_flags == ZT_TX_FLAG_PDO)
                 ? "pdo"
@@ -6742,6 +6816,16 @@ static bool zt_start_session(
         }
         ZTG(explain_enabled) = exp && !ZTG(sample_only);
     }
+    {
+        bool rs = ZTG(ini_redis_streams);
+        if (!rs && !has_ini_scope) {
+            const char *env_rs = getenv("ZENDTOP_REDIS_STREAMS");
+            if (env_rs && strcmp(env_rs, "1") == 0) {
+                rs = true;
+            }
+        }
+        ZTG(redis_streams_enabled) = rs;
+    }
 
     zt_begin_capture(programmatic);
     return true;
@@ -7016,6 +7100,7 @@ PHP_INI_BEGIN()
     STD_PHP_INI_ENTRY("zendtop.sample_interval_ms", "0", PHP_INI_SYSTEM, OnUpdateLongGEZero, ini_sample_interval_ms, zend_zendtop_globals, zendtop_globals)
     STD_PHP_INI_ENTRY("zendtop.sample_only", "0", PHP_INI_SYSTEM, OnUpdateBool, ini_sample_only, zend_zendtop_globals, zendtop_globals)
     STD_PHP_INI_ENTRY("zendtop.explain", "0", PHP_INI_SYSTEM, OnUpdateBool, ini_explain, zend_zendtop_globals, zendtop_globals)
+    STD_PHP_INI_ENTRY("zendtop.redis_streams", "0", PHP_INI_SYSTEM, OnUpdateBool, ini_redis_streams, zend_zendtop_globals, zendtop_globals)
 PHP_INI_END()
 
 static bool zt_consttime_eq(const char *a, size_t a_len, const char *b, size_t b_len) {
@@ -7215,6 +7300,7 @@ static PHP_RINIT_FUNCTION(zendtop) {
     ZTG(line_sample_ht) = NULL;
     ZTG(explain_enabled) = false;
     ZTG(in_explain) = false;
+    ZTG(redis_streams_enabled) = false;
     ZTG(explain_ns) = 0;
     ZTG(explain_cpu_ns) = 0;
     ZTG(sql_plans) = NULL;
@@ -7242,6 +7328,16 @@ static PHP_RINIT_FUNCTION(zendtop) {
             }
         }
         ZTG(explain_enabled) = exp && !ZTG(sample_only);
+    }
+    {
+        bool rs = ZTG(ini_redis_streams);
+        if (!rs && !has_ini_scope) {
+            const char *env_rs = getenv("ZENDTOP_REDIS_STREAMS");
+            if (env_rs && strcmp(env_rs, "1") == 0) {
+                rs = true;
+            }
+        }
+        ZTG(redis_streams_enabled) = rs;
     }
     bool worker_mode = ZTG(ini_worker);
     if (!worker_mode && !has_ini_scope) {
@@ -7308,6 +7404,7 @@ static PHP_RSHUTDOWN_FUNCTION(zendtop) {
     zt_explain_free_request_maps();
     ZTG(explain_enabled) = false;
     ZTG(in_explain) = false;
+    ZTG(redis_streams_enabled) = false;
     zt_free_extra_internals();
     ZTG(worker_armed) = false;
     ZTG(observe_all_internals) = false;

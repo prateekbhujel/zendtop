@@ -24,5 +24,6 @@ final readonly class RedisEvent
         public int $nodeId = -1,
         public ?int $process = 0,
         public int $dtorCall = 0,
+        public bool $timedOut = false,
     ) {}
 }

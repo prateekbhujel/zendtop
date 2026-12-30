@@ -12,6 +12,7 @@ final readonly class RedisGroup
     public const SEVERITY_SLOW = 'slow';
     public const SEVERITY_LOOP = 'loop';
     public const SEVERITY_FAIL = 'fail';
+    public const SEVERITY_TIMEOUT = 'timeout';
 
     public function __construct(
         public string $cmd,
@@ -31,7 +32,22 @@ final readonly class RedisGroup
         public string $severity,
         public int $nodeId = -1,
         public int $inTxCount = 0,
+        public bool $timedOut = false,
     ) {}
+
+    public static function bucketKey(
+        string $mode,
+        string $cmd,
+        string $ops,
+        bool $discarded,
+        bool $failed,
+        bool $timedOut,
+        string $caller,
+        string $file,
+        int $line,
+    ): string {
+        return $mode."\0".$cmd."\0".$ops."\0".($discarded ? '1' : '0')."\0".($failed ? '1' : '0')."\0".($timedOut ? '1' : '0')."\0".$caller."\0".$file."\0".$line;
+    }
 
     public function avgNs(): int
     {
@@ -82,6 +98,8 @@ final readonly class RedisGroup
         $head = $this->cmd;
         if ($this->failed) {
             $head .= ' [FAILED]';
+        } elseif ($this->timedOut) {
+            $head .= ' [TIMEOUT]';
         }
         if ($this->totalKeys > 0) {
             return sprintf('%s (%s %s)', $head, Format::count($this->totalKeys), 1 === $this->totalKeys ? 'key' : 'keys');
@@ -96,11 +114,11 @@ final readonly class RedisGroup
      */
     public static function analyze(array $events, int $loopThreshold = 5, int $slowNs = 10_000_000): array
     {
-        /** @var array<string, array{cmd: string, mode: string, ops: string, discarded: bool, failed: bool, caller: string, file: string, line: int, count: int, totalCmds: int, totalKeys: int, totalNs: int, maxNs: int, totalAlloc: int, perProc: array<int, int>, nodeNs: array<int, int>, inTxCount: int}> $buckets */
+        /** @var array<string, array{cmd: string, mode: string, ops: string, discarded: bool, failed: bool, timedOut: bool, caller: string, file: string, line: int, count: int, totalCmds: int, totalKeys: int, totalNs: int, maxNs: int, totalAlloc: int, perProc: array<int, int>, nodeNs: array<int, int>, inTxCount: int}> $buckets */
         $buckets = [];
 
         foreach ($events as $ev) {
-            $key = $ev->mode."\0".$ev->cmd."\0".$ev->ops."\0".($ev->discarded ? '1' : '0')."\0".($ev->failed ? '1' : '0')."\0".$ev->caller."\0".$ev->file."\0".$ev->line;
+            $key = self::bucketKey($ev->mode, $ev->cmd, $ev->ops, $ev->discarded, $ev->failed, $ev->timedOut, $ev->caller, $ev->file, $ev->line);
             if (!isset($buckets[$key])) {
                 $buckets[$key] = [
                     'cmd' => $ev->cmd,
@@ -108,6 +126,7 @@ final readonly class RedisGroup
                     'ops' => $ev->ops,
                     'discarded' => $ev->discarded,
                     'failed' => $ev->failed,
+                    'timedOut' => $ev->timedOut,
                     'caller' => $ev->caller,
                     'file' => $ev->file,
                     'line' => $ev->line,
@@ -146,6 +165,8 @@ final readonly class RedisGroup
             $maxPerProc = [] !== $b['perProc'] ? max($b['perProc']) : 0;
             if ($b['failed'] || $b['discarded']) {
                 $severity = self::SEVERITY_FAIL;
+            } elseif ($b['timedOut']) {
+                $severity = self::SEVERITY_TIMEOUT;
             } elseif ('direct' === $b['mode'] && $maxPerProc >= $loopThreshold) {
                 $severity = self::SEVERITY_LOOP;
             } elseif ($b['maxNs'] >= $slowNs) {
@@ -178,6 +199,7 @@ final readonly class RedisGroup
                 severity: $severity,
                 nodeId: $nodeId,
                 inTxCount: $b['inTxCount'],
+                timedOut: $b['timedOut'],
             );
         }
 
@@ -186,7 +208,8 @@ final readonly class RedisGroup
                 self::SEVERITY_LOOP => 0,
                 self::SEVERITY_FAIL => 1,
                 self::SEVERITY_SLOW => 2,
-                default => 3,
+                self::SEVERITY_TIMEOUT => 3,
+                default => 4,
             };
 
             return ($rank($a->severity) <=> $rank($b->severity))

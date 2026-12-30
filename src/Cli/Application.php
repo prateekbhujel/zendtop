@@ -202,6 +202,7 @@ class Application
         $sampleMs = 0;
         $sampleOnly = false;
         $noExplain = false;
+        $redisStreams = false;
         $appOnly = false;
         $initialTab = null;
         $initialTabRaw = null;
@@ -219,7 +220,7 @@ class Application
                 continue;
             }
             if ('-h' === $a || '--help' === $a) {
-                fwrite(\STDOUT, "Usage: zendtop run [-o saved.ztp] [--summary] [--json] [--app-only] [--app-log=file.log|--quiet-app] [--html=flame.html] [--tab=overview|flame|sql] [--lines] [--sample-ms=N] [--sample-only] [--no-explain] [--internals=fn*] [--all-internals] [--] <script.php | php ...>\n");
+                fwrite(\STDOUT, "Usage: zendtop run [-o saved.ztp] [--summary] [--json] [--app-only] [--app-log=file.log|--quiet-app] [--html=flame.html] [--tab=overview|flame|sql] [--lines] [--sample-ms=N] [--sample-only] [--no-explain] [--redis-streams] [--internals=fn*] [--all-internals] [--] <script.php | php ...>\n");
 
                 return 0;
             }
@@ -274,6 +275,10 @@ class Application
             }
             if ('--no-explain' === $a) {
                 $noExplain = true;
+                continue;
+            }
+            if ('--redis-streams' === $a) {
+                $redisStreams = true;
                 continue;
             }
             if ('--app-only' === $a) {
@@ -362,6 +367,9 @@ class Application
             if ($noExplain) {
                 $preserved[] = '--no-explain';
             }
+            if ($redisStreams) {
+                $preserved[] = '--redis-streams';
+            }
             if ($appOnly) {
                 $preserved[] = '--app-only';
             }
@@ -406,6 +414,7 @@ class Application
         }
 
         $enableExplain = !$sampleOnly && !$noExplain && '0' !== trim((string) getenv('ZENDTOP_EXPLAIN'));
+        $enableRedisStreams = $redisStreams || '1' === trim((string) getenv('ZENDTOP_REDIS_STREAMS'));
         $prepared = $this->prepareProcessCapture(
             $cmdTokens,
             $runDir,
@@ -416,6 +425,8 @@ class Application
             $internalsSpec,
             $sampleMs,
             $sampleOnly,
+            [],
+            $enableRedisStreams,
         );
         if (null === $prepared) {
             self::removeDirRecursive($runDir);
@@ -634,6 +645,7 @@ class Application
         $sampleMs = 0;
         $sampleOnly = false;
         $noExplain = false;
+        $redisStreams = false;
         $webEnabled = false;
         $webPort = 0;
         $webStrictPort = false;
@@ -641,7 +653,7 @@ class Application
         for ($i = 0, $n = \count($args); $i < $n; $i++) {
             $a = $args[$i];
             if ('-h' === $a || '--help' === $a) {
-                fwrite(\STDOUT, "Usage: zendtop serve [--host=127.0.0.1] [--port=8000] [--docroot=public] [--web[=PORT]] [--lines] [--sample-ms=2] [--sample-only] [--no-explain] [--internals=fn*] [--all-internals] [router.php]\n");
+                fwrite(\STDOUT, "Usage: zendtop serve [--host=127.0.0.1] [--port=8000] [--docroot=public] [--web[=PORT]] [--lines] [--sample-ms=2] [--sample-only] [--no-explain] [--redis-streams] [--internals=fn*] [--all-internals] [router.php]\n");
 
                 return 0;
             }
@@ -678,6 +690,8 @@ class Application
                 $sampleMs = $sampleMs > 0 ? $sampleMs : 2;
             } elseif ('--no-explain' === $a) {
                 $noExplain = true;
+            } elseif ('--redis-streams' === $a) {
+                $redisStreams = true;
             } elseif ('--sample-ms' === $a) {
                 $sampleMs = max(1, min(1000, (int) ($args[++$i] ?? 2)));
             } elseif (str_starts_with($a, '--sample-ms=')) {
@@ -743,6 +757,7 @@ class Application
         }
 
         $enableExplain = !$sampleOnly && !$noExplain && '0' !== trim((string) getenv('ZENDTOP_EXPLAIN'));
+        $enableRedisStreams = $redisStreams || '1' === trim((string) getenv('ZENDTOP_REDIS_STREAMS'));
 
         $serverCmd = [PHP_BINARY];
         if (null !== $extPath) {
@@ -757,6 +772,10 @@ class Application
         $serverCmd[] = 'zendtop.trigger=';
         $serverCmd[] = '-d';
         $serverCmd[] = 'zendtop.explain='.($enableExplain ? '1' : '0');
+        if ($enableRedisStreams) {
+            $serverCmd[] = '-d';
+            $serverCmd[] = 'zendtop.redis_streams=1';
+        }
         foreach (self::CAPTURE_SETTINGS as $setting) {
             $serverCmd[] = '-d';
             $serverCmd[] = $setting;
@@ -786,7 +805,7 @@ class Application
         }
 
         $env = getenv();
-        unset($env['ZENDTOP_OUT'], $env['ZENDTOP_TRIGGER'], $env['ZENDTOP_INTERNALS'], $env['ZENDTOP_ALL_INTERNALS'], $env['ZENDTOP_SAMPLE_MS'], $env['ZENDTOP_SAMPLE_ONLY'], $env['ZENDTOP_EXPLAIN']);
+        unset($env['ZENDTOP_OUT'], $env['ZENDTOP_TRIGGER'], $env['ZENDTOP_INTERNALS'], $env['ZENDTOP_ALL_INTERNALS'], $env['ZENDTOP_SAMPLE_MS'], $env['ZENDTOP_SAMPLE_ONLY'], $env['ZENDTOP_EXPLAIN'], $env['ZENDTOP_REDIS_STREAMS']);
         $env['ZENDTOP_OUT_DIR'] = $watchDir;
         if ($allInternals) {
             $env['ZENDTOP_ALL_INTERNALS'] = '1';
@@ -802,6 +821,9 @@ class Application
         }
         if ($enableExplain) {
             $env['ZENDTOP_EXPLAIN'] = '1';
+        }
+        if ($enableRedisStreams) {
+            $env['ZENDTOP_REDIS_STREAMS'] = '1';
         }
 
         $nullDev = 'Windows' === \PHP_OS_FAMILY ? 'NUL' : '/dev/null';
@@ -1617,7 +1639,7 @@ TEXT);
 
   serve      --host=127.0.0.1  --port=8000  --docroot=public  --web[=PORT]  [router.php]
   request    -X GET  -H "K: V"  -b "k=v"  -d BODY  --docroot=public  --router=FILE  -o out.ztp  <path>
-  serve/run  --lines  --sample-ms=2  --sample-only  --no-explain  --internals=ob_*  --all-internals
+  serve/run  --lines  --sample-ms=2  --sample-only  --no-explain  --redis-streams  --internals=ob_*  --all-internals
   run        -o saved.ztp  --html=report.html  -- php <command>
   run/view   --summary  --tab=overview|flame|sql
   diff       --markdown
@@ -2600,6 +2622,7 @@ PHP;
         int $sampleMs = 0,
         bool $sampleOnly = false,
         array $extraEnv = [],
+        bool $redisStreams = false,
     ): ?array {
         $iniDir = $runDir.\DIRECTORY_SEPARATOR.'ini';
         if (!@mkdir($iniDir, 0700, true)) {
@@ -2618,6 +2641,9 @@ PHP;
         $iniLines[] = 'zendtop.max_files=0';
         $iniLines[] = 'zendtop.trigger=""';
         $iniLines[] = 'zendtop.explain='.($enableExplain ? '1' : '0');
+        if ($redisStreams) {
+            $iniLines[] = 'zendtop.redis_streams=1';
+        }
         array_push($iniLines, ...self::CAPTURE_SETTINGS);
         if ($allInternals) {
             $iniLines[] = 'zendtop.all_internals=1';
@@ -2648,10 +2674,11 @@ PHP;
             $usesNoIni ? $sampleMs : 0,
             $usesNoIni && $sampleOnly,
             $usesNoIni ? $enableExplain : null,
+            $usesNoIni && $redisStreams,
         );
 
         $env = getenv();
-        unset($env['ZENDTOP_OUT'], $env['ZENDTOP_TRIGGER'], $env['ZENDTOP_INTERNALS'], $env['ZENDTOP_ALL_INTERNALS'], $env['ZENDTOP_SAMPLE_MS'], $env['ZENDTOP_SAMPLE_ONLY'], $env['ZENDTOP_EXPLAIN']);
+        unset($env['ZENDTOP_OUT'], $env['ZENDTOP_TRIGGER'], $env['ZENDTOP_INTERNALS'], $env['ZENDTOP_ALL_INTERNALS'], $env['ZENDTOP_SAMPLE_MS'], $env['ZENDTOP_SAMPLE_ONLY'], $env['ZENDTOP_EXPLAIN'], $env['ZENDTOP_REDIS_STREAMS']);
         $env['ZENDTOP_OUT_DIR'] = $runDir;
         $existingScan = getenv('PHP_INI_SCAN_DIR');
         foreach (array_keys($env) as $envKey) {
@@ -2683,6 +2710,9 @@ PHP;
         if ($enableExplain) {
             $env['ZENDTOP_EXPLAIN'] = '1';
         }
+        if ($redisStreams) {
+            $env['ZENDTOP_REDIS_STREAMS'] = '1';
+        }
         foreach ($extraEnv as $k => $v) {
             $env[$k] = $v;
         }
@@ -2703,6 +2733,7 @@ PHP;
         int $sampleMs = 0,
         bool $sampleOnly = false,
         ?bool $explain = null,
+        bool $redisStreams = false,
     ): array {
         $flags = [];
         if (null !== $extPath) {
@@ -2741,6 +2772,10 @@ PHP;
             if ($sampleOnly) {
                 $flags[] = '-d';
                 $flags[] = 'zendtop.sample_only=1';
+            }
+            if ($redisStreams) {
+                $flags[] = '-d';
+                $flags[] = 'zendtop.redis_streams=1';
             }
         }
 

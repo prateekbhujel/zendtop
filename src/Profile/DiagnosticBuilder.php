@@ -357,7 +357,7 @@ class DiagnosticBuilder
 
         // 3c. Redis direct loops, failed/discarded batches, or slow Redis calls
         foreach ($profile->redisGroups() as $idx => $rg) {
-            if (RedisGroup::SEVERITY_OK === $rg->severity) {
+            if (RedisGroup::SEVERITY_OK === $rg->severity || RedisGroup::SEVERITY_TIMEOUT === $rg->severity) {
                 continue;
             }
             $coveredCallers[$rg->caller] = true;

@@ -36,6 +36,7 @@ final class RequestCommand
         $sampleMs = 0;
         $sampleOnly = false;
         $noExplain = false;
+        $redisStreams = false;
         $positionals = [];
 
         $usage = <<<'TEXT'
@@ -67,6 +68,7 @@ Options:
   --sample-ms=N                Line sampling interval in ms (1-1000)
   --sample-only                Sample-only mode without per-call observer hooks
   --no-explain                 Disable automatic SQL EXPLAIN
+  --redis-streams              Enable Redis Streams consumer group profiling
   --internals=fn*              Trace specific internal PHP functions
   --all-internals              Trace all internal PHP functions
 
@@ -127,6 +129,10 @@ TEXT;
             }
             if ('--no-explain' === $a) {
                 $noExplain = true;
+                continue;
+            }
+            if ('--redis-streams' === $a) {
+                $redisStreams = true;
                 continue;
             }
 
@@ -382,6 +388,7 @@ TEXT;
             }
 
             $enableExplain = !$sampleOnly && !$noExplain && '0' !== trim((string) getenv('ZENDTOP_EXPLAIN'));
+            $enableRedisStreams = $redisStreams || '1' === trim((string) getenv('ZENDTOP_REDIS_STREAMS'));
             $internalsSpec = implode(',', $extraInternals);
             $bindAddr = str_contains($host, ':') && !str_starts_with($host, '[') ? "[{$host}]:{$port}" : "{$host}:{$port}";
 
@@ -400,6 +407,10 @@ TEXT;
             $serverCmd[] = 'zendtop.trigger=';
             $serverCmd[] = '-d';
             $serverCmd[] = 'zendtop.explain='.($enableExplain ? '1' : '0');
+            if ($enableRedisStreams) {
+                $serverCmd[] = '-d';
+                $serverCmd[] = 'zendtop.redis_streams=1';
+            }
             foreach (Application::CAPTURE_SETTINGS as $setting) {
                 $serverCmd[] = '-d';
                 $serverCmd[] = $setting;
@@ -429,7 +440,7 @@ TEXT;
             }
 
             $env = getenv();
-            unset($env['ZENDTOP_OUT'], $env['ZENDTOP_TRIGGER'], $env['ZENDTOP_INTERNALS'], $env['ZENDTOP_ALL_INTERNALS'], $env['ZENDTOP_SAMPLE_MS'], $env['ZENDTOP_SAMPLE_ONLY'], $env['ZENDTOP_EXPLAIN']);
+            unset($env['ZENDTOP_OUT'], $env['ZENDTOP_TRIGGER'], $env['ZENDTOP_INTERNALS'], $env['ZENDTOP_ALL_INTERNALS'], $env['ZENDTOP_SAMPLE_MS'], $env['ZENDTOP_SAMPLE_ONLY'], $env['ZENDTOP_EXPLAIN'], $env['ZENDTOP_REDIS_STREAMS']);
             $env['ZENDTOP_OUT_DIR'] = $watchDir;
             if ($allInternals) {
                 $env['ZENDTOP_ALL_INTERNALS'] = '1';
@@ -445,6 +456,9 @@ TEXT;
             }
             if ($enableExplain) {
                 $env['ZENDTOP_EXPLAIN'] = '1';
+            }
+            if ($enableRedisStreams) {
+                $env['ZENDTOP_REDIS_STREAMS'] = '1';
             }
 
             $nullDev = 'Windows' === \PHP_OS_FAMILY ? 'NUL' : '/dev/null';

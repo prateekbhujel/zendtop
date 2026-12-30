@@ -47,7 +47,7 @@ On a fresh install, run `$ZT run --summary -- php -r "echo PHP_VERSION, PHP_EOL;
    ```sh
    $ZT run --summary -o /tmp/zt-before.ztp -- php artisan test --filter=OrderControllerTest
    ```
-   `--summary` (and piped non-TTY runs) prints a compact ~8-12 line summary (~120 tokens): wall, exec (wall minus compile), and CPU time, peak RAM, GC pauses, file compiles, SQL/HTTP/Redis counts, dropped-event warnings, `Internals:` mode, top findings (`[N+1 ]`, `[SUBQ]`, `[SCAN]`, `[SORT]`, `[SLOW]`, `[DUP ]`, `[XDUP]`, `[LOOP]`, `[SEQ ]`, `[PIPE]`, `[MLTI]`, `[FAIL]`, `[TX  ]`, `[SESS]`, automatic read-only SQL `EXPLAIN` plans, and worker destructor attribution), top `[HOT ]` functions with exact `file:line`, and the saved `Profile:` path when `-o` is used. Pass `--no-explain` to disable automatic SQL query plan capture. Full detail stays in the saved `.ztp` file.
+   `--summary` (and piped non-TTY runs) prints a compact ~8-12 line summary (~120 tokens): wall, exec (wall minus compile), and CPU time, peak RAM, GC pauses, file compiles, SQL/HTTP/Redis counts, dropped-event warnings, `Internals:` mode, top findings (`[N+1 ]`, `[SUBQ]`, `[SCAN]`, `[SORT]`, `[SLOW]`, `[DUP ]`, `[XDUP]`, `[LOOP]`, `[SEQ ]`, `[PIPE]`, `[MLTI]`, `[FAIL]`, `[WAIT]`, `[TX  ]`, `[SESS]`, automatic read-only SQL `EXPLAIN` plans, and worker destructor attribution), top `[HOT ]` functions with exact `file:line`, and the saved `Profile:` path when `-o` is used. Pass `--no-explain` to disable automatic SQL query plan capture, or `--redis-streams` (`zendtop.redis_streams=1`) to opt into Redis Streams consumer group profiling (`XREADGROUP`, `XPENDING`, `XACK`). Full detail stays in the saved `.ztp` file.
 2. Read only the files and line ranges cited by the hotspots, SQL, and HTTP findings. Avoid scanning unrelated directories.
 3. If you need full query lists, `EXPLAIN` trees, or structured JSON without writing a custom parser, use `$ZT view --tab=sql <file.ztp>`, `$ZT view --tab=flame --app-only <file.ztp>`, or `--json` (`view`, `check`, `diff`). If you filter a raw `.ztp` file directly with `php -r`, the exact JSON schema keys are:
    - `meta`: `wall_ns`, `cpu_ns`, `peak_mem_bytes`, `total_calls`, `total_sql`, `total_http`, `total_redis`, `gc_runs`, `gc_ns`, `compile_count`, `compile_ns`, `nodes_dropped`, `sql_dropped`, `http_dropped`, `redis_dropped`
@@ -55,7 +55,7 @@ On a fresh install, run `$ZT run --summary -- php -r "echo PHP_VERSION, PHP_EOL;
    - `sql[]`: `sql`, `ns`, `alloc`, `caller`, `file`, `line`, `start_ns`, `driver`, `async`, `node`, `process`, `dtor_call`, `plan` (int index into `sql_plans`)
    - `sql_plans[]`: raw DB `EXPLAIN` payload (`{driver, steps}` for SQLite or `{driver, json}` for MySQL/PostgreSQL), indexed by `sql[].plan`
    - `http[]`: `url`, `ns`, `start_ns`, `alloc`, `caller`, `file`, `line`, `node`, `status`, `method`, `in_pdo_tx`, `tx_driver`, `process`
-   - `redis[]`: `cmd`, `ns`, `start_ns`, `alloc`, `caller`, `file`, `line`, `node`, `mode`, `count`, `failed`, `process`, `dtor_call`
+   - `redis[]`: `cmd`, `ns`, `start_ns`, `alloc`, `caller`, `file`, `line`, `node`, `mode`, `cmds`, `keys`, `failed`, `timed_out`, `process`, `dtor_call`
 
    Example memory-sorted one-liner:
    ```sh
