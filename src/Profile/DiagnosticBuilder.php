@@ -736,7 +736,7 @@ class DiagnosticBuilder
      *
      * @return list<Diagnostic>
      */
-    private static function crossCallsiteReads(Profile $profile): array
+    public static function crossCallsiteReads(Profile $profile): array
     {
         if ($profile->sqlRedacted || \count($profile->sqlGroups()) < 2) {
             return [];
@@ -748,7 +748,7 @@ class DiagnosticBuilder
             if (null === $event->process || '' === $event->file || $event->line <= 0) {
                 continue;
             }
-            $key = $event->process."\0".$event->driver."\0".($event->async ? '1' : '0').hash('xxh128', $event->sql, true);
+            $key = $event->process."\0".$event->connId."\0".$event->driver."\0".($event->async ? '1' : '0').hash('xxh128', $event->sql, true);
             if (3 === \count($sites) && !isset($sites[$key])) {
                 continue;
             }
@@ -813,6 +813,9 @@ class DiagnosticBuilder
      */
     protected static function stripSqlCommentsAndStrings(string $sql, string $driver = ''): ?string
     {
+        if (str_starts_with($sql, "\xEF\xBB\xBF")) {
+            $sql = substr($sql, 3);
+        }
         if (str_contains($sql, "\\'") || str_contains($sql, '\\"')) {
             return null;
         }

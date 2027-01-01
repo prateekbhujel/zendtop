@@ -259,8 +259,12 @@ class HtmlFlamegraphExporter
 
         $txHttpEvents = $profile->transactionHttpEvents();
 
+        $xdupCount = 0;
         $diagnostics = [];
         foreach ($profile->diagnostics(false) as $d) {
+            if ('XDUP' === $d->badge) {
+                $xdupCount++;
+            }
             $mode = \ZendTop\Profile\Diagnostic::KIND_MEMORY === $d->kind ? 'memory' : 'time';
             $nodeId = $d->nodeId;
             if (null === $nodeId && null !== $d->funcId) {
@@ -359,6 +363,7 @@ class HtmlFlamegraphExporter
                 'compileCount' => $profile->compileCount,
                 'compileNs' => $profile->compileNs,
                 'nPlusOne' => $profile->nPlusOneCount(),
+                'sqlXdup' => $xdupCount,
                 'sqlPlanIssues' => $profile->sqlPlanIssueCount(),
                 'sqlFullScans' => $profile->sqlFullScanCount(),
                 'httpLoops' => $profile->httpNPlusOneCount(),

@@ -571,7 +571,7 @@ TEXT;
             $profile = ProfileLoader::loadFile($loadPath);
             $exitCode = 0;
 
-            if (null !== $htmlPath && !Application::writeHtml($profile, $htmlPath)) {
+            if (null !== $htmlPath && !Application::writeHtml($profile, $htmlPath, $jsonOutput)) {
                 $exitCode = 1;
             }
 

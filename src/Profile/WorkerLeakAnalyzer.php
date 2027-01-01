@@ -173,24 +173,72 @@ class WorkerLeakAnalyzer
         // Per-class start live counts (before job 0) and per-job deltas.
         $classSeries = self::buildClassSeries($jobs);
 
-        // Case A: 2+ GC cycles observed -> compare earliest vs latest post-GC floor directly.
+        // Case A: 2+ GC cycles observed -> compare post-GC floor across settled job boundaries.
         if (\count($postGcIndices) >= 2) {
             $gFirstIdx = $postGcIndices[0];
             $gLastIdx = $postGcIndices[\count($postGcIndices) - 1];
             $gFirst = $jobs[$gFirstIdx];
             $gLast = $jobs[$gLastIdx];
-            $floorDeltaBytes = ($gLast->workerEndMemBytes ?? 0) - ($gFirst->workerEndMemBytes ?? 0);
-            $gcSpanJobs = max(1, $gLastIdx - $gFirstIdx);
+            $rawFloorDelta = ($gLast->workerEndMemBytes ?? 0) - ($gFirst->workerEndMemBytes ?? 0);
 
-            $survivingClasses = self::classesSurvivingBetween($classSeries, $jobs, $gFirstIdx, $gLastIdx, self::MIN_CLASS_GROWTH);
+            // A temporary response allocated after GC and freed right after zendtop_stop()
+            // disappears before the next job starts; compare settled post-GC floors too.
+            $settledFloors = [];
+            foreach ($postGcIndices as $pIdx) {
+                $settledFloors[$pIdx] = self::settledPostGcFloor($jobs, $pIdx);
+            }
+            $settledFirst = $settledFloors[$gFirstIdx];
+            $settledLast = $settledFloors[$gLastIdx];
+            $settledDelta = $settledLast - $settledFirst;
+
+            $anchorIdx = $gFirstIdx;
+            $floorDeltaBytes = max($rawFloorDelta, $settledDelta);
+
+            // If an early post-GC job held a large transient buffer until a later job cleared it,
+            // check whether the post-GC settled floor climbed monotonically from its minimum onward.
+            if ($floorDeltaBytes < self::MIN_HEAP_GROWTH && \count($postGcIndices) >= 3) {
+                $minPos = 0;
+                $minFloor = $settledFloors[$postGcIndices[0]];
+                for ($pos = 1, $pCount = \count($postGcIndices); $pos < $pCount - 1; $pos++) {
+                    $f = $settledFloors[$postGcIndices[$pos]];
+                    if ($f < $minFloor) {
+                        $minFloor = $f;
+                        $minPos = $pos;
+                    }
+                }
+                $suffixCount = \count($postGcIndices) - $minPos;
+                if ($minPos > 0 && $suffixCount >= 3) {
+                    $transitions = $suffixCount - 1;
+                    $posSteps = 0;
+                    for ($pos = $minPos + 1, $pCount = \count($postGcIndices); $pos < $pCount; $pos++) {
+                        if ($settledFloors[$postGcIndices[$pos]] > $settledFloors[$postGcIndices[$pos - 1]]) {
+                            $posSteps++;
+                        }
+                    }
+                    $suffixDelta = $settledLast - $minFloor;
+                    if ($posSteps >= (int) ceil($transitions * 0.75) && $suffixDelta >= self::MIN_PROVEN_HEAP) {
+                        $anchorIdx = $postGcIndices[$minPos];
+                        $floorDeltaBytes = $suffixDelta;
+                    }
+                }
+            }
+
+            $gAnchor = $jobs[$anchorIdx];
+            $gcSpanJobs = max(1, $gLastIdx - $anchorIdx);
+
+            $survivingClasses = self::classesSurvivingBetween($classSeries, $jobs, $anchorIdx, $gLastIdx, self::MIN_CLASS_GROWTH);
             if ($floorDeltaBytes >= self::MIN_HEAP_GROWTH || [] !== $survivingClasses) {
                 $perJob = (int) round($floorDeltaBytes / $gcSpanJobs);
+                $reportedStart = ($anchorIdx === $gFirstIdx && $settledDelta > $rawFloorDelta)
+                    ? $settledFirst
+                    : ($anchorIdx !== $gFirstIdx ? $settledFloors[$anchorIdx] : $startBytes);
+                $reportedNet = $endBytes - $reportedStart;
                 $reason = [] !== $survivingClasses
                     ? sprintf(
                         'Survived %d PHP GC runs: %s grew strictly between post-GC captures #%d and #%d (heap %s across GC floor).',
                         $gcRunsObserved,
                         self::formatClassSummary($survivingClasses),
-                        $gFirst->workerCapture,
+                        $gAnchor->workerCapture,
                         $gLast->workerCapture,
                         self::signedBytes($floorDeltaBytes),
                     )
@@ -198,7 +246,7 @@ class WorkerLeakAnalyzer
                         'Survived %d PHP GC runs: post-GC heap floor rose by %s between captures #%d and #%d (no live object class growth; likely retained strings or arrays).',
                         $gcRunsObserved,
                         self::signedBytes($floorDeltaBytes),
-                        $gFirst->workerCapture,
+                        $gAnchor->workerCapture,
                         $gLast->workerCapture,
                     );
 
@@ -211,9 +259,9 @@ class WorkerLeakAnalyzer
                     captureRange: $captureRange,
                     verdict: self::VERDICT_PROVEN_LEAK,
                     reason: $reason,
-                    startBytes: $startBytes,
+                    startBytes: $reportedStart,
                     endBytes: $endBytes,
-                    netBytes: $netBytes,
+                    netBytes: $reportedNet,
                     heapPerJob: $perJob,
                     gcRunsObserved: $gcRunsObserved,
                     warmupBytes: $warmupBytes,
@@ -273,8 +321,12 @@ class WorkerLeakAnalyzer
         if (1 === \count($postGcIndices)) {
             $gIdx = $postGcIndices[0];
             $gJob = $jobs[$gIdx];
-            $cumHeapAtGc = ($gJob->workerEndMemBytes ?? 0) - $windowStartMem;
-            $gEndDelta = ($gJob->workerEndMemBytes ?? 0) - $firstEndBytes;
+            $gFloor = self::settledPostGcFloor($jobs, $gIdx);
+            $firstFloor = isset($jobs[1]) && null !== $jobs[1]->workerStartMemBytes
+                ? min($firstEndBytes, $jobs[1]->workerStartMemBytes)
+                : $firstEndBytes;
+            $cumHeapAtGc = $gFloor - $windowStartMem;
+            $gEndDelta = $gFloor - $firstFloor;
             $gStartDelta = (null !== $first->workerStartMemBytes && null !== $gJob->workerStartMemBytes)
                 ? ($gJob->workerStartMemBytes - $first->workerStartMemBytes)
                 : null;
@@ -445,6 +497,24 @@ class WorkerLeakAnalyzer
             truncated: $truncated,
             leakingClasses: [],
         );
+    }
+
+    /**
+     * Settled heap floor at a post-GC job boundary, ignoring transient buffers freed right after zendtop_stop().
+     *
+     * @param list<Profile> $jobs
+     */
+    protected static function settledPostGcFloor(array $jobs, int $idx): int
+    {
+        $end = $jobs[$idx]->workerEndMemBytes ?? 0;
+        if (isset($jobs[$idx + 1]) && null !== $jobs[$idx + 1]->workerStartMemBytes) {
+            return min($end, $jobs[$idx + 1]->workerStartMemBytes);
+        }
+        if (null !== $jobs[$idx]->workerStartMemBytes) {
+            return min($end, $jobs[$idx]->workerStartMemBytes);
+        }
+
+        return $end;
     }
 
     /**

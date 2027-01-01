@@ -104,6 +104,9 @@
       const planCls = (r.sqlFullScans || 0) > 0 ? 'flag-n1' : 'flag-slow';
       badges.push(`<span class="flag ${planCls}">${r.sqlPlanIssues} plan${r.sqlPlanIssues === 1 ? '' : 's'}</span>`);
     }
+    if (r.sqlXdupCount > 0) {
+      badges.push(`<span class="flag flag-dup">${r.sqlXdupCount > 1 ? `${r.sqlXdupCount} ` : ''}XDUP</span>`);
+    }
     if (badges.length) return badges.join(' ');
     if (r.isHttp && r.status >= 400) return `<span class="flag flag-slow">HTTP ${r.status}</span>`;
     if (r.hasSessionFinding) return `<span class="flag flag-slow">SESS</span>`;
@@ -640,7 +643,7 @@
             }
           }
         }
-      } else if (e.key === 'p' && state.selectedId) {
+      } else if (e.key === 'p' && state.viewMode === 'single' && state.selectedId && !btnPin.disabled) {
         e.preventDefault();
         pinCapture(state.selectedId);
       } else if (e.key === 'Escape' && !state.mountedReport.isZoomed()) {

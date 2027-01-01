@@ -84,6 +84,24 @@ final class CrossCallsiteSqlTest extends TestCase
         $this->assertStringContainsString('orders.php:1, orders.php:2, orders.php:3, +2 more', $duplicates[0]->advice);
     }
 
+    public function testDistinctConnectionsDoNotMatchCrossCallsiteReadsAndCountMatches(): void
+    {
+        $a = ['file' => 'orders.php', 'line' => 4, 'sql' => self::READ, 'driver' => 'sqlite', 'conn' => 1];
+        $bSameConn = ['line' => 7, 'conn' => 1] + $a;
+        $bOtherConn = ['line' => 7, 'conn' => 2] + $a;
+
+        $this->assertCount(0, self::duplicates([$a, $bOtherConn]));
+        $this->assertCount(1, self::duplicates([$a, $bSameConn]));
+
+        $prof = ProfileLoader::fromJson(json_encode(['version' => 1, 'sql' => [$a, $bSameConn]], \JSON_THROW_ON_ERROR));
+        $this->assertSame(1, $prof->crossCallsiteSqlDuplicateCount());
+
+        // Leading UTF-8 BOM reads must still be recognized as pure cacheable SELECTs.
+        $bomA = ['sql' => "\xEF\xBB\xBF".self::READ] + $a;
+        $bomB = ['sql' => "\xEF\xBB\xBF".self::READ] + $bSameConn;
+        $this->assertCount(1, self::duplicates([$bomA, $bomB]));
+    }
+
     /** @return list<\ZendTop\Profile\Diagnostic> */
     private static function duplicates(array $events, array $meta = []): array
     {

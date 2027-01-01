@@ -265,7 +265,7 @@ class ScalingAnalyzer
         $orderExp = 1.0 + $beta;
 
         // Superquadratic (cubic/exponential): marginal rate explodes faster than N^2.
-        if ($orderExp >= 2.55 && $rLast > $rFirst * 2.0 && $last >= max(25, $minSignal)) {
+        if ($orderExp >= 2.55 && $rLast >= $rFirst * 1.5 && $last >= max(25, $minSignal)) {
             return self::result(
                 self::ORDER_SUPERQUADRATIC,
                 $unit,
@@ -278,7 +278,7 @@ class ScalingAnalyzer
         }
 
         // Check quadratic: marginal rate itself must grow significantly across steps.
-        if ($orderExp >= 1.65 && $rLast > $rFirst * 1.4 && $last >= max(25, $minSignal)) {
+        if ($orderExp >= 1.65 && $rLast >= $rFirst * 1.25 && $last >= max(25, $minSignal)) {
             $quad = self::fitQuadratic($sizes, $values);
             $projVal = null !== $quad ? (int) round(max($last, $quad['c'] + $quad['b'] * $projN * $projN)) : null;
 

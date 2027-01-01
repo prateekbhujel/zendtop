@@ -976,4 +976,59 @@ final class TuiTest extends TestCase
             $this->assertLessThan(81, Ansi::visibleLen($rm[2]), "Watch row {$rm[1]} exceeded 80 cols");
         }
     }
+
+    public function testWatchAppNumericAppFilterAndRefreshedOldFileOrdering(): void
+    {
+        // #97: numeric app names ('123', '456') must cycle cleanly on 'a' without TypeError.
+        $numDir = $this->tmpDir().'/watch-num-apps';
+        mkdir($numDir, 0700, true);
+        file_put_contents($numDir.'/a.ztp', json_encode(['version' => 1, 'meta' => ['app' => '123', 'script' => 'health.php', 'wall_ns' => 1_000_000]], \JSON_THROW_ON_ERROR));
+        file_put_contents($numDir.'/b.ztp', json_encode(['version' => 1, 'meta' => ['app' => '456', 'script' => 'health.php', 'wall_ns' => 1_000_000]], \JSON_THROW_ON_ERROR));
+
+        $numWatch = new WatchApp(self::dummyDriver(), $numDir, 'watch', $numDir, '');
+        $this->assertSame(2, $numWatch->pollDirectory());
+        $handleKey = new \ReflectionMethod(WatchApp::class, 'handleKey');
+        $filterProp = new \ReflectionProperty(WatchApp::class, 'appFilter');
+
+        $handleKey->invoke($numWatch, 'a');
+        $this->assertSame('123', $filterProp->getValue($numWatch));
+        $handleKey->invoke($numWatch, 'a');
+        $this->assertSame('456', $filterProp->getValue($numWatch));
+        $handleKey->invoke($numWatch, 'a');
+        $this->assertNull($filterProp->getValue($numWatch));
+
+        // #95: replacing the oldest file (api/latest.ztp) moves it to its new position so the next worker capture does not evict it.
+        $apiDir = $this->tmpDir().'/watch-refresh-api';
+        $workerDir = $this->tmpDir().'/watch-refresh-worker';
+        mkdir($apiDir, 0700, true);
+        mkdir($workerDir, 0700, true);
+
+        $baseTs = time() - 500;
+        $latestPath = $apiDir.'/latest.ztp';
+        file_put_contents($latestPath, json_encode(['version' => 1, 'meta' => ['script' => 'old.php', 'wall_ns' => 1_000_000]], \JSON_THROW_ON_ERROR));
+        touch($latestPath, $baseTs);
+
+        for ($i = 1; $i <= 199; ++$i) {
+            $f = sprintf('%s/%d-2000-%06d.ztp', $workerDir, $baseTs + $i, $i);
+            file_put_contents($f, json_encode(['version' => 1, 'meta' => ['script' => "job{$i}.php", 'wall_ns' => 1_000_000]], \JSON_THROW_ON_ERROR));
+            touch($f, $baseTs + $i);
+        }
+
+        $watch = new WatchApp(self::dummyDriver(), ['api' => $apiDir, 'worker' => $workerDir], 'watch', 'api, worker', '');
+        $this->assertSame(200, $watch->pollDirectory());
+
+        // Replace api/latest.ztp with a newer capture, then add 1 newer worker capture.
+        file_put_contents($latestPath, json_encode(['version' => 1, 'meta' => ['script' => 'orders.php', 'wall_ns' => 2_000_000]], \JSON_THROW_ON_ERROR));
+        touch($latestPath, $baseTs + 300);
+        $watch->pollDirectory();
+
+        $extraWorker = sprintf('%s/%d-2000-%06d.ztp', $workerDir, $baseTs + 301, 200);
+        file_put_contents($extraWorker, json_encode(['version' => 1, 'meta' => ['script' => 'job200.php', 'wall_ns' => 1_000_000]], \JSON_THROW_ON_ERROR));
+        touch($extraWorker, $baseTs + 301);
+        $watch->pollDirectory();
+
+        $apiRows = array_values(array_filter($watch->profiles, static fn (WatchEntry $e): bool => 'api' === $e->app));
+        $this->assertCount(1, $apiRows);
+        $this->assertSame('orders.php', $apiRows[0]->displayScript());
+    }
 }

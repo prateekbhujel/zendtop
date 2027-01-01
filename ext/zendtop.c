@@ -38,6 +38,8 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <dirent.h>
+#include <sys/stat.h>
+#include <sys/time.h>
 #elif defined(PHP_WIN32)
 #include <windows.h>
 #include <process.h>
@@ -57,6 +59,8 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <dirent.h>
+#include <sys/stat.h>
+#include <sys/time.h>
 #endif
 
 /* ---- Timing helper (nanoseconds, monotonic) ---- */
@@ -365,6 +369,7 @@ typedef struct {
     uint32_t line;
     int32_t node_id;
     uint32_t dtor_call;
+    uint32_t conn_id;
     int32_t plan_id;
     uint64_t plan_hash;
 } zt_sql_event_t;
@@ -378,12 +383,20 @@ typedef struct {
 
 typedef struct {
     uint64_t shape_hash;
+    uint64_t template_hash;
     const char *driver;
     char *json;
     size_t json_len;
     zt_sql_plan_step_t *steps;
     uint32_t step_count;
 } zt_sql_plan_t;
+
+typedef struct {
+    uint64_t exact_hash;
+    uint64_t disc_hash;
+    uint64_t template_hash;
+    int32_t plan_id;
+} zt_explain_cache_t;
 
 typedef struct {
     bool is_named;
@@ -415,6 +428,8 @@ typedef struct {
 
 typedef struct {
     uint64_t shape_hash;
+    uint64_t disc_hash;
+    uint64_t template_hash;
     zend_object *conn_obj;
     uint32_t conn_handle;
     uint32_t conn_id;
@@ -434,6 +449,9 @@ typedef struct {
 #define ZT_CONN_PGSQL   4U
 
 #define ZT_MAX_SQL_PLANS         32U
+#define ZT_MAX_EXPLAIN_CACHE     256U
+#define ZT_MAX_DISC_PER_TEMPLATE 8U
+#define ZT_MAX_NUM_PER_DISC      4U
 #define ZT_MAX_EXPLAIN_SQL_LEN   8192U
 #define ZT_MAX_EXPLAIN_JSON_LEN  24576U
 #define ZT_MAX_SQLITE_PLAN_STEPS 64U
@@ -484,10 +502,18 @@ typedef struct {
 typedef struct {
     uint8_t mode; /* 1 = multi, 2 = pipeline */
     bool started_active;
+    bool pre_has_err;
+    bool in_nested_multi;
     uint8_t tx_flags;
     uint32_t dtor_call;
     uint32_t queued_cmds;
     uint32_t queued_keys;
+    uint32_t result_slots;
+    uint32_t nested_cmds;
+    uint64_t pre_err_hash;
+    uint64_t cmd_can_false_mask;
+    uint64_t nested_slot_mask;
+    uint64_t nested_can_false_mask;
     uint64_t start_ns;
     uint64_t queued_ns;
     uint64_t queued_alloc;
@@ -726,6 +752,9 @@ ZEND_BEGIN_MODULE_GLOBALS(zendtop)
     zt_sql_plan_t *sql_plans;
     uint32_t sql_plan_count;
     uint32_t sql_plan_cap;
+    zt_explain_cache_t *explain_cache;
+    uint32_t explain_cache_count;
+    uint32_t explain_cache_cap;
     zt_pending_explain_t *pending_explains;
     uint32_t pending_explain_count;
     uint32_t pending_explain_cap;
@@ -1830,6 +1859,8 @@ static zt_redis_kind zt_classify_redis_func(zend_function *func) {
         || strcasecmp(fn, "info") == 0
         || strcasecmp(fn, "dbSize") == 0
         || strcasecmp(fn, "scan") == 0
+        || strcasecmp(fn, "keys") == 0
+        || strcasecmp(fn, "getKeys") == 0
         || strcasecmp(fn, "publish") == 0
         || strcasecmp(fn, "select") == 0
         || strcasecmp(fn, "time") == 0
@@ -2653,12 +2684,22 @@ static uint8_t zt_open_tx_flags(void) {
     if (ZTG(pdo_tx_conns) && zend_hash_num_elements(ZTG(pdo_tx_conns)) > 0) {
 #ifdef ZT_HAVE_PDO_HEADERS
         zend_ulong key;
-        ZEND_HASH_FOREACH_NUM_KEY(ZTG(pdo_tx_conns), key) {
+        zval *zv;
+        ZEND_HASH_FOREACH_NUM_KEY_VAL(ZTG(pdo_tx_conns), key, zv) {
             zend_object *obj = zend_weakref_key_to_object(key);
             pdo_dbh_t *dbh = php_pdo_dbh_fetch_inner(obj);
-            /* Match PDO::inTransaction() after an implicit rollback or commit. */
-            if (dbh && (dbh->methods && dbh->methods->in_transaction
-                ? dbh->methods->in_transaction(dbh) : dbh->in_txn)) {
+            bool sql_tx = (zv && Z_TYPE_P(zv) == IS_LONG && Z_LVAL_P(zv) == 2);
+            /* Match PDO::inTransaction() after an implicit rollback or commit; for
+             * SQL-initiated transactions on drivers without in_transaction(), keep tracked. */
+            bool in_tx = false;
+            if (dbh) {
+                if (dbh->methods && dbh->methods->in_transaction) {
+                    in_tx = dbh->methods->in_transaction(dbh);
+                } else {
+                    in_tx = dbh->in_txn || sql_tx;
+                }
+            }
+            if (in_tx) {
                 flags |= ZT_TX_FLAG_PDO;
                 break;
             }
@@ -2719,6 +2760,16 @@ static size_t zt_read_sql_word(const char **pp, const char *end, char *buf, size
 /* Returns +1 for BEGIN/START TRANSACTION, -1 for COMMIT/ROLLBACK/END, 0 otherwise. */
 static int zt_sql_tx_action(const char *sql, size_t len) {
     if (!sql || len < 3) {
+        return 0;
+    }
+    if (len >= 3
+        && (unsigned char)sql[0] == 0xEF
+        && (unsigned char)sql[1] == 0xBB
+        && (unsigned char)sql[2] == 0xBF) {
+        sql += 3;
+        len -= 3;
+    }
+    if (len < 3) {
         return 0;
     }
     const char *p = sql;
@@ -3493,7 +3544,12 @@ static void zt_redis_batch_delete(zend_object *obj) {
 static zt_redis_batch_t *zt_redis_batch_get_or_create(zend_object *obj, uint8_t mode) {
     zt_redis_batch_t *existing = zt_redis_batch_find(obj);
     if (existing) {
-        existing->mode = mode;
+        /* Calling multi() inside an open pipeline queues an atomic block inside the pipeline. */
+        if (existing->mode == 2U && mode == 1U) {
+            existing->in_nested_multi = true;
+        } else {
+            existing->mode = mode;
+        }
         return existing;
     }
     if (!ZTG(redis_batches)) {
@@ -3514,6 +3570,122 @@ static zt_redis_batch_t *zt_redis_batch_get_or_create(zend_object *obj, uint8_t 
         return NULL;
     }
     return b;
+}
+
+static bool zt_redis_cmd_can_return_false(const char *cmd) {
+    /* Commands that legitimately return false on cache miss or conditional no-op. */
+    return strcmp(cmd, "GET") == 0
+        || strcmp(cmd, "GETSET") == 0
+        || strcmp(cmd, "GETDEL") == 0
+        || strcmp(cmd, "GETEX") == 0
+        || strcmp(cmd, "SET") == 0
+        || strcmp(cmd, "SETNX") == 0
+        || strcmp(cmd, "MSETNX") == 0
+        || strcmp(cmd, "HGET") == 0
+        || strcmp(cmd, "HSETNX") == 0
+        || strcmp(cmd, "HEXISTS") == 0
+        || strcmp(cmd, "LPOP") == 0
+        || strcmp(cmd, "RPOP") == 0
+        || strcmp(cmd, "LINDEX") == 0
+        || strcmp(cmd, "BLPOP") == 0
+        || strcmp(cmd, "BRPOP") == 0
+        || strcmp(cmd, "SPOP") == 0
+        || strcmp(cmd, "SRANDMEMBER") == 0
+        || strcmp(cmd, "SISMEMBER") == 0
+        || strcmp(cmd, "ZSCORE") == 0
+        || strcmp(cmd, "ZRANK") == 0
+        || strcmp(cmd, "ZREVRANK") == 0
+        || strcmp(cmd, "EXISTS") == 0
+        || strcmp(cmd, "EXPIRE") == 0
+        || strcmp(cmd, "PEXPIRE") == 0
+        || strcmp(cmd, "EXPIREAT") == 0
+        || strcmp(cmd, "PEXPIREAT") == 0
+        || strcmp(cmd, "PERSIST") == 0
+        || strcmp(cmd, "RENAMENX") == 0
+        || strcmp(cmd, "COPY") == 0
+        || strcmp(cmd, "DUMP") == 0
+        || strcmp(cmd, "SCAN") == 0
+        || strcmp(cmd, "HSCAN") == 0
+        || strcmp(cmd, "SSCAN") == 0
+        || strcmp(cmd, "ZSCAN") == 0
+        || strcmp(cmd, "EVAL") == 0
+        || strcmp(cmd, "EVALSHA") == 0
+        || strcmp(cmd, "EVAL_RO") == 0
+        || strcmp(cmd, "EVALSHA_RO") == 0
+        || strcmp(cmd, "RAW") == 0;
+}
+
+static bool zt_redis_read_last_error_hash(zend_object *obj, bool *out_has_err, uint64_t *out_hash) {
+    *out_has_err = false;
+    *out_hash = 0;
+    if (!obj || !obj->ce) {
+        return false;
+    }
+    zend_class_entry *ce = obj->ce;
+    while (ce && ce->name
+        && strcasecmp(ZSTR_VAL(ce->name), "Redis") != 0
+        && strcasecmp(ZSTR_VAL(ce->name), "RedisCluster") != 0) {
+        ce = ce->parent;
+    }
+    if (!ce) {
+        return false;
+    }
+    zend_function *fn = zend_hash_str_find_ptr(&ce->function_table, ZEND_STRL("getlasterror"));
+    if (!fn || fn->type != ZEND_INTERNAL_FUNCTION) {
+        return false;
+    }
+    bool prev_guard = ZTG(reading_curl_info);
+    ZTG(reading_curl_info) = true;
+    zend_object *saved_ex = EG(exception);
+    EG(exception) = NULL;
+    zval rv;
+    ZVAL_UNDEF(&rv);
+    zend_call_known_function(fn, obj, obj->ce, &rv, 0, NULL, NULL);
+    if (EG(exception)) {
+        zend_clear_exception();
+    }
+    EG(exception) = saved_ex;
+    ZTG(reading_curl_info) = prev_guard;
+    if (Z_TYPE(rv) == IS_STRING && Z_STRLEN(rv) > 0) {
+        *out_has_err = true;
+        *out_hash = zt_fnv1a_bytes(14695981039346656037ULL, Z_STRVAL(rv), Z_STRLEN(rv));
+    }
+    zval_ptr_dtor(&rv);
+    return true;
+}
+
+static void zt_redis_scan_exec_results(
+    HashTable *ht,
+    const zt_redis_batch_t *b,
+    bool *out_any_false,
+    bool *out_strict_false
+) {
+    uint32_t slot = 0;
+    uint32_t nested_idx = 0;
+    zval *val;
+    ZEND_HASH_FOREACH_VAL(ht, val) {
+        ZVAL_DEREF(val);
+        uint32_t cur_slot = slot++;
+        if (cur_slot < 64U && (b->nested_slot_mask & (1ULL << cur_slot)) != 0ULL && Z_TYPE_P(val) == IS_ARRAY) {
+            /* Nested multi() inside pipeline() returns an inner array of its command replies. */
+            zval *inner;
+            ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(val), inner) {
+                ZVAL_DEREF(inner);
+                uint32_t nidx = nested_idx++;
+                if (Z_TYPE_P(inner) == IS_FALSE) {
+                    *out_any_false = true;
+                    if (nidx < 64U && nidx < b->nested_cmds && ((b->nested_can_false_mask & (1ULL << nidx)) == 0ULL)) {
+                        *out_strict_false = true;
+                    }
+                }
+            } ZEND_HASH_FOREACH_END();
+        } else if (Z_TYPE_P(val) == IS_FALSE) {
+            *out_any_false = true;
+            if (cur_slot < 64U && cur_slot < b->result_slots && ((b->cmd_can_false_mask & (1ULL << cur_slot)) == 0ULL)) {
+                *out_strict_false = true;
+            }
+        }
+    } ZEND_HASH_FOREACH_END();
 }
 
 static void zt_redis_format_cmd(zend_execute_data *ex, zt_redis_kind kind, char out[28]) {
@@ -3547,6 +3719,10 @@ static void zt_redis_format_cmd(zend_execute_data *ex, zt_redis_kind kind, char 
         }
         if (strcasecmp(src, "sAddArray") == 0) {
             memcpy(out, "SADD", 5);
+            return;
+        }
+        if (strcasecmp(src, "getKeys") == 0) {
+            memcpy(out, "KEYS", 5);
             return;
         }
     }
@@ -3768,6 +3944,19 @@ static void zt_update_redis_idle(zend_execute_data *ex, zval *retval, zt_redis_k
         return;
     }
     if (kind == ZT_REDIS_RESET || kind == ZT_REDIS_EXEC || kind == ZT_REDIS_DISCARD) {
+        if ((kind == ZT_REDIS_EXEC || kind == ZT_REDIS_DISCARD)
+            && retval && Z_TYPE_P(retval) == IS_OBJECT && Z_OBJ_P(retval) == obj) {
+            /* Queued inner EXEC/DISCARD inside an open pipeline: keep the outer batch alive. */
+            zt_redis_batch_t *b = zt_redis_batch_find(obj);
+            if (b && b->in_nested_multi) {
+                b->in_nested_multi = false;
+                uint32_t slot = b->result_slots++;
+                if (kind == ZT_REDIS_EXEC && slot < 64U) {
+                    b->nested_slot_mask |= (1ULL << slot);
+                }
+            }
+            return;
+        }
         zt_redis_batch_delete(obj);
         return;
     }
@@ -3798,6 +3987,17 @@ static void zt_update_redis_idle(zend_execute_data *ex, zval *retval, zt_redis_k
     }
     char cmd[28];
     zt_redis_format_cmd(ex, kind, cmd);
+    if (b->in_nested_multi) {
+        if (b->nested_cmds < 64U && zt_redis_cmd_can_return_false(cmd)) {
+            b->nested_can_false_mask |= (1ULL << b->nested_cmds);
+        }
+        b->nested_cmds++;
+    } else {
+        if (b->result_slots < 64U && zt_redis_cmd_can_return_false(cmd)) {
+            b->cmd_can_false_mask |= (1ULL << b->result_slots);
+        }
+        b->result_slots++;
+    }
     b->queued_cmds++;
     b->queued_keys += zt_redis_key_count(ex, kind);
     if (b->primary_cmd[0] == '\0') {
@@ -3872,8 +4072,36 @@ static void zt_handle_redis(
         if (!b) {
             return;
         }
+        if (retval && Z_TYPE_P(retval) == IS_OBJECT && Z_OBJ_P(retval) == obj) {
+            /* Queued inner EXEC/DISCARD inside an open pipeline: keep accumulating into outer batch. */
+            if (b->in_nested_multi) {
+                b->in_nested_multi = false;
+                uint32_t slot = b->result_slots++;
+                if (kind == ZT_REDIS_EXEC && slot < 64U) {
+                    b->nested_slot_mask |= (1ULL << slot);
+                }
+            }
+            b->queued_ns += dur_ns;
+            b->queued_alloc += alloc_bytes;
+            b->tx_flags |= tx_flags;
+            return;
+        }
         bool discarded = (kind == ZT_REDIS_DISCARD);
         bool failed = (!retval || Z_TYPE_P(retval) == IS_FALSE || EG(exception) != NULL);
+        if (!discarded && !failed && retval && Z_TYPE_P(retval) == IS_ARRAY) {
+            bool any_false = false;
+            bool strict_false = false;
+            zt_redis_scan_exec_results(Z_ARRVAL_P(retval), b, &any_false, &strict_false);
+            if (any_false) {
+                bool after_has_err = false;
+                uint64_t after_err_hash = 0;
+                if (zt_redis_read_last_error_hash(obj, &after_has_err, &after_err_hash) && after_has_err) {
+                    if (!b->pre_has_err || after_err_hash != b->pre_err_hash || strict_false) {
+                        failed = true;
+                    }
+                }
+            }
+        }
         char *caller_name = NULL;
         size_t caller_name_len = 0;
         const char *caller_file = "";
@@ -3942,6 +4170,17 @@ static void zt_handle_redis(
 
     zt_redis_batch_t *b = zt_redis_batch_find(obj);
     if (b) {
+        if (b->in_nested_multi) {
+            if (b->nested_cmds < 64U && zt_redis_cmd_can_return_false(cmd)) {
+                b->nested_can_false_mask |= (1ULL << b->nested_cmds);
+            }
+            b->nested_cmds++;
+        } else {
+            if (b->result_slots < 64U && zt_redis_cmd_can_return_false(cmd)) {
+                b->cmd_can_false_mask |= (1ULL << b->result_slots);
+            }
+            b->result_slots++;
+        }
         b->queued_cmds++;
         b->queued_keys += key_count;
         b->queued_ns += dur_ns;
@@ -4185,6 +4424,50 @@ static bool zt_is_statement_update(zt_sql_kind kind) {
         || kind == ZT_SQL_PG_PREPARE || kind == ZT_SQL_PG_SEND_PREPARE || kind == ZT_SQL_PG_RESET;
 }
 
+static zend_object *zt_sql_resolve_conn_obj(zend_execute_data *ex, zt_sql_kind kind) {
+    if (kind == ZT_SQL_PDO_QUERY || kind == ZT_SQL_PDO_EXEC || kind == ZT_SQL_MYSQLI_METHOD) {
+        return zt_sql_receiver(ex);
+    }
+    if (kind == ZT_SQL_STMT_EXEC || kind == ZT_SQL_MYSQLI_STMT_EXEC_METHOD) {
+        zend_object *stmt_obj = zt_sql_receiver(ex);
+        if (stmt_obj) {
+            zend_object *cobj = NULL;
+            uint32_t chandle = 0;
+            uint8_t ckind = 0;
+            if (zt_stmt_conn_get(stmt_obj->handle, &cobj, &chandle, &ckind)) {
+                return cobj;
+            }
+        }
+        return NULL;
+    }
+    if (kind == ZT_SQL_MYSQLI_STMT_EXEC_FUNC) {
+        if (ZEND_CALL_NUM_ARGS(ex) >= 1) {
+            zval *s = ZEND_CALL_ARG(ex, 1);
+            ZVAL_DEREF(s);
+            if (Z_TYPE_P(s) == IS_OBJECT) {
+                zend_object *cobj = NULL;
+                uint32_t chandle = 0;
+                uint8_t ckind = 0;
+                if (zt_stmt_conn_get(Z_OBJ_HANDLE_P(s), &cobj, &chandle, &ckind)) {
+                    return cobj;
+                }
+            }
+        }
+        return NULL;
+    }
+    if (kind == ZT_SQL_MYSQLI_FUNC || kind == ZT_SQL_PG_FUNC || kind == ZT_SQL_PG_EXECUTE
+        || kind == ZT_SQL_PG_SEND_QUERY || kind == ZT_SQL_PG_SEND_EXECUTE) {
+        if (ZEND_CALL_NUM_ARGS(ex) >= 1) {
+            zval *c = ZEND_CALL_ARG(ex, 1);
+            ZVAL_DEREF(c);
+            if (Z_TYPE_P(c) == IS_OBJECT) {
+                return Z_OBJ_P(c);
+            }
+        }
+    }
+    return NULL;
+}
+
 static void zt_track_sql_tx(zend_execute_data *ex, zval *retval, zt_sql_kind kind, const char *sql_str, size_t sql_len) {
     if (!sql_str || sql_len < 3 || !retval || Z_TYPE_P(retval) == IS_FALSE || EG(exception) != NULL) {
         return;
@@ -4193,7 +4476,26 @@ static void zt_track_sql_tx(zend_execute_data *ex, zval *retval, zt_sql_kind kin
     if (action == 0) {
         return;
     }
-    if (kind == ZT_SQL_PG_FUNC) {
+    if (kind == ZT_SQL_PDO_EXEC || kind == ZT_SQL_PDO_QUERY || kind == ZT_SQL_STMT_EXEC) {
+        zend_object *conn = zt_sql_resolve_conn_obj(ex, kind);
+        if (conn) {
+            if (action > 0) {
+                if (!ZTG(pdo_tx_conns)) {
+                    ZTG(pdo_tx_conns) = zend_new_array(4);
+                }
+                if (!zend_hash_index_exists(ZTG(pdo_tx_conns), zend_object_to_weakref_key(conn))) {
+                    zval flag;
+                    ZVAL_LONG(&flag, 2); /* SQL-initiated transaction (e.g. BEGIN DEFERRED TRANSACTION) */
+                    zend_weakrefs_hash_add(ZTG(pdo_tx_conns), conn, &flag);
+                }
+            } else {
+                if (ZTG(pdo_tx_conns)) {
+                    zend_weakrefs_hash_del(ZTG(pdo_tx_conns), conn);
+                }
+                zt_explain_drain_conn(conn);
+            }
+        }
+    } else if (kind == ZT_SQL_PG_FUNC) {
         if (ZEND_CALL_NUM_ARGS(ex) >= 2) {
             zval *arg = ZEND_CALL_ARG(ex, 1);
             ZVAL_DEREF(arg);
@@ -4318,7 +4620,8 @@ static void zt_handle_sql(
         return;
     }
 
-    if (kind == ZT_SQL_PG_FUNC || kind == ZT_SQL_MYSQLI_METHOD || kind == ZT_SQL_MYSQLI_FUNC) {
+    if (kind == ZT_SQL_PG_FUNC || kind == ZT_SQL_MYSQLI_METHOD || kind == ZT_SQL_MYSQLI_FUNC
+        || kind == ZT_SQL_PDO_EXEC || kind == ZT_SQL_PDO_QUERY || kind == ZT_SQL_STMT_EXEC) {
         zt_track_sql_tx(ex, retval, kind, sql_str, sql_len);
     }
 
@@ -4409,6 +4712,8 @@ static void zt_handle_sql(
     ev->file_len = caller_file_len;
     ev->line = caller_line;
     ev->node_id = node_id;
+    zend_object *conn_obj = zt_sql_resolve_conn_obj(ex, kind);
+    ev->conn_id = conn_obj ? zt_explain_conn_id(conn_obj) : 0;
     ev->plan_id = -1;
     ev->plan_hash = 0;
     ZTG(total_sql_ns) += dur_ns;
@@ -4584,6 +4889,14 @@ static void zendtop_fcall_begin(zend_execute_data *execute_data) {
         }
     }
 
+    if (UNEXPECTED(ZTG(funcs)[func_id].redis_kind == ZT_REDIS_EXEC)) {
+        zend_object *robj = zt_sql_receiver(execute_data);
+        zt_redis_batch_t *rb = robj ? zt_redis_batch_find(robj) : NULL;
+        if (rb) {
+            zt_redis_read_last_error_hash(robj, &rb->pre_has_err, &rb->pre_err_hash);
+        }
+    }
+
     bool is_gen_resume = false;
     if (UNEXPECTED((execute_data->func->common.fn_flags & ZEND_ACC_GENERATOR) && ZEND_USER_CODE(execute_data->func->type))) {
         const zend_op *opcodes = execute_data->func->op_array.opcodes;
@@ -4626,7 +4939,7 @@ static void zendtop_fcall_end(zend_execute_data *execute_data, zval *retval) {
     } else if (UNEXPECTED(f->is_session_start)) {
         zt_handle_session_start(execute_data, elapsed, frame->node_id);
     }
-    if (UNEXPECTED(ZTG(explain_enabled) && zt_is_explain_meta_func(execute_data->func))) {
+    if (UNEXPECTED(zt_is_explain_meta_func(execute_data->func))) {
         zendtop_explain_meta_end(execute_data, retval);
     }
 }
@@ -4656,11 +4969,12 @@ static void zendtop_handle_end(zend_execute_data *ex, zval *retval) {
                     zt_sql_kind sql = zt_classify_sql_func(ex->func);
                     if (zt_is_statement_update(sql)) {
                         zt_update_statement(ex, retval, sql);
-                    } else if (sql == ZT_SQL_PG_FUNC || sql == ZT_SQL_MYSQLI_METHOD || sql == ZT_SQL_MYSQLI_FUNC) {
+                    } else if (sql == ZT_SQL_PG_FUNC || sql == ZT_SQL_MYSQLI_METHOD || sql == ZT_SQL_MYSQLI_FUNC
+                        || sql == ZT_SQL_PDO_EXEC || sql == ZT_SQL_PDO_QUERY) {
                         const char *s = NULL;
                         size_t slen = 0;
                         uint32_t nargs = ZEND_CALL_NUM_ARGS(ex);
-                        if (sql == ZT_SQL_MYSQLI_METHOD && nargs >= 1) {
+                        if ((sql == ZT_SQL_MYSQLI_METHOD || sql == ZT_SQL_PDO_EXEC || sql == ZT_SQL_PDO_QUERY) && nargs >= 1) {
                             zval *arg = ZEND_CALL_ARG(ex, 1);
                             ZVAL_DEREF(arg);
                             if (Z_TYPE_P(arg) == IS_STRING) {
@@ -4678,11 +4992,32 @@ static void zendtop_handle_end(zend_execute_data *ex, zval *retval) {
                         if (s && slen >= 3) {
                             zt_track_sql_tx(ex, retval, sql, s, slen);
                         }
+                    } else if (sql == ZT_SQL_STMT_EXEC) {
+                        zend_object *stmt_obj = zt_sql_receiver(ex);
+                        if (stmt_obj) {
+                            zval qrv;
+                            ZVAL_UNDEF(&qrv);
+                            zval *prop = zend_read_property(stmt_obj->ce, stmt_obj, "queryString", sizeof("queryString") - 1, 1, &qrv);
+                            if (prop && Z_TYPE_P(prop) == IS_STRING && Z_STRLEN_P(prop) >= 3) {
+                                zt_track_sql_tx(ex, retval, sql, Z_STRVAL_P(prop), Z_STRLEN_P(prop));
+                            }
+                            if (Z_TYPE(qrv) != IS_UNDEF) {
+                                zval_ptr_dtor(&qrv);
+                            }
+                            if (ZTG(explain_enabled) && EG(exception) == NULL && retval && Z_TYPE_P(retval) != IS_FALSE
+                                && ZEND_CALL_NUM_ARGS(ex) >= 1) {
+                                zval *p = ZEND_CALL_ARG(ex, 1);
+                                ZVAL_DEREF(p);
+                                if (Z_TYPE_P(p) == IS_ARRAY) {
+                                    zt_stmt_bind_replace_pdo_array(stmt_obj->handle, Z_ARRVAL_P(p));
+                                }
+                            }
+                        }
                     }
                 }
             }
         }
-        if (UNEXPECTED(ZTG(explain_enabled) && zt_is_explain_meta_func(ex->func))) {
+        if (UNEXPECTED(zt_is_explain_meta_func(ex->func))) {
             zendtop_explain_meta_end(ex, retval);
         }
     }
@@ -5009,7 +5344,7 @@ static zend_observer_fcall_handlers zendtop_fcall_init(zend_execute_data *execut
 
     zend_function *func = execute_data->func;
     if (func->type == ZEND_INTERNAL_FUNCTION && !zt_is_tracked_internal(func)) {
-        if (ZTG(explain_enabled) && zt_is_explain_meta_func(func)) {
+        if (zt_is_explain_meta_func(func)) {
             handlers.end = zendtop_explain_meta_end;
         }
         return handlers;
@@ -5051,8 +5386,12 @@ static zend_observer_fcall_handlers zendtop_fcall_init(zend_execute_data *execut
             || sql == ZT_SQL_PG_FUNC
             || sql == ZT_SQL_MYSQLI_METHOD
             || sql == ZT_SQL_MYSQLI_FUNC
+            || sql == ZT_SQL_PDO_EXEC
+            || sql == ZT_SQL_PDO_QUERY
+            || sql == ZT_SQL_STMT_EXEC
             || tx != ZT_TX_NONE
-            || rk != ZT_REDIS_NONE) {
+            || rk != ZT_REDIS_NONE
+            || zt_is_explain_meta_func(func)) {
             handlers.end = zendtop_handle_end;
         }
     }
@@ -5243,29 +5582,41 @@ static char *zt_sapi_getenv_dup(const char *name, size_t len) {
     return copy;
 }
 
-static int zt_cmp_cstr(const void *a, const void *b) {
-    const char *sa = *(const char *const *)a;
-    const char *sb = *(const char *const *)b;
-    return strcmp(sa, sb);
+typedef struct {
+    char *name;
+    uint64_t mtime_ns;
+    bool keep;
+} zt_prune_entry_t;
+
+static int zt_cmp_prune_entry(const void *a, const void *b) {
+    const zt_prune_entry_t *ea = (const zt_prune_entry_t *)a;
+    const zt_prune_entry_t *eb = (const zt_prune_entry_t *)b;
+    if (ea->keep != eb->keep) {
+        return ea->keep ? 1 : -1;
+    }
+    if (ea->mtime_ns != eb->mtime_ns) {
+        return ea->mtime_ns < eb->mtime_ns ? -1 : 1;
+    }
+    return strcmp(ea->name, eb->name);
 }
 
-static void zt_prune_output_dir(const char *dir, uint32_t max_files) {
+static void zt_prune_output_dir(const char *dir, uint32_t max_files, const char *keep_name) {
     if (!dir || dir[0] == '\0' || max_files == 0) {
         return;
     }
 
     size_t cap = 64;
     size_t count = 0;
-    char **names = (char **)malloc(cap * sizeof(char *));
-    if (!names) {
+    zt_prune_entry_t *entries = (zt_prune_entry_t *)malloc(cap * sizeof(zt_prune_entry_t));
+    if (!entries) {
         return;
     }
+    size_t dlen = strlen(dir);
 
 #ifdef PHP_WIN32
-    size_t dlen = strlen(dir);
     char *pattern = (char *)malloc(dlen + 8);
     if (!pattern) {
-        free(names);
+        free(entries);
         return;
     }
     snprintf(pattern, dlen + 8, "%s\\*.ztp", dir);
@@ -5284,14 +5635,19 @@ static void zt_prune_output_dir(const char *dir, uint32_t max_files) {
             }
             if (count >= cap) {
                 size_t next_cap = cap * 2;
-                char **next = (char **)realloc(names, next_cap * sizeof(char *));
+                zt_prune_entry_t *next = (zt_prune_entry_t *)realloc(entries, next_cap * sizeof(zt_prune_entry_t));
                 if (!next) break;
-                names = next;
+                entries = next;
                 cap = next_cap;
             }
             char *dup = strdup(name);
             if (dup) {
-                names[count++] = dup;
+                uint64_t mtime = (((uint64_t)ffd.ftLastWriteTime.dwHighDateTime) << 32)
+                    | (uint64_t)ffd.ftLastWriteTime.dwLowDateTime;
+                entries[count].name = dup;
+                entries[count].mtime_ns = mtime;
+                entries[count].keep = (keep_name != NULL && strcmp(name, keep_name) == 0);
+                count++;
             }
         } while (FindNextFileA(hFind, &ffd) != 0);
         FindClose(hFind);
@@ -5306,16 +5662,36 @@ static void zt_prune_output_dir(const char *dir, uint32_t max_files) {
             if (nlen < 5 || name[0] == '.' || strcmp(name + nlen - 4, ".ztp") != 0) {
                 continue;
             }
+            size_t plen = dlen + nlen + 2;
+            char *full = (char *)malloc(plen);
+            if (!full) {
+                continue;
+            }
+            snprintf(full, plen, "%s/%s", dir, name);
+            struct stat st;
+            bool ok = (stat(full, &st) == 0);
+            free(full);
+            if (!ok) {
+                continue;
+            }
             if (count >= cap) {
                 size_t next_cap = cap * 2;
-                char **next = (char **)realloc(names, next_cap * sizeof(char *));
+                zt_prune_entry_t *next = (zt_prune_entry_t *)realloc(entries, next_cap * sizeof(zt_prune_entry_t));
                 if (!next) break;
-                names = next;
+                entries = next;
                 cap = next_cap;
             }
             char *dup = strdup(name);
             if (dup) {
-                names[count++] = dup;
+#ifdef __APPLE__
+                uint64_t mtime_ns = (uint64_t)st.st_mtimespec.tv_sec * 1000000000ULL + (uint64_t)st.st_mtimespec.tv_nsec;
+#else
+                uint64_t mtime_ns = (uint64_t)st.st_mtim.tv_sec * 1000000000ULL + (uint64_t)st.st_mtim.tv_nsec;
+#endif
+                entries[count].name = dup;
+                entries[count].mtime_ns = mtime_ns;
+                entries[count].keep = (keep_name != NULL && strcmp(name, keep_name) == 0);
+                count++;
             }
         }
         closedir(dp);
@@ -5323,14 +5699,13 @@ static void zt_prune_output_dir(const char *dir, uint32_t max_files) {
 #endif
 
     if (count > (size_t)max_files) {
-        qsort(names, count, sizeof(char *), zt_cmp_cstr);
+        qsort(entries, count, sizeof(zt_prune_entry_t), zt_cmp_prune_entry);
         size_t to_remove = count - (size_t)max_files;
-        size_t dlen = strlen(dir);
         for (size_t i = 0; i < to_remove; i++) {
-            size_t plen = dlen + strlen(names[i]) + 2;
+            size_t plen = dlen + strlen(entries[i].name) + 2;
             char *full = (char *)malloc(plen);
             if (full) {
-                snprintf(full, plen, "%s/%s", dir, names[i]);
+                snprintf(full, plen, "%s/%s", dir, entries[i].name);
                 remove(full);
                 free(full);
             }
@@ -5338,9 +5713,9 @@ static void zt_prune_output_dir(const char *dir, uint32_t max_files) {
     }
 
     for (size_t i = 0; i < count; i++) {
-        free(names[i]);
+        free(entries[i].name);
     }
-    free(names);
+    free(entries);
 }
 
 #define ZT_OBJ_SNAP_MAX_SCAN 262144U
@@ -6277,6 +6652,9 @@ static bool zt_flush_profile(void) {
         if (ev->node_id >= 0) {
             fprintf(fp, ",\"node\":%d", ev->node_id);
         }
+        if (ev->conn_id > 0) {
+            fprintf(fp, ",\"conn\":%u", ev->conn_id);
+        }
         if (!dtor_partial && ev->dtor_call) {
             fprintf(fp, ",\"dtor_call\":%u", ev->dtor_call);
         }
@@ -6423,7 +6801,16 @@ static bool zt_flush_profile(void) {
         write_ok = false;
     }
     if (is_tmp && write_ok && ZTG(max_files) > 0 && ZTG(output_dir_path)) {
-        zt_prune_output_dir(ZTG(output_dir_path), ZTG(max_files));
+        const char *keep_name = NULL;
+        if (ZTG(output_final_path)) {
+            const char *slash = strrchr(ZTG(output_final_path), '/');
+            const char *bslash = strrchr(ZTG(output_final_path), '\\');
+            if (bslash && (!slash || bslash > slash)) {
+                slash = bslash;
+            }
+            keep_name = slash ? (slash + 1) : ZTG(output_final_path);
+        }
+        zt_prune_output_dir(ZTG(output_dir_path), ZTG(max_files), keep_name);
     }
     if (!write_ok) {
         php_log_err("zendtop: could not finish writing the profile.");
@@ -6636,7 +7023,24 @@ static bool zt_prepare_output_paths(const char *out, const char *out_dir) {
     if (out_dir && out_dir[0] != '\0') {
         uint64_t seq = ++ZTG(request_seq);
         long pid = (long)getpid();
-        long long ts = (long long)time(NULL);
+        unsigned long long ts_us = 0;
+#ifdef PHP_WIN32
+        FILETIME ft;
+        GetSystemTimeAsFileTime(&ft);
+        uint64_t win_ticks = (((uint64_t)ft.dwHighDateTime) << 32) | (uint64_t)ft.dwLowDateTime;
+        if (win_ticks > 116444736000000000ULL) {
+            ts_us = (unsigned long long)((win_ticks - 116444736000000000ULL) / 10ULL);
+        } else {
+            ts_us = (unsigned long long)time(NULL) * 1000000ULL;
+        }
+#else
+        struct timeval tv;
+        if (gettimeofday(&tv, NULL) == 0) {
+            ts_us = (unsigned long long)tv.tv_sec * 1000000ULL + (unsigned long long)tv.tv_usec;
+        } else {
+            ts_us = (unsigned long long)time(NULL) * 1000000ULL;
+        }
+#endif
         size_t dlen = strlen(out_dir);
         while (dlen > 1 && (out_dir[dlen - 1] == '/' || out_dir[dlen - 1] == '\\')) {
             dlen--;
@@ -6658,10 +7062,10 @@ static bool zt_prepare_output_paths(const char *out, const char *out_dir) {
         unsigned long long tid = (unsigned long long)(uintptr_t)tsrm_thread_id();
 #endif
         snprintf(tmp, buf_len, "%.*s/.ztp-%ld-%llx-%llu.tmp", (int)dlen, out_dir, pid, tid, (unsigned long long)seq);
-        snprintf(fin, buf_len, "%.*s/%lld-%ld-%llx-%06llu.ztp", (int)dlen, out_dir, ts, pid, tid, (unsigned long long)seq);
+        snprintf(fin, buf_len, "%.*s/%016llu-%ld-%llx-%06llu.ztp", (int)dlen, out_dir, ts_us, pid, tid, (unsigned long long)seq);
 #else
         snprintf(tmp, buf_len, "%.*s/.ztp-%ld-%llu.tmp", (int)dlen, out_dir, pid, (unsigned long long)seq);
-        snprintf(fin, buf_len, "%.*s/%lld-%ld-%06llu.ztp", (int)dlen, out_dir, ts, pid, (unsigned long long)seq);
+        snprintf(fin, buf_len, "%.*s/%016llu-%ld-%06llu.ztp", (int)dlen, out_dir, ts_us, pid, (unsigned long long)seq);
 #endif
         ZTG(output_path) = tmp;
         ZTG(output_final_path) = fin;
@@ -7306,6 +7710,9 @@ static PHP_RINIT_FUNCTION(zendtop) {
     ZTG(sql_plans) = NULL;
     ZTG(sql_plan_count) = 0;
     ZTG(sql_plan_cap) = 0;
+    ZTG(explain_cache) = NULL;
+    ZTG(explain_cache_count) = 0;
+    ZTG(explain_cache_cap) = 0;
     ZTG(pending_explains) = NULL;
     ZTG(pending_explain_count) = 0;
     ZTG(pending_explain_cap) = 0;

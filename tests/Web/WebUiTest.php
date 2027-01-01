@@ -1252,4 +1252,53 @@ PHP);
         $this->assertSame(0, $rc);
         $this->assertStringContainsString('Usage: zendtop build', $out);
     }
+
+    public function testWebUiRelativeWatchDirsXdupBadgesAndBaselinePinGuard(): void
+    {
+        // #94: relative watch directories resolve against caller cwd before passing to WebUiProcess.
+        $base = $this->tmpDir().'/rel-web';
+        mkdir($base.'/laravel', 0700, true);
+        mkdir($base.'/symfony', 0700, true);
+        $xdupJson = json_encode([
+            'version' => 1,
+            'meta' => ['script' => 'tenant.php', 'wall_ns' => 5_000_000],
+            'sql' => [
+                ['sql' => 'SELECT name FROM tenants WHERE id = 1', 'file' => '/app/tenant.php', 'line' => 4, 'driver' => 'sqlite', 'ns' => 1000],
+                ['sql' => 'SELECT name FROM tenants WHERE id = 1', 'file' => '/app/tenant.php', 'line' => 5, 'driver' => 'sqlite', 'ns' => 1000],
+                ['sql' => 'SELECT name FROM tenants WHERE id = 1', 'file' => '/app/tenant.php', 'line' => 6, 'driver' => 'sqlite', 'ns' => 1000],
+            ],
+        ], \JSON_THROW_ON_ERROR);
+        file_put_contents($base.'/laravel/a.ztp', $xdupJson);
+        file_put_contents($base.'/symfony/b.ztp', $xdupJson);
+
+        $prevCwd = getcwd();
+        $this->assertTrue(\is_string($prevCwd));
+        chdir($base);
+        try {
+            $resolved = \ZendTop\Web\WebUiProcess::resolveWatchDirs(['laravel' => './laravel', 'symfony' => './symfony']);
+        } finally {
+            chdir($prevCwd);
+        }
+        $this->assertSame(realpath($base.'/laravel'), $resolved['laravel']);
+        $this->assertSame(realpath($base.'/symfony'), $resolved['symfony']);
+
+        // #88: CaptureStore summary + HTML export expose XDUP count and frontend renders XDUP badges.
+        $store = new CaptureStore($resolved);
+        $listed = $store->listRequests();
+        $this->assertSame(2, $listed['total']);
+        $this->assertSame(1, $listed['requests'][0]['sqlXdupCount']);
+
+        $prof = \ZendTop\Profile\ProfileLoader::fromJson($xdupJson, $base.'/laravel/a.ztp');
+        $html = \ZendTop\Export\HtmlFlamegraphExporter::export($prof);
+        $this->assertStringContainsString('"sqlXdup":1', $html);
+
+        $appJs = (string) file_get_contents(\dirname(__DIR__, 2).'/src/Web/assets/app.js');
+        $reportJs = (string) file_get_contents(\dirname(__DIR__, 2).'/src/Export/assets/report.js');
+        $this->assertStringContainsString('sqlXdupCount', $appJs);
+        $this->assertStringContainsString("d.badge === 'XDUP'", $reportJs);
+        $this->assertStringContainsString('`${xdup} XDUP`', $reportJs);
+
+        // #86: pressing 'p' is guarded to single view when pin button is enabled.
+        $this->assertStringContainsString("if (e.key === 'p' && state.viewMode === 'single' && state.selectedId && !btnPin.disabled)", $appJs);
+    }
 }

@@ -493,7 +493,7 @@ class Application
 
             $profile = ProfileLoader::loadFile($loadPath);
 
-            if (null !== $htmlPath && !self::writeHtml($profile, $htmlPath)) {
+            if (null !== $htmlPath && !self::writeHtml($profile, $htmlPath, $jsonOutput)) {
                 $exitCode = $exitCode ?: 1;
             }
 
@@ -1423,7 +1423,7 @@ class Application
         return self::writeHtml(ProfileLoader::loadFile($in), $out) ? 0 : 1;
     }
 
-    public static function writeHtml(Profile $profile, string $out): bool
+    public static function writeHtml(Profile $profile, string $out, bool $toStderr = false): bool
     {
         if (is_file($out) && realpath($out) === realpath($profile->sourcePath)) {
             fwrite(\STDERR, "Choose a different HTML path. {$out} is the profile.\n");
@@ -1436,7 +1436,7 @@ class Application
 
             return false;
         }
-        fwrite(\STDOUT, "Wrote HTML to {$out}\n");
+        fwrite($toStderr ? \STDERR : \STDOUT, "Wrote HTML to {$out}\n");
 
         return true;
     }

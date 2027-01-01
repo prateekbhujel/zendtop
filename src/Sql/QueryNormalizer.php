@@ -53,6 +53,8 @@ class QueryNormalizer
         }
         $pattern = self::$normalizePatterns[$driverKey];
 
+        $trimmedSql = str_starts_with($sql, "\xEF\xBB\xBF") ? substr($sql, 3) : $sql;
+
         $s = preg_replace_callback($pattern, static function (array $m) use ($driver): string {
             $tok = $m[0];
             $first = $tok[0];
@@ -70,7 +72,7 @@ class QueryNormalizer
             }
 
             return '?';
-        }, trim($sql)) ?? '[unparsed SQL]';
+        }, trim($trimmedSql)) ?? '[unparsed SQL]';
 
         $s = trim(preg_replace('~(?:'.self::QUOTED.')(*SKIP)(*F)| {2,}~', ' ', $s) ?? $s);
         // Collapse IN (?, ?, ...) lists into IN (?)
@@ -112,7 +114,7 @@ class QueryNormalizer
      */
     public static function analyze(array $events, int $nPlusOneThreshold = 5, int $slowQueryNs = 10_000_000, array $sqlPlans = []): array
     {
-        /** @var array<string, array{normalized: string, sample: string, caller: string, file: string, line: int, driver: string, async: bool, count: int, totalNs: int, maxNs: int, totalAlloc: int, perProc: array<int, array{count: int, sample: string, identical: bool}>, nodeNs: array<int, int>}> $buckets */
+        /** @var array<string, array{normalized: string, sample: string, caller: string, file: string, line: int, driver: string, async: bool, count: int, totalNs: int, maxNs: int, totalAlloc: int, perProc: array<string, array{count: int, sample: string, identical: bool}>, nodeNs: array<int, int>, planId: ?int, planSample: ?string}> $buckets */
         $buckets = [];
         /** @var array<string, string> $collapsedCache */
         $collapsedCache = [];
@@ -124,7 +126,8 @@ class QueryNormalizer
             $rawKey = hash('xxh128', $ev->sql, true).\strlen($ev->sql);
             $rawCollapsed = $collapsedCache[$rawKey] ?? null;
             if (null === $rawCollapsed) {
-                $rawCollapsed = trim(preg_replace($collapsePattern, ' ', $ev->sql) ?? $ev->sql);
+                $cleanRaw = str_starts_with($ev->sql, "\xEF\xBB\xBF") ? substr($ev->sql, 3) : $ev->sql;
+                $rawCollapsed = trim(preg_replace($collapsePattern, ' ', $cleanRaw) ?? $cleanRaw);
                 if (\count($collapsedCache) < self::MAX_ANALYSIS_CACHE && \strlen($rawCollapsed) <= self::MAX_CACHED_VALUE_BYTES) {
                     $collapsedCache[$rawKey] = $rawCollapsed;
                 }
@@ -160,16 +163,18 @@ class QueryNormalizer
                 }
             }
 
-            // A second worker can use a different constant at this same callsite.
+            // A second worker or a separate DB connection (e.g. multi-tenant DBs) must not
+            // collapse into a duplicate-read or N+1 recommendation.
             if (null !== $ev->process) {
-                $proc = $buckets[$key]['perProc'][$ev->process] ?? [
+                $scopeKey = $ev->process."\0".$ev->connId;
+                $proc = $buckets[$key]['perProc'][$scopeKey] ?? [
                     'count' => 0, 'sample' => $rawCollapsed, 'identical' => !self::hasPlaceholders($ev->sql),
                 ];
                 ++$proc['count'];
                 if ($proc['sample'] !== $rawCollapsed) {
                     $proc['identical'] = false;
                 }
-                $buckets[$key]['perProc'][$ev->process] = $proc;
+                $buckets[$key]['perProc'][$scopeKey] = $proc;
             }
             if ($ev->nodeId >= 0) {
                 $buckets[$key]['nodeNs'][$ev->nodeId] = ($buckets[$key]['nodeNs'][$ev->nodeId] ?? 0) + max(1, $ev->ns);
