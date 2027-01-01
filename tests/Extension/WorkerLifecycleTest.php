@@ -1257,5 +1257,70 @@ for ($job = 1; $job <= 10; $job++) {
 PHP, '--fail-on-likely');
         $this->assertSame(1, $rc37Cyc);
         $this->assertSame(\ZendTop\Profile\WorkerLeakAnalyzer::VERDICT_LIKELY_LEAK, $rep37Cyc['workers'][0]['verdict']);
+
+        // Issue #100: a large transient payload freed between job 2 and job 3 must not hide a subsequent 1 MB/job leak.
+        [$rc100, $rep100] = $runLeaks('transient_spike_then_leak', <<<'PHP'
+<?php
+$keep = [];
+for ($job = 1; $job <= 12; $job++) {
+    zendtop_start();
+    if ($job >= 3) {
+        $keep[] = str_repeat('x', 1048576);
+    }
+    $cycle = new stdClass();
+    $cycle->self = $cycle;
+    unset($cycle);
+    gc_collect_cycles();
+    if (2 === $job) {
+        $payload = str_repeat('p', 16 * 1048576);
+    }
+    zendtop_stop();
+    unset($payload);
+}
+PHP, '--fail-on-likely');
+        $this->assertSame(1, $rc100);
+        $this->assertSame(\ZendTop\Profile\WorkerLeakAnalyzer::VERDICT_PROVEN_LEAK, $rep100['workers'][0]['verdict']);
+        $this->assertGreaterThan(8_000_000, $rep100['workers'][0]['netBytes']);
+    }
+
+    public function testMaxFilesPreservesNewestLowerPidCaptureInSameSecond(): void
+    {
+        if (!\function_exists('pcntl_fork')) {
+            $this->markTestSkipped('pcntl extension not available');
+        }
+
+        $outDir = $this->tmpDir().'/max_files_race';
+        mkdir($outDir, 0700, true);
+        $script = $this->tmpDir().'/race.php';
+        file_put_contents($script, <<<'PHP'
+<?php
+while (microtime(true) - time() > 0.1) {
+    usleep(1000);
+}
+$pid = pcntl_fork();
+if (0 === $pid) {
+    for ($i = 0; $i < 200; ++$i) {
+        zendtop_start('job');
+        usleep(25);
+        zendtop_stop();
+    }
+    exit(0);
+}
+pcntl_waitpid($pid, $status);
+zendtop_start('checkout');
+usleep(25);
+$path = zendtop_stop();
+echo json_encode(['path' => $path, 'exists' => is_string($path) && is_file($path)], JSON_THROW_ON_ERROR);
+PHP);
+
+        [$rc, $stdout, $err] = self::runShell([
+            PHP_BINARY, '-d', 'extension="'.self::extPath().'"',
+            '-d', 'zendtop.worker=1', '-d', 'zendtop.output_dir="'.$outDir.'"', '-d', 'zendtop.max_files=200',
+            $script,
+        ]);
+        $this->assertSame(0, $rc, $err);
+        $res = json_decode(trim($stdout), true, 512, \JSON_THROW_ON_ERROR);
+        $this->assertTrue($res['exists'], 'Newest lower-PID capture was unexpectedly pruned: '.($res['path'] ?? ''));
+        $this->assertCount(200, glob($outDir.'/*.ztp') ?: []);
     }
 }

@@ -54,8 +54,10 @@ final class WebUiProcess
             throw new \RuntimeException("Missing web UI server entrypoint: {$serverScript}");
         }
 
+        $resolvedWatchDirs = self::resolveWatchDirs($watchDirs);
+
         $config = json_encode([
-            'watchDirs' => $watchDirs,
+            'watchDirs' => $resolvedWatchDirs,
             'mode' => $modeTitle,
             'target' => $targetLabel,
             'appUrl' => $appUrl,
@@ -212,6 +214,46 @@ final class WebUiProcess
     public function __destruct()
     {
         $this->stop();
+    }
+
+    /**
+     * Resolves relative watch paths against the caller's working directory before the web
+     * child process starts with $rootDir as its cwd.
+     *
+     * @param string|array<int|string, string> $watchDirs
+     * @return string|array<int|string, string>
+     */
+    public static function resolveWatchDirs(string|array $watchDirs, ?string $baseDir = null): string|array
+    {
+        $cwd = $baseDir ?? (getcwd() ?: '');
+        if (\is_string($watchDirs)) {
+            return self::resolveWatchPath($watchDirs, $cwd);
+        }
+
+        $resolved = [];
+        foreach ($watchDirs as $key => $dir) {
+            $resolved[$key] = self::resolveWatchPath($dir, $cwd);
+        }
+
+        return $resolved;
+    }
+
+    private static function resolveWatchPath(string $path, string $baseDir): string
+    {
+        if ('' === $path || self::isAbsolutePath($path) || '' === $baseDir) {
+            return $path;
+        }
+        $candidate = rtrim($baseDir, '/\\').\DIRECTORY_SEPARATOR.$path;
+        $real = realpath($candidate);
+
+        return false !== $real ? $real : $candidate;
+    }
+
+    private static function isAbsolutePath(string $path): bool
+    {
+        return str_starts_with($path, '/')
+            || str_starts_with($path, '\\')
+            || 1 === preg_match('/^[A-Za-z]:[\/\\\\]/', $path);
     }
 
     /**

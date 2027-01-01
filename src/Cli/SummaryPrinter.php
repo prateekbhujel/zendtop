@@ -617,6 +617,9 @@ class SummaryPrinter
             ];
         }
 
+        $beforeDropped = $b->nodesDropped + $b->sqlDropped + $b->httpDropped + $b->redisDropped;
+        $afterDropped = $a->nodesDropped + $a->sqlDropped + $a->httpDropped + $a->redisDropped;
+
         return [
             'before' => [
                 'script' => $b->displayScript(),
@@ -632,6 +635,12 @@ class SummaryPrinter
                 'sql_plan_issues' => $b->sqlPlanIssueCount(),
                 'total_http' => $b->totalHttp,
                 'total_redis' => $b->totalRedis,
+                'dropped' => [
+                    'nodes' => $b->nodesDropped,
+                    'sql' => $b->sqlDropped,
+                    'http' => $b->httpDropped,
+                    'redis' => $b->redisDropped,
+                ],
             ],
             'after' => [
                 'script' => $a->displayScript(),
@@ -647,7 +656,14 @@ class SummaryPrinter
                 'sql_plan_issues' => $a->sqlPlanIssueCount(),
                 'total_http' => $a->totalHttp,
                 'total_redis' => $a->totalRedis,
+                'dropped' => [
+                    'nodes' => $a->nodesDropped,
+                    'sql' => $a->sqlDropped,
+                    'http' => $a->httpDropped,
+                    'redis' => $a->redisDropped,
+                ],
             ],
+            'partial_capture' => $beforeDropped > 0 || $afterDropped > 0,
             'deltas' => [
                 'wall_ns' => $a->wallNs - $b->wallNs,
                 'exec_ns' => null !== $beforeExec && null !== $afterExec ? $afterExec - $beforeExec : null,

@@ -482,6 +482,11 @@ class Profile
         return $n;
     }
 
+    public function crossCallsiteSqlDuplicateCount(): int
+    {
+        return \count(DiagnosticBuilder::crossCallsiteReads($this));
+    }
+
     public function httpNPlusOneCount(): int
     {
         $n = 0;

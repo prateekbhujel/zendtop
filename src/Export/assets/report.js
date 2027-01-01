@@ -337,6 +337,11 @@ window.ZendTopReport = (function () {
         chips.push({ tag, cls, count: `${g.count}x`, loc: g.loc, caller: g.caller, nodeId: g.nodeId, context: `Redis ${tag} ${g.count}x` });
         if (chips.length >= 6) break;
       }
+      for (const d of (data.diagnostics || [])) {
+        if (d.badge !== 'XDUP') continue;
+        chips.push({ tag: 'XDUP', cls: 'flag-dup', count: d.impact || '', loc: d.loc, caller: d.title, nodeId: d.nodeId, context: `SQL XDUP ${d.impact || ''}`.trim() });
+        if (chips.length >= 6) break;
+      }
       if (!chips.length) {
         findingsEl.innerHTML = '';
         findingsEl.hidden = true;
@@ -1102,9 +1107,11 @@ window.ZendTopReport = (function () {
     if ((m.redisLoops || 0) > 0) issueParts.push(`${m.redisLoops} Redis loop`);
     if ((m.txHttp || 0) > 0) issueParts.push(`${m.txHttp} HTTP in TX`);
     const duplicates = data.sql.filter(g => g.severity === 'dup' || (g.severity === 'n+1' && g.identical)).length;
+    const xdup = (data.diagnostics || []).filter(d => d.badge === 'XDUP').length;
     const slow = [data.sql, data.http, data.redis].reduce((n, groups) => n + groups.filter(g => g.severity === 'slow').length, 0);
     const failed = data.redis.filter(g => g.severity === 'fail').length;
     if (duplicates) issueParts.push(`${duplicates} DUP`);
+    if (xdup) issueParts.push(`${xdup} XDUP`);
     if (slow) issueParts.push(`${slow} slow`);
     if (failed) issueParts.push(`${failed} failed`);
     if (m.sessionFinding) issueParts.push(`Session ${fmtNs(m.sessionNs)}`);

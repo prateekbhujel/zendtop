@@ -808,4 +808,186 @@ PHP);
             self::terminateProcess($proc);
         }
     }
+
+    public function testNestedMultiInPipelineFailedBatchCommandsKeysAndSqlTx(): void
+    {
+        if (!\extension_loaded('redis')) {
+            $this->markTestSkipped('ext-redis not installed');
+        }
+
+        $port = self::allocateFreePort();
+        $mockServer = $this->tmpDir().'/mock_redis_batches.php';
+        file_put_contents($mockServer, <<<PHP
+<?php
+\$srv = stream_socket_server('tcp://127.0.0.1:{$port}', \$errno, \$errstr);
+if (!\$srv) exit(1);
+\$readResp = static function (\$conn): ?array {
+    \$line = fgets(\$conn);
+    if (false === \$line || '' === \$line) return null;
+    if (\$line[0] !== '*') return null;
+    \$n = (int) substr(\$line, 1);
+    \$args = [];
+    for (\$i = 0; \$i < \$n; \$i++) {
+        \$lenLine = fgets(\$conn);
+        if (false === \$lenLine) return null;
+        \$len = (int) substr(\$lenLine, 1);
+        \$data = '';
+        while (strlen(\$data) < \$len + 2) {
+            \$chunk = fread(\$conn, (\$len + 2) - strlen(\$data));
+            if (false === \$chunk || '' === \$chunk) return null;
+            \$data .= \$chunk;
+        }
+        \$args[] = substr(\$data, 0, \$len);
+    }
+    return \$args;
+};
+\$bulk = static fn (string \$s): string => '\$'.strlen(\$s)."\\r\\n".\$s."\\r\\n";
+\$store = [];
+\$inMulti = false;
+\$queue = [];
+\$execOne = static function (array \$cmd) use (&\$store, \$bulk): string {
+    \$op = strtoupper(\$cmd[0] ?? '');
+    if ('SET' === \$op) {
+        \$store[\$cmd[1] ?? ''] = \$cmd[2] ?? '';
+        return "+OK\\r\\n";
+    }
+    if ('GET' === \$op) {
+        \$k = \$cmd[1] ?? '';
+        return array_key_exists(\$k, \$store) ? \$bulk(\$store[\$k]) : "\$-1\\r\\n";
+    }
+    if ('INCR' === \$op) {
+        \$k = \$cmd[1] ?? '';
+        \$v = \$store[\$k] ?? '0';
+        if (!preg_match('/^-?\\d+\$/', \$v)) {
+            return "-ERR value is not an integer or out of range\\r\\n";
+        }
+        \$n = (int) \$v + 1;
+        \$store[\$k] = (string) \$n;
+        return ":\$n\\r\\n";
+    }
+    if ('MGET' === \$op) {
+        \$keys = array_slice(\$cmd, 1);
+        \$out = '*'.count(\$keys)."\\r\\n";
+        foreach (\$keys as \$k) {
+            \$out .= array_key_exists(\$k, \$store) ? \$bulk(\$store[\$k]) : "\$-1\\r\\n";
+        }
+        return \$out;
+    }
+    if ('KEYS' === \$op) {
+        return "*2\\r\\n".\$bulk('zt:a').\$bulk('zt:b');
+    }
+    if ('BLPOP' === \$op) {
+        usleep(120_000);
+        return "*-1\\r\\n";
+    }
+    return "+OK\\r\\n";
+};
+while (\$conn = @stream_socket_accept(\$srv, 4)) {
+    while (null !== (\$cmd = \$readResp(\$conn))) {
+        \$op = strtoupper(\$cmd[0] ?? '');
+        if ('MULTI' === \$op) {
+            \$inMulti = true;
+            \$queue = [];
+            fwrite(\$conn, "+OK\\r\\n");
+        } elseif ('EXEC' === \$op) {
+            \$inMulti = false;
+            \$out = '*'.count(\$queue)."\\r\\n";
+            foreach (\$queue as \$q) {
+                \$out .= \$execOne(\$q);
+            }
+            \$queue = [];
+            fwrite(\$conn, \$out);
+        } elseif (\$inMulti) {
+            \$queue[] = \$cmd;
+            fwrite(\$conn, "+QUEUED\\r\\n");
+        } else {
+            fwrite(\$conn, \$execOne(\$cmd));
+        }
+    }
+    fclose(\$conn);
+}
+PHP);
+
+        $nullDev = self::nullDevice();
+        $proc = proc_open([PHP_BINARY, $mockServer], [0 => ['file', $nullDev, 'r'], 1 => ['file', $nullDev, 'w'], 2 => ['file', $nullDev, 'w']], $pipes);
+
+        try {
+            $this->assertTrue(self::waitForPort($port));
+            $client = $this->tmpDir().'/redis_batch_bugs.php';
+            $out = $this->tmpDir().'/redis_batch_bugs.ztp';
+            file_put_contents($client, <<<PHP
+<?php
+\$pdo = new PDO('sqlite::memory:');
+\$r = new Redis();
+\$r->connect('127.0.0.1', {$port}, 2.0);
+
+// #82: nested multi() inside pipeline() keeps outer pipeline alive and attributes full exec duration.
+\$r->pipeline();
+\$r->multi()->set('item', 'ok')->exec();
+for (\$i = 0; \$i < 4; ++\$i) {
+    \$r->get('item');
+}
+\$r->blPop(['unused'], 1);
+\$r->exec();
+
+// #96: failing INCR inside pipeline & multi marks failed, while subsequent GET miss stays ok.
+\$r->set('counter', 'hello');
+\$r->pipeline();
+\$r->incr('counter');
+\$r->incr('counter');
+\$r->exec();
+
+\$r->pipeline();
+\$r->mget(['missing_a', 'missing_b']);
+\$r->get('missing_a');
+\$r->exec();
+
+\$r->multi();
+\$r->incr('counter');
+\$r->exec();
+
+// #98: Redis::keys() is captured as KEYS.
+for (\$i = 0; \$i < 3; ++\$i) {
+    \$r->keys('zt:*');
+}
+
+// #102: SQL-initiated PDO transaction marks Redis calls until COMMIT.
+\$pdo->exec('BEGIN DEFERRED TRANSACTION');
+\$r->get('item');
+\$pdo->exec('COMMIT');
+\$r->get('item');
+PHP);
+
+            [$rc, $stdout, $err] = self::runShell([
+                PHP_BINARY, '-d', 'extension="'.self::extPath().'"', '-d', 'zendtop.output="'.$out.'"', $client,
+            ]);
+            $this->assertSame(0, $rc, $err."\n".$stdout);
+
+            $prof = ProfileLoader::loadFile($out);
+            $batches = array_values(array_filter($prof->redisEvents, static fn ($e): bool => 'direct' !== $e->mode));
+            $this->assertCount(4, $batches);
+
+            // #82: single PIPELINE event with 6 queued commands and >= 80ms duration.
+            $this->assertSame('PIPELINE', $batches[0]->cmd);
+            $this->assertSame(6, $batches[0]->cmds);
+            $this->assertGreaterThan(80_000_000, $batches[0]->ns);
+            $this->assertFalse($batches[0]->failed);
+
+            // #96: failing INCR pipeline = failed; MGET+GET miss after stale error = ok; failing MULTI = failed.
+            $this->assertTrue($batches[1]->failed);
+            $this->assertFalse($batches[2]->failed);
+            $this->assertTrue($batches[3]->failed);
+
+            // #98: 3 KEYS events captured.
+            $keysEvents = array_values(array_filter($prof->redisEvents, static fn ($e): bool => 'KEYS' === $e->cmd));
+            $this->assertCount(3, $keysEvents);
+
+            // #102: second-to-last GET is inside PDO tx; last GET is outside.
+            $n = \count($prof->redisEvents);
+            $this->assertSame('pdo', $prof->redisEvents[$n - 2]->txDriver);
+            $this->assertSame('', $prof->redisEvents[$n - 1]->txDriver);
+        } finally {
+            self::terminateProcess($proc);
+        }
+    }
 }

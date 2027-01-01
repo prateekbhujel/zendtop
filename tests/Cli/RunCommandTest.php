@@ -903,5 +903,102 @@ PHP);
         $this->assertSame(5, $rcRunJson, $errRunJson);
         $runJson = json_decode($outRunJson, true, 512, \JSON_THROW_ON_ERROR);
         $this->assertSame('noisy.php', $runJson['script']);
+
+        // #87: run --json --quiet-app --html=... sends the HTML write notice to STDERR so STDOUT stays valid JSON.
+        $htmlOut = $this->tmpDir().'/json_run_report.html';
+        [$rcRunHtml, $outRunHtml, $errRunHtml] = self::runShell([
+            PHP_BINARY, self::binPath(), 'run', '--json', '--quiet-app', '--html='.$htmlOut, '--', PHP_BINARY, $noisy,
+        ]);
+        $this->assertSame(5, $rcRunHtml, $errRunHtml);
+        $runHtmlJson = json_decode($outRunHtml, true, 512, \JSON_THROW_ON_ERROR);
+        $this->assertSame('noisy.php', $runHtmlJson['script']);
+        $this->assertStringContainsString('Wrote HTML to ', $errRunHtml);
+        $this->assertFileExists($htmlOut);
+
+        // #93: diff --json exposes dropped event counts on both sides and partial_capture.
+        $partialB = $this->tmpDir().'/partial_b.ztp';
+        file_put_contents($partialB, json_encode([
+            'version' => 1,
+            'meta' => [
+                'php_version' => '8.4.0',
+                'script' => 'worker.php',
+                'wall_ns' => 10_000_000,
+                'peak_mem_bytes' => 4_000_000,
+                'total_calls' => 5,
+                'total_redis' => 20_000,
+                'redis_dropped' => 5001,
+            ],
+            'funcs' => [],
+            'nodes' => [],
+            'sql' => [],
+            'http' => [],
+            'redis' => [],
+        ], \JSON_THROW_ON_ERROR));
+        [$rcDropDiff, $dropDiffOut, $dropDiffErr] = self::runShell([PHP_BINARY, self::binPath(), 'diff', $profA, $partialB, '--json']);
+        $this->assertSame(0, $rcDropDiff, $dropDiffErr);
+        $dropDiff = json_decode($dropDiffOut, true, 512, \JSON_THROW_ON_ERROR);
+        $this->assertTrue($dropDiff['partial_capture']);
+        $this->assertSame(['nodes' => 0, 'sql' => 0, 'http' => 0, 'redis' => 0], $dropDiff['before']['dropped']);
+        $this->assertSame(['nodes' => 0, 'sql' => 0, 'http' => 0, 'redis' => 5001], $dropDiff['after']['dropped']);
+    }
+
+    public function testScaleChecksHttpHotspotsAndCloseQuadraticSizes(): void
+    {
+        // #84: close sizes (10, 15, 20) with exact N^2 counts (100, 225, 400) must classify O(N^2) and fail --max-sql-order=linear.
+        $closeQuad = \ZendTop\Profile\ScalingAnalyzer::classifySeries([10, 15, 20], [100, 225, 400], 'count', 10);
+        $this->assertSame(\ZendTop\Profile\ScalingAnalyzer::ORDER_QUADRATIC, $closeQuad['order']);
+
+        $quadScript = $this->tmpDir().'/quad_close.php';
+        file_put_contents($quadScript, <<<'PHP'
+<?php
+$db = new PDO('sqlite::memory:');
+$n = (int) $argv[1];
+for ($i = 0; $i < $n * $n; ++$i) {
+    $db->query('SELECT 1');
+}
+PHP);
+        [$rc84, $out84, $err84] = self::runShell([
+            PHP_BINARY, self::binPath(), 'scale', '--sizes=10,15,20', '--max-sql-order=linear', '--json', '--', PHP_BINARY, $quadScript, '{n}',
+        ]);
+        $this->assertSame(1, $rc84, $err84."\n".$out84);
+        $j84 = json_decode($out84, true, 512, \JSON_THROW_ON_ERROR);
+        $this->assertFalse($j84['passed']);
+        $this->assertSame(\ZendTop\Profile\ScalingAnalyzer::ORDER_QUADRATIC, $j84['totals']['sql']['order']);
+
+        // #83: quadratic HTTP endpoint alongside a larger linear HTTP endpoint must fail --no-quadratic.
+        $port = self::allocateFreePort();
+        $okScript = $this->tmpDir().'/scale_ok.php';
+        file_put_contents($okScript, "<?php echo 'ok';\n");
+        $nullDev = self::nullDevice();
+        $proc = proc_open(
+            [PHP_BINARY, '-S', "127.0.0.1:{$port}", $okScript],
+            [0 => ['file', $nullDev, 'r'], 1 => ['file', $nullDev, 'w'], 2 => ['file', $nullDev, 'w']],
+            $pipes,
+        );
+
+        try {
+            $this->assertTrue(self::waitForPort($port));
+            $httpScript = $this->tmpDir().'/scale_http.php';
+            file_put_contents($httpScript, <<<'PHP'
+<?php
+$n = (int) $argv[1];
+for ($i = 0; $i < 20 * $n; ++$i) {
+    file_get_contents($argv[2].'/orders');
+}
+for ($i = 0; $i < $n * $n; ++$i) {
+    file_get_contents($argv[2].'/items');
+}
+PHP);
+            [$rc83, $out83, $err83] = self::runShell([
+                PHP_BINARY, self::binPath(), 'scale', '--sizes=2,4,8', '--no-quadratic', '--json', '--',
+                PHP_BINARY, $httpScript, '{n}', "http://127.0.0.1:{$port}",
+            ]);
+            $this->assertSame(1, $rc83, $err83."\n".$out83);
+            $j83 = json_decode($out83, true, 512, \JSON_THROW_ON_ERROR);
+            $this->assertFalse($j83['passed']);
+            $this->assertStringContainsString('/items', implode("\n", $j83['failures']));
+        } finally {
+            self::terminateProcess($proc);
+        }
     }
 }

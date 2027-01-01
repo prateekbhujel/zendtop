@@ -139,6 +139,7 @@ final class ProfileLoader
                 process: isset($s['process']) ? (int) $s['process'] : ($processes > 1 ? null : 0),
                 dtorCall: isset($s['dtor_call']) ? max(0, (int) $s['dtor_call']) : 0,
                 planId: isset($s['plan']) && \is_int($s['plan']) && $s['plan'] >= 0 ? $s['plan'] : null,
+                connId: isset($s['conn']) && \is_int($s['conn']) && $s['conn'] > 0 ? $s['conn'] : 0,
             );
         }
 

@@ -362,6 +362,7 @@ final class CaptureStore
             'totalRedis' => $e->totalRedis,
             'totalRedisNs' => $e->totalRedisNs,
             'nPlusOneCount' => $e->nPlusOneCount(),
+            'sqlXdupCount' => $e->crossCallsiteSqlDuplicateCount(),
             'sqlPlanIssues' => $e->sqlPlanIssueCount(),
             'sqlFullScans' => $e->sqlFullScanCount(),
             'httpLoops' => $e->httpNPlusOneCount(),

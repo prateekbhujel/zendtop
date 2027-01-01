@@ -271,6 +271,16 @@ class ScaleCommand
                     $failures[] = "SQL at {$sq['loc']} scales {$sq['series']['order']}";
                 }
             }
+            foreach ($report['httpHotspots'] as $ht) {
+                if (ScalingAnalyzer::isQuadraticOrWorse($ht['series']['order'])) {
+                    $failures[] = "HTTP {$ht['url']} at {$ht['loc']} scales {$ht['series']['order']}";
+                }
+            }
+            foreach ($report['redisHotspots'] as $rd) {
+                if (ScalingAnalyzer::isQuadraticOrWorse($rd['series']['order'])) {
+                    $failures[] = "Redis {$rd['label']} at {$rd['loc']} scales {$rd['series']['order']}";
+                }
+            }
         }
         if (null !== $maxSqlOrder) {
             $sqlOrd = $report['totals']['sql']['order'];
@@ -278,8 +288,16 @@ class ScaleCommand
                 $failures[] = 'SQL capture is incomplete';
             } elseif ('constant' === $maxSqlOrder && ScalingAnalyzer::ORDER_CONSTANT !== $sqlOrd && ScalingAnalyzer::ORDER_SUBLINEAR !== $sqlOrd) {
                 $failures[] = "SQL queries scale {$sqlOrd} (limit: O(1))";
-            } elseif ('linear' === $maxSqlOrder && ScalingAnalyzer::isQuadraticOrWorse($sqlOrd)) {
+            } elseif ('linear' === $maxSqlOrder && (ScalingAnalyzer::isQuadraticOrWorse($sqlOrd) || ScalingAnalyzer::ORDER_GROWING === $sqlOrd)) {
                 $failures[] = "SQL queries scale {$sqlOrd} (limit: O(N))";
+            }
+            foreach ($report['sqlHotspots'] as $sq) {
+                $sqOrd = $sq['series']['order'];
+                if ('constant' === $maxSqlOrder && ScalingAnalyzer::ORDER_CONSTANT !== $sqOrd && ScalingAnalyzer::ORDER_SUBLINEAR !== $sqOrd) {
+                    $failures[] = "SQL at {$sq['loc']} scales {$sqOrd} (limit: O(1))";
+                } elseif ('linear' === $maxSqlOrder && (ScalingAnalyzer::isQuadraticOrWorse($sqOrd) || ScalingAnalyzer::ORDER_GROWING === $sqOrd)) {
+                    $failures[] = "SQL at {$sq['loc']} scales {$sqOrd} (limit: O(N))";
+                }
             }
         }
 

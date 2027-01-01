@@ -825,4 +825,245 @@ PHP);
         $this->assertStringContainsString('incomplete', $chkOut);
         $this->assertStringContainsString('SELECT id FROM orders', $chkOut);
     }
+
+    public function testExplainPartialIndexIsOrderIndependent(): void
+    {
+        $script = $this->tmpDir().'/partial_orders.php';
+        file_put_contents($script, <<<'PHP'
+<?php
+$db = new PDO('sqlite::memory:');
+$db->exec("CREATE TABLE orders(user_id INT, status TEXT);
+CREATE INDEX open_orders ON orders(user_id) WHERE status='open';
+INSERT INTO orders VALUES (42,'open'), (42,'closed')");
+$q = $db->prepare("SELECT * FROM orders WHERE user_id=42 AND status=?");
+foreach (array_slice($argv, 1) as $status) {
+    $q->execute([$status]);
+    $q->fetchAll();
+}
+PHP);
+
+        foreach (['open_first' => ['open', 'closed'], 'closed_first' => ['closed', 'open']] as $label => $order) {
+            $out = $this->tmpDir()."/{$label}.ztp";
+            [$rc, , $err] = self::runShell([
+                PHP_BINARY, self::binPath(), 'run', '--summary', '-o', $out, '--', PHP_BINARY, $script, $order[0], $order[1],
+            ]);
+            $this->assertSame(0, $rc, $err);
+            $this->assertCount(2, ProfileLoader::loadFile($out)->sqlPlans, $label);
+
+            [$chkRc, $chkOut] = self::runShell([PHP_BINARY, self::binPath(), 'check', $out, '--no-full-scans']);
+            $this->assertSame(1, $chkRc, "{$label}: {$chkOut}");
+            $this->assertStringContainsString('[SCAN] full table scan on orders', $chkOut);
+        }
+
+        // Integer partial-index predicates (bindValue PARAM_INT and inline literals) must also catch scans regardless of order.
+        $litScript = $this->tmpDir().'/partial_inline.php';
+        $litOut = $this->tmpDir().'/partial_inline.ztp';
+        file_put_contents($litScript, <<<'PHP'
+<?php
+$db = new PDO('sqlite::memory:');
+$db->exec("CREATE TABLE flags(id INT, active INT);
+CREATE INDEX active_flags ON flags(id) WHERE active=1;
+INSERT INTO flags VALUES (1,1), (2,0)");
+$q = $db->prepare('SELECT * FROM flags WHERE id=1 AND active=?');
+$q->bindValue(1, 1, PDO::PARAM_INT);
+$q->execute();
+$q->fetchAll();
+$q->bindValue(1, 0, PDO::PARAM_INT);
+$q->execute();
+$q->fetchAll();
+PHP);
+        [$rcL, , $errL] = self::runShell([PHP_BINARY, self::binPath(), 'run', '--summary', '-o', $litOut, '--', PHP_BINARY, $litScript]);
+        $this->assertSame(0, $rcL, $errL);
+        $this->assertCount(2, ProfileLoader::loadFile($litOut)->sqlPlans);
+        [$chkL, $chkLOut] = self::runShell([PHP_BINARY, self::binPath(), 'check', $litOut, '--no-full-scans']);
+        $this->assertSame(1, $chkL, $chkLOut);
+    }
+
+    public function testExplainAndCheckHandleLeadingUtf8Bom(): void
+    {
+        $script = $this->tmpDir().'/bom_sql.php';
+        file_put_contents($script, <<<'PHP'
+<?php
+$db = new PDO('sqlite::memory:');
+$db->exec('CREATE TABLE orders(id INTEGER PRIMARY KEY, name TEXT)');
+$db->exec("INSERT INTO orders VALUES (1,'sample')");
+echo $db->query("\xEF\xBB\xBFSELECT id FROM orders WHERE name='sample'")->fetchColumn(), "\n";
+PHP);
+
+        $bomOut = $this->tmpDir().'/bom.ztp';
+        [$rc, $stdout, $err] = self::runShell([PHP_BINARY, self::binPath(), 'run', '--summary', '-o', $bomOut, '--', PHP_BINARY, $script]);
+        $this->assertSame(0, $rc, $err);
+        $this->assertStringContainsString("1\n", $stdout);
+
+        [$chkRc, $chkOut] = self::runShell([PHP_BINARY, self::binPath(), 'check', $bomOut, '--no-full-scans']);
+        $this->assertSame(1, $chkRc, $chkOut);
+        $this->assertStringContainsString('[SCAN] full table scan on orders', $chkOut);
+
+        $noExpOut = $this->tmpDir().'/bom_noexp.ztp';
+        [$rcNoExp, , $errNoExp] = self::runShell([PHP_BINARY, self::binPath(), 'run', '--no-explain', '-o', $noExpOut, '--', PHP_BINARY, $script]);
+        $this->assertSame(0, $rcNoExp, $errNoExp);
+        [$chkNoExp, $chkNoExpOut] = self::runShell([PHP_BINARY, self::binPath(), 'check', $noExpOut, '--no-full-scans']);
+        $this->assertSame(1, $chkNoExp, $chkNoExpOut);
+        $this->assertStringContainsString('incomplete', $chkNoExpOut);
+    }
+
+    public function testDistinctConnectionsDoNotTriggerDuplicateReadAdvice(): void
+    {
+        $multiScript = $this->tmpDir().'/multi_tenants.php';
+        $multiOut = $this->tmpDir().'/multi_tenants.ztp';
+        file_put_contents($multiScript, <<<'PHP'
+<?php
+$dbs = [];
+foreach (range(1, 6) as $id) {
+    $db = new PDO('sqlite::memory:');
+    $db->exec("CREATE TABLE settings(name TEXT); INSERT INTO settings VALUES ('store$id')");
+    $dbs[] = $db;
+}
+foreach ($dbs as $db) {
+    $db->query('select name from settings limit 1')->fetchColumn();
+}
+PHP);
+        [$rc, , $err] = self::runShell([PHP_BINARY, self::binPath(), 'run', '--summary', '-o', $multiOut, '--', PHP_BINARY, $multiScript]);
+        $this->assertSame(0, $rc, $err);
+        $prof = ProfileLoader::loadFile($multiOut);
+        $this->assertSame(0, $prof->nPlusOneCount());
+        foreach ($prof->sqlGroups() as $g) {
+            $this->assertNotSame('dup', $g->severity);
+            $this->assertNotSame('n+1', $g->severity);
+            $this->assertFalse($g->identicalRaw);
+        }
+        foreach ($prof->diagnostics() as $d) {
+            $this->assertNotSame('DUP', $d->badge);
+            $this->assertNotSame('XDUP', $d->badge);
+        }
+
+        // Prepared statements with --no-explain must still keep per-connection identity.
+        $prepScript = $this->tmpDir().'/multi_tenants_prep.php';
+        $prepOut = $this->tmpDir().'/multi_tenants_prep.ztp';
+        file_put_contents($prepScript, <<<'PHP'
+<?php
+$stmts = [];
+foreach (range(1, 6) as $id) {
+    $db = new PDO('sqlite::memory:');
+    $db->exec("CREATE TABLE settings(name TEXT); INSERT INTO settings VALUES ('store$id')");
+    $stmts[] = $db->prepare('select name from settings limit 1');
+}
+foreach ($stmts as $st) {
+    $st->execute();
+    $st->fetchColumn();
+}
+PHP);
+        [$rcP, , $errP] = self::runShell([PHP_BINARY, self::binPath(), 'run', '--no-explain', '-o', $prepOut, '--', PHP_BINARY, $prepScript]);
+        $this->assertSame(0, $rcP, $errP);
+        $prepProf = ProfileLoader::loadFile($prepOut);
+        foreach ($prepProf->sqlGroups() as $g) {
+            $this->assertNotSame('dup', $g->severity);
+            $this->assertNotSame('n+1', $g->severity);
+        }
+
+        // Six identical reads on one connection must still flag duplicate-read caching advice.
+        $singleScript = $this->tmpDir().'/single_tenant.php';
+        $singleOut = $this->tmpDir().'/single_tenant.ztp';
+        file_put_contents($singleScript, <<<'PHP'
+<?php
+$db = new PDO('sqlite::memory:');
+$db->exec("CREATE TABLE settings(name TEXT); INSERT INTO settings VALUES ('store1')");
+for ($i = 0; $i < 6; ++$i) {
+    $db->query('select name from settings limit 1')->fetchColumn();
+}
+PHP);
+        [$rcS, , $errS] = self::runShell([PHP_BINARY, self::binPath(), 'run', '--summary', '-o', $singleOut, '--', PHP_BINARY, $singleScript]);
+        $this->assertSame(0, $rcS, $errS);
+        $singleProf = ProfileLoader::loadFile($singleOut);
+        $dupDiags = array_values(array_filter($singleProf->diagnostics(), static fn ($d): bool => 'DUP' === $d->badge));
+        $this->assertCount(1, $dupDiags);
+    }
+
+    public function testReusedPdoStatementExecuteReplacesBoundParamsForExplain(): void
+    {
+        $dir = $this->tmpDir().'/stmt_reuse';
+        mkdir($dir, 0700, true);
+        $script = $dir.'/jobs.php';
+        file_put_contents($script, <<<'PHP'
+<?php
+$db = new PDO('sqlite::memory:');
+$db->exec("CREATE TABLE products (sku TEXT COLLATE NOCASE);
+CREATE INDEX by_sku ON products(sku);
+INSERT INTO products VALUES ('A123'), ('A233'), ('B123')");
+$st = $db->prepare('SELECT sku FROM products WHERE sku LIKE ?');
+$st->bindValue(1, 'A%');
+for ($i = 1; $i <= 4; $i++) {
+    zendtop_start("job{$i}");
+    if ($i === 2) {
+        $st->execute(['%123']);
+    } else {
+        $st->execute();
+    }
+    $st->fetchAll(PDO::FETCH_COLUMN);
+    zendtop_stop($argv[1]."/job{$i}.ztp");
+}
+// Also verify idle execute($params) updates persisted binds for the next capture.
+$st->execute(['A%']);
+$st->fetchAll(PDO::FETCH_COLUMN);
+zendtop_start('job5');
+$st->execute();
+$st->fetchAll(PDO::FETCH_COLUMN);
+zendtop_stop($argv[1].'/job5.ztp');
+PHP);
+
+        [$rc, , $err] = self::runShell([
+            PHP_BINARY, '-d', 'extension="'.self::extPath().'"',
+            '-d', 'zendtop.worker=1', '-d', 'zendtop.explain=1',
+            '-d', 'zendtop.output_dir="'.$dir.'"',
+            $script, $dir,
+        ]);
+        $this->assertSame(0, $rc, $err);
+
+        foreach ([1 => 0, 2 => 1, 3 => 1, 4 => 1, 5 => 0] as $job => $expectedRc) {
+            [$chkRc, $chkOut] = self::runShell([PHP_BINARY, self::binPath(), 'check', "{$dir}/job{$job}.ztp", '--no-full-scans']);
+            $this->assertSame($expectedRc, $chkRc, "job{$job}: {$chkOut}");
+        }
+    }
+
+    public function testPdoSqlInitiatedTransactionMarksHttpCalls(): void
+    {
+        $port = self::allocateFreePort();
+        $srvScript = $this->tmpDir().'/tx_http_srv.php';
+        file_put_contents($srvScript, "<?php echo 'ok';\n");
+        $nullDev = self::nullDevice();
+        $proc = proc_open(
+            [PHP_BINARY, '-S', "127.0.0.1:{$port}", $srvScript],
+            [0 => ['file', $nullDev, 'r'], 1 => ['file', $nullDev, 'w'], 2 => ['file', $nullDev, 'w']],
+            $pipes,
+        );
+
+        try {
+            $this->assertTrue(self::waitForPort($port));
+            $script = $this->tmpDir().'/tx_sql_http.php';
+            $out = $this->tmpDir().'/tx_sql_http.ztp';
+            file_put_contents($script, <<<PHP
+<?php
+\$pdo = new PDO('sqlite::memory:');
+\$pdo->exec('CREATE TABLE orders (id INTEGER PRIMARY KEY)');
+zendtop_start('order');
+\$pdo->exec('BEGIN DEFERRED TRANSACTION');
+\$pdo->exec('INSERT INTO orders DEFAULT VALUES');
+file_get_contents('http://127.0.0.1:{$port}/inside');
+\$pdo->exec('COMMIT');
+file_get_contents('http://127.0.0.1:{$port}/outside');
+zendtop_stop(\$argv[1]);
+PHP);
+            [$rc, , $err] = self::runShell([
+                PHP_BINARY, '-d', 'extension="'.self::extPath().'"', '-d', 'zendtop.worker=1', $script, $out,
+            ]);
+            $this->assertSame(0, $rc, $err);
+
+            $prof = ProfileLoader::loadFile($out);
+            $this->assertCount(2, $prof->httpEvents);
+            $this->assertTrue($prof->httpEvents[0]->inPdoTx);
+            $this->assertFalse($prof->httpEvents[1]->inPdoTx);
+        } finally {
+            self::terminateProcess($proc);
+        }
+    }
 }

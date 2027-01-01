@@ -415,6 +415,44 @@ static void zt_explain_param_fill_placeholder(zt_explain_param_t *p, int64_t pdo
     }
 }
 
+static void zt_stmt_bind_replace_pdo_array(uint32_t stmt_handle, HashTable *ht) {
+    if (stmt_handle == 0 || !ht) {
+        return;
+    }
+    uint32_t n = zend_hash_num_elements(ht);
+    if (n == 0 || n > ZT_MAX_BIND_PARAMS) {
+        zt_stmt_bind_del(stmt_handle);
+        return;
+    }
+    zval *val;
+    ZEND_HASH_FOREACH_VAL(ht, val) {
+        ZVAL_DEREF(val);
+        if (Z_TYPE_P(val) > IS_STRING) {
+            /* Non-scalar / object param: clear stale scalar binds so later execute() fails closed. */
+            zt_stmt_bind_del(stmt_handle);
+            return;
+        }
+    } ZEND_HASH_FOREACH_END();
+    uint32_t count = 0;
+    zt_explain_param_t *cloned = zt_explain_clone_params_from_ht(ht, &count);
+    if (!cloned || count == 0) {
+        zt_stmt_bind_del(stmt_handle);
+        return;
+    }
+    /* PDOStatement::execute($params) binds every non-null array value as PDO::PARAM_STR. */
+    for (uint32_t i = 0; i < count; i++) {
+        cloned[i].pdo_type = (cloned[i].val_type == 0) ? 0 : 2;
+    }
+    zt_stmt_bind_entry_t *e = zt_stmt_bind_get_or_create(stmt_handle);
+    if (!e) {
+        zt_explain_params_free(cloned, count);
+        return;
+    }
+    zt_explain_params_free(e->params, e->param_count);
+    e->params = cloned;
+    e->param_count = count;
+}
+
 static void zt_stmt_bind_record_pdo(uint32_t stmt_handle, zval *key, zval *val, int64_t pdo_type, bool is_bind_param) {
     if (stmt_handle == 0 || !key) return;
     ZVAL_DEREF(key);
@@ -526,6 +564,11 @@ static void zt_explain_free_plans(void) {
     ZTG(sql_plans) = NULL;
     ZTG(sql_plan_count) = 0;
     ZTG(sql_plan_cap) = 0;
+
+    free(ZTG(explain_cache));
+    ZTG(explain_cache) = NULL;
+    ZTG(explain_cache_count) = 0;
+    ZTG(explain_cache_cap) = 0;
 }
 
 static void zt_explain_free_pending(void) {
@@ -590,7 +633,18 @@ static bool zt_explain_is_write_kw(const char *w, size_t len) {
         || zt_explain_word_eq(w, len, "PRAGMA");
 }
 
+static inline void zt_strip_utf8_bom(const char **sql, size_t *len) {
+    if (sql && *sql && len && *len >= 3
+        && (unsigned char)(*sql)[0] == 0xEF
+        && (unsigned char)(*sql)[1] == 0xBB
+        && (unsigned char)(*sql)[2] == 0xBF) {
+        *sql += 3;
+        *len -= 3;
+    }
+}
+
 static bool zt_sql_is_safe_to_explain(const char *sql, size_t len, const char *driver, size_t *out_trim_len) {
+    zt_strip_utf8_bom(&sql, &len);
     if (!sql || len < 6 || len > ZT_MAX_EXPLAIN_SQL_LEN) {
         return false;
     }
@@ -1327,7 +1381,413 @@ static uint64_t zt_explain_shape_hash(
     return h ? h : 1ULL;
 }
 
+typedef struct {
+    uint64_t exact;
+    uint64_t disc;
+    uint64_t tmpl;
+} zt_explain_key_t;
+
+static uint64_t zt_explain_hash_sql_literals(
+    uint64_t h,
+    const char *sql,
+    size_t len,
+    const char *driver,
+    bool include_strings,
+    bool include_numbers
+) {
+    bool pgsql = strcmp(driver, "pgsql") == 0;
+    bool sqlite = strcmp(driver, "sqlite") == 0;
+    bool mysql = strcmp(driver, "mysql") == 0;
+    size_t i = 0;
+
+    while (i < len) {
+        unsigned char c = (unsigned char)sql[i];
+        if ((c == '-' && i + 1 < len && sql[i + 1] == '-') || (mysql && c == '#')) {
+            i += (c == '-') ? 2 : 1;
+            while (i < len && sql[i] != '\n' && sql[i] != '\r') i++;
+            continue;
+        }
+        if (c == '/' && i + 1 < len && sql[i + 1] == '*') {
+            i += 2;
+            size_t depth = 1;
+            while (depth > 0 && i < len) {
+                if (i + 1 < len && sql[i] == '*' && sql[i + 1] == '/') {
+                    depth--;
+                    i += 2;
+                } else if (pgsql && i + 1 < len && sql[i] == '/' && sql[i + 1] == '*') {
+                    depth++;
+                    i += 2;
+                } else {
+                    i++;
+                }
+            }
+            continue;
+        }
+        if (c == '\'' || (mysql && c == '"')) {
+            char q = (char)c;
+            size_t start = i + 1;
+            i++;
+            while (i < len) {
+                if (!sqlite && sql[i] == '\\' && i + 1 < len) {
+                    i += 2;
+                    continue;
+                }
+                if (sql[i] == q) {
+                    i++;
+                    if (i < len && sql[i] == q) {
+                        i++;
+                        continue;
+                    }
+                    break;
+                }
+                i++;
+            }
+            if (include_strings) {
+                size_t raw_len = (i > start) ? (i - start - 1) : 0;
+                if (raw_len > ZT_MAX_BIND_STR_LEN) raw_len = ZT_MAX_BIND_STR_LEN;
+                uint32_t l32 = (uint32_t)raw_len;
+                h = zt_fnv1a_bytes(h, "\x11", 1);
+                h = zt_fnv1a_bytes(h, (const char *)&l32, sizeof(l32));
+                if (raw_len > 0) {
+                    h = zt_fnv1a_bytes(h, sql + start, raw_len);
+                }
+            }
+            continue;
+        }
+        if (c == '"' || c == '`' || (sqlite && c == '[')) {
+            char q = (c == '[') ? ']' : (char)c;
+            i++;
+            while (i < len) {
+                if (sql[i] == q) {
+                    i++;
+                    if (q != ']' && i < len && sql[i] == q) {
+                        i++;
+                        continue;
+                    }
+                    break;
+                }
+                i++;
+            }
+            continue;
+        }
+        if (pgsql && c == '$') {
+            size_t j = i + 1;
+            if (j < len && (sql[j] == '$' || ((unsigned char)sql[j] >= 'A' && (unsigned char)sql[j] <= 'Z')
+                || ((unsigned char)sql[j] >= 'a' && (unsigned char)sql[j] <= 'z') || sql[j] == '_')) {
+                while (j < len && sql[j] != '$' && zt_is_ident_char((unsigned char)sql[j])) j++;
+                if (j < len && sql[j] == '$') {
+                    size_t tag_len = (j - i) + 1;
+                    const char *tag = sql + i;
+                    size_t body_start = j + 1;
+                    i = body_start;
+                    while (i + tag_len <= len) {
+                        if (memcmp(sql + i, tag, tag_len) == 0) {
+                            if (include_strings) {
+                                size_t raw_len = i - body_start;
+                                if (raw_len > ZT_MAX_BIND_STR_LEN) raw_len = ZT_MAX_BIND_STR_LEN;
+                                uint32_t l32 = (uint32_t)raw_len;
+                                h = zt_fnv1a_bytes(h, "\x11", 1);
+                                h = zt_fnv1a_bytes(h, (const char *)&l32, sizeof(l32));
+                                if (raw_len > 0) {
+                                    h = zt_fnv1a_bytes(h, sql + body_start, raw_len);
+                                }
+                            }
+                            i += tag_len;
+                            break;
+                        }
+                        i++;
+                    }
+                    continue;
+                }
+            }
+            i++;
+            continue;
+        }
+        if ((c >= '0' && c <= '9')
+            && (i == 0 || (!zt_is_ident_char((unsigned char)sql[i - 1]) && sql[i - 1] != '$'))) {
+            size_t start = i;
+            if (c == '0' && i + 1 < len && (sql[i + 1] == 'x' || sql[i + 1] == 'X')) {
+                i += 2;
+                while (i < len && ((sql[i] >= '0' && sql[i] <= '9') || (sql[i] >= 'a' && sql[i] <= 'f') || (sql[i] >= 'A' && sql[i] <= 'F'))) i++;
+            } else {
+                while (i < len && sql[i] >= '0' && sql[i] <= '9') i++;
+                if (i < len && sql[i] == '.') {
+                    i++;
+                    while (i < len && sql[i] >= '0' && sql[i] <= '9') i++;
+                }
+                if (i < len && (sql[i] == 'e' || sql[i] == 'E')) {
+                    size_t epos = i + 1;
+                    if (epos < len && (sql[epos] == '+' || sql[epos] == '-')) epos++;
+                    if (epos < len && sql[epos] >= '0' && sql[epos] <= '9') {
+                        i = epos + 1;
+                        while (i < len && sql[i] >= '0' && sql[i] <= '9') i++;
+                    }
+                }
+            }
+            if (include_numbers) {
+                size_t nlen = i - start;
+                if (nlen > 64) nlen = 64;
+                uint32_t l32 = (uint32_t)nlen;
+                h = zt_fnv1a_bytes(h, "\x12", 1);
+                h = zt_fnv1a_bytes(h, (const char *)&l32, sizeof(l32));
+                h = zt_fnv1a_bytes(h, sql + start, nlen);
+            }
+            continue;
+        }
+        i++;
+    }
+    return h;
+}
+
+static uint64_t zt_explain_hash_param_values(
+    uint64_t h,
+    zval *direct_params,
+    const zt_explain_param_t *saved_params,
+    uint32_t saved_param_count,
+    bool include_discrete,
+    bool include_numeric
+) {
+    if (direct_params && Z_TYPE_P(direct_params) == IS_ARRAY) {
+        HashTable *ht = Z_ARRVAL_P(direct_params);
+        zval *val;
+        ZEND_HASH_FOREACH_VAL(ht, val) {
+            ZVAL_DEREF(val);
+            switch (Z_TYPE_P(val)) {
+                case IS_NULL:
+                    if (include_discrete) h = zt_fnv1a_bytes(h, "\x13N", 2);
+                    break;
+                case IS_TRUE:
+                    if (include_discrete) h = zt_fnv1a_bytes(h, "\x13T", 2);
+                    break;
+                case IS_FALSE:
+                    if (include_discrete) h = zt_fnv1a_bytes(h, "\x13" "F", 2);
+                    break;
+                case IS_STRING:
+                    if (include_discrete) {
+                        size_t slen = Z_STRLEN_P(val);
+                        if (slen > ZT_MAX_BIND_STR_LEN) slen = ZT_MAX_BIND_STR_LEN;
+                        uint32_t l32 = (uint32_t)slen;
+                        h = zt_fnv1a_bytes(h, "\x13S", 2);
+                        h = zt_fnv1a_bytes(h, (const char *)&l32, sizeof(l32));
+                        if (slen > 0) h = zt_fnv1a_bytes(h, Z_STRVAL_P(val), slen);
+                    }
+                    break;
+                case IS_LONG:
+                    if (include_numeric) {
+                        int64_t lv = (int64_t)Z_LVAL_P(val);
+                        h = zt_fnv1a_bytes(h, "\x14L", 2);
+                        h = zt_fnv1a_bytes(h, (const char *)&lv, sizeof(lv));
+                    }
+                    break;
+                case IS_DOUBLE:
+                    if (include_numeric) {
+                        double dv = Z_DVAL_P(val);
+                        if (dv == 0.0) dv = 0.0;
+                        h = zt_fnv1a_bytes(h, "\x14" "D", 2);
+                        h = zt_fnv1a_bytes(h, (const char *)&dv, sizeof(dv));
+                    }
+                    break;
+                default:
+                    break;
+            }
+        } ZEND_HASH_FOREACH_END();
+    } else if (saved_params && saved_param_count > 0) {
+        for (uint32_t i = 0; i < saved_param_count; i++) {
+            const zt_explain_param_t *p = &saved_params[i];
+            switch (p->val_type) {
+                case 0:
+                    if (include_discrete) h = zt_fnv1a_bytes(h, "\x13N", 2);
+                    break;
+                case 1:
+                    if (include_discrete) h = zt_fnv1a_bytes(h, p->lval ? "\x13" "T" : "\x13" "F", 2);
+                    break;
+                case 4:
+                    if (include_discrete) {
+                        size_t slen = p->sval ? p->sval_len : 0;
+                        if (slen > ZT_MAX_BIND_STR_LEN) slen = ZT_MAX_BIND_STR_LEN;
+                        uint32_t l32 = (uint32_t)slen;
+                        h = zt_fnv1a_bytes(h, "\x13S", 2);
+                        h = zt_fnv1a_bytes(h, (const char *)&l32, sizeof(l32));
+                        if (slen > 0) h = zt_fnv1a_bytes(h, p->sval, slen);
+                    }
+                    break;
+                case 2:
+                    if (include_numeric) {
+                        int64_t lv = p->lval;
+                        h = zt_fnv1a_bytes(h, "\x14L", 2);
+                        h = zt_fnv1a_bytes(h, (const char *)&lv, sizeof(lv));
+                    }
+                    break;
+                case 3:
+                    if (include_numeric) {
+                        double dv = p->dval;
+                        if (dv == 0.0) dv = 0.0;
+                        h = zt_fnv1a_bytes(h, "\x14" "D", 2);
+                        h = zt_fnv1a_bytes(h, (const char *)&dv, sizeof(dv));
+                    }
+                    break;
+                default:
+                    break;
+            }
+        }
+    }
+    return h;
+}
+
+static zt_explain_key_t zt_explain_build_key(
+    uint32_t conn_id,
+    const char *driver,
+    const char *sql,
+    size_t len,
+    uint8_t pat_flags,
+    zval *direct_params,
+    const zt_explain_param_t *saved_params,
+    uint32_t saved_param_count
+) {
+    zt_explain_key_t k;
+    k.tmpl = zt_explain_shape_hash(
+        conn_id, driver, sql, len, pat_flags,
+        direct_params, saved_params, saved_param_count
+    );
+    uint64_t dh = zt_explain_hash_sql_literals(k.tmpl, sql, len, driver, true, false);
+    dh = zt_explain_hash_param_values(dh, direct_params, saved_params, saved_param_count, true, false);
+    k.disc = dh ? dh : 1ULL;
+    uint64_t eh = zt_explain_hash_sql_literals(k.disc, sql, len, driver, false, true);
+    eh = zt_explain_hash_param_values(eh, direct_params, saved_params, saved_param_count, false, true);
+    k.exact = eh ? eh : 1ULL;
+    return k;
+}
+
+static int32_t zt_explain_cache_find_exact(uint64_t exact_hash) {
+    for (uint32_t i = 0; i < ZTG(explain_cache_count); i++) {
+        if (ZTG(explain_cache)[i].exact_hash == exact_hash) {
+            return ZTG(explain_cache)[i].plan_id;
+        }
+    }
+    return -1;
+}
+
+static void zt_explain_cache_put(const zt_explain_key_t *key, int32_t plan_id) {
+    if (!key || plan_id < 0) return;
+    for (uint32_t i = 0; i < ZTG(explain_cache_count); i++) {
+        if (ZTG(explain_cache)[i].exact_hash == key->exact) {
+            ZTG(explain_cache)[i].plan_id = plan_id;
+            return;
+        }
+    }
+    if (ZTG(explain_cache_count) >= ZT_MAX_EXPLAIN_CACHE) return;
+    if (ZTG(explain_cache_count) >= ZTG(explain_cache_cap)) {
+        uint32_t ncap = ZTG(explain_cache_cap) ? ZTG(explain_cache_cap) * 2 : 16;
+        if (ncap > ZT_MAX_EXPLAIN_CACHE) ncap = ZT_MAX_EXPLAIN_CACHE;
+        zt_explain_cache_t *next = (zt_explain_cache_t *)realloc(ZTG(explain_cache), ncap * sizeof(zt_explain_cache_t));
+        if (!next) return;
+        ZTG(explain_cache) = next;
+        ZTG(explain_cache_cap) = ncap;
+    }
+    zt_explain_cache_t *c = &ZTG(explain_cache)[ZTG(explain_cache_count)++];
+    c->exact_hash = key->exact;
+    c->disc_hash = key->disc;
+    c->template_hash = key->tmpl;
+    c->plan_id = plan_id;
+}
+
+/* Decide whether to run a new EXPLAIN probe for `key` (catching partial-index / value-skew
+ * plan changes) or reuse an already-captured/pending plan once per-template probe caps are hit. */
+static bool zt_explain_should_probe(
+    const zt_explain_key_t *key,
+    int32_t *out_fallback_plan_id,
+    uint64_t *out_fallback_hash
+) {
+    *out_fallback_plan_id = -1;
+    *out_fallback_hash = 0;
+
+    uint32_t num_for_disc = 0;
+    int32_t disc_plan = -1;
+    uint64_t disc_pending_hash = 0;
+    int32_t tmpl_plan = -1;
+    uint64_t tmpl_pending_hash = 0;
+    uint64_t seen_discs[ZT_MAX_DISC_PER_TEMPLATE];
+    uint32_t seen_disc_count = 0;
+    bool disc_seen = false;
+
+    for (uint32_t i = 0; i < ZTG(explain_cache_count); i++) {
+        const zt_explain_cache_t *c = &ZTG(explain_cache)[i];
+        if (c->template_hash != key->tmpl) continue;
+        if (tmpl_plan < 0 && c->plan_id >= 0) tmpl_plan = c->plan_id;
+        if (c->disc_hash == key->disc) {
+            disc_seen = true;
+            num_for_disc++;
+            if (disc_plan < 0 && c->plan_id >= 0) disc_plan = c->plan_id;
+        }
+        bool dup = false;
+        for (uint32_t j = 0; j < seen_disc_count; j++) {
+            if (seen_discs[j] == c->disc_hash) { dup = true; break; }
+        }
+        if (!dup && seen_disc_count < ZT_MAX_DISC_PER_TEMPLATE) {
+            seen_discs[seen_disc_count++] = c->disc_hash;
+        }
+    }
+    for (uint32_t i = 0; i < ZTG(pending_explain_count); i++) {
+        const zt_pending_explain_t *pe = &ZTG(pending_explains)[i];
+        if (pe->done || pe->template_hash != key->tmpl) continue;
+        if (tmpl_pending_hash == 0) tmpl_pending_hash = pe->shape_hash;
+        if (pe->disc_hash == key->disc) {
+            disc_seen = true;
+            num_for_disc++;
+            if (disc_pending_hash == 0) disc_pending_hash = pe->shape_hash;
+        }
+        bool dup = false;
+        for (uint32_t j = 0; j < seen_disc_count; j++) {
+            if (seen_discs[j] == pe->disc_hash) { dup = true; break; }
+        }
+        if (!dup && seen_disc_count < ZT_MAX_DISC_PER_TEMPLATE) {
+            seen_discs[seen_disc_count++] = pe->disc_hash;
+        }
+    }
+
+    if (num_for_disc >= ZT_MAX_NUM_PER_DISC) {
+        *out_fallback_plan_id = disc_plan >= 0 ? disc_plan : tmpl_plan;
+        *out_fallback_hash = disc_pending_hash ? disc_pending_hash : tmpl_pending_hash;
+        return false;
+    }
+    if (!disc_seen && seen_disc_count >= ZT_MAX_DISC_PER_TEMPLATE) {
+        *out_fallback_plan_id = tmpl_plan;
+        *out_fallback_hash = tmpl_pending_hash;
+        return false;
+    }
+    return true;
+}
+
+static bool zt_explain_plan_equals(
+    const zt_sql_plan_t *p,
+    const char *driver,
+    const char *json,
+    size_t json_len,
+    const zt_sql_plan_step_t *steps,
+    uint32_t step_count
+) {
+    if (strcmp(p->driver, driver) != 0) return false;
+    if (p->json_len != json_len || p->step_count != step_count) return false;
+    if (json_len > 0 && (!p->json || !json || memcmp(p->json, json, json_len) != 0)) return false;
+    for (uint32_t i = 0; i < step_count; i++) {
+        if (p->steps[i].id != steps[i].id
+            || p->steps[i].parent != steps[i].parent
+            || p->steps[i].detail_len != steps[i].detail_len) {
+            return false;
+        }
+        if (steps[i].detail_len > 0
+            && memcmp(p->steps[i].detail, steps[i].detail, steps[i].detail_len) != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static int32_t zt_explain_find_plan(uint64_t shape_hash) {
+    int32_t cached = zt_explain_cache_find_exact(shape_hash);
+    if (cached >= 0) {
+        return cached;
+    }
     for (uint32_t i = 0; i < ZTG(sql_plan_count); i++) {
         if (ZTG(sql_plans)[i].shape_hash == shape_hash) {
             return (int32_t)i;
@@ -1338,7 +1798,7 @@ static int32_t zt_explain_find_plan(uint64_t shape_hash) {
 
 static bool zt_explain_is_pending(uint64_t shape_hash) {
     for (uint32_t i = 0; i < ZTG(pending_explain_count); i++) {
-        if (ZTG(pending_explains)[i].shape_hash == shape_hash) {
+        if (!ZTG(pending_explains)[i].done && ZTG(pending_explains)[i].shape_hash == shape_hash) {
             return true;
         }
     }
@@ -1346,21 +1806,34 @@ static bool zt_explain_is_pending(uint64_t shape_hash) {
 }
 
 static int32_t zt_explain_store_plan(
-    uint64_t shape_hash,
+    const zt_explain_key_t *key,
     const char *driver,
     char *sanitized_json,
     size_t json_len,
     zt_sql_plan_step_t *steps,
     uint32_t step_count
 ) {
-    int32_t existing = zt_explain_find_plan(shape_hash);
-    if (existing >= 0) {
+    int32_t idx = -1;
+    for (uint32_t i = 0; i < ZTG(sql_plan_count); i++) {
+        if (ZTG(sql_plans)[i].template_hash == key->tmpl
+            && zt_explain_plan_equals(&ZTG(sql_plans)[i], driver, sanitized_json, json_len, steps, step_count)) {
+            idx = (int32_t)i;
+            break;
+        }
+    }
+    if (idx >= 0) {
         free(sanitized_json);
         if (steps) {
             for (uint32_t i = 0; i < step_count; i++) free(steps[i].detail);
             free(steps);
         }
-        return existing;
+        zt_explain_cache_put(key, idx);
+        for (uint32_t i = 0; i < ZTG(sql_count); i++) {
+            if (ZTG(sql_events)[i].plan_id < 0 && ZTG(sql_events)[i].plan_hash == key->exact) {
+                ZTG(sql_events)[i].plan_id = idx;
+            }
+        }
+        return idx;
     }
     if (ZTG(sql_plan_count) >= ZT_MAX_SQL_PLANS) {
         free(sanitized_json);
@@ -1385,18 +1858,21 @@ static int32_t zt_explain_store_plan(
         ZTG(sql_plans) = next;
         ZTG(sql_plan_cap) = ncap;
     }
-    int32_t idx = (int32_t)ZTG(sql_plan_count);
+    idx = (int32_t)ZTG(sql_plan_count);
     zt_sql_plan_t *p = &ZTG(sql_plans)[ZTG(sql_plan_count)++];
-    p->shape_hash = shape_hash;
+    p->shape_hash = key->exact;
+    p->template_hash = key->tmpl;
     p->driver = driver;
     p->json = sanitized_json;
     p->json_len = json_len;
     p->steps = steps;
     p->step_count = step_count;
 
-    /* Link any already-recorded SQL events sharing this shape hash (e.g. deferred tx queries). */
+    zt_explain_cache_put(key, idx);
+
+    /* Link any already-recorded SQL events sharing this exact hash (e.g. deferred tx queries). */
     for (uint32_t i = 0; i < ZTG(sql_count); i++) {
-        if (ZTG(sql_events)[i].plan_id < 0 && ZTG(sql_events)[i].plan_hash == shape_hash) {
+        if (ZTG(sql_events)[i].plan_id < 0 && ZTG(sql_events)[i].plan_hash == key->exact) {
             ZTG(sql_events)[i].plan_id = idx;
         }
     }
@@ -1451,7 +1927,7 @@ static const char *zt_explain_pdo_driver_fallback(zend_object *pdo_obj) {
     return drv;
 }
 
-static int32_t zt_explain_read_pdo_stmt(zend_object *stmt_obj, uint64_t shape_hash, const char *driver) {
+static int32_t zt_explain_read_pdo_stmt(zend_object *stmt_obj, const zt_explain_key_t *key, const char *driver) {
     zend_function *close_fn = zt_explain_find_method(stmt_obj, "PDOStatement", ZEND_STRL("closecursor"));
     int32_t plan_id = -1;
 
@@ -1483,7 +1959,7 @@ static int32_t zt_explain_read_pdo_stmt(zend_object *stmt_obj, uint64_t shape_ha
                         if (steps[sc].detail) sc++;
                     } ZEND_HASH_FOREACH_END();
                     if (sc > 0) {
-                        plan_id = zt_explain_store_plan(shape_hash, "sqlite", NULL, 0, steps, sc);
+                        plan_id = zt_explain_store_plan(key, "sqlite", NULL, 0, steps, sc);
                     } else {
                         free(steps);
                     }
@@ -1505,7 +1981,7 @@ static int32_t zt_explain_read_pdo_stmt(zend_object *stmt_obj, uint64_t shape_ha
                     size_t slen = 0;
                     char *san = zt_sanitize_explain_json(Z_STRVAL_P(c0), Z_STRLEN_P(c0), driver, &slen);
                     if (san) {
-                        plan_id = zt_explain_store_plan(shape_hash, driver, san, slen, NULL, 0);
+                        plan_id = zt_explain_store_plan(key, driver, san, slen, NULL, 0);
                     }
                 }
             }
@@ -1527,7 +2003,7 @@ static int32_t zt_explain_read_pdo_stmt(zend_object *stmt_obj, uint64_t shape_ha
 static int32_t zt_explain_exec_pdo(
     zend_object *pdo_obj,
     const char *driver,
-    uint64_t shape_hash,
+    const zt_explain_key_t *key,
     const char *sql,
     size_t sql_len,
     bool is_prepared,
@@ -1564,7 +2040,7 @@ static int32_t zt_explain_exec_pdo(
         if (query_fn) {
             zend_call_known_function(query_fn, pdo_obj, pdo_obj->ce, &stmt_zv, 1, &sql_zv, NULL);
             if (EG(exception) == NULL && Z_TYPE(stmt_zv) == IS_OBJECT) {
-                plan_id = zt_explain_read_pdo_stmt(Z_OBJ(stmt_zv), shape_hash, driver);
+                plan_id = zt_explain_read_pdo_stmt(Z_OBJ(stmt_zv), key, driver);
             }
             if (EG(exception)) zend_clear_exception();
         }
@@ -1621,7 +2097,7 @@ static int32_t zt_explain_exec_pdo(
                     zval_ptr_dtor(&erv);
                 }
                 if (ok) {
-                    plan_id = zt_explain_read_pdo_stmt(st_obj, shape_hash, driver);
+                    plan_id = zt_explain_read_pdo_stmt(st_obj, key, driver);
                 }
             }
             if (EG(exception)) zend_clear_exception();
@@ -1644,7 +2120,7 @@ static int32_t zt_explain_exec_pdo(
                     free(gsql);
                     zend_call_known_function(query_fn, pdo_obj, pdo_obj->ce, &grv, 1, &gzv, NULL);
                     if (EG(exception) == NULL && Z_TYPE(grv) == IS_OBJECT) {
-                        plan_id = zt_explain_read_pdo_stmt(Z_OBJ(grv), shape_hash, "pgsql");
+                        plan_id = zt_explain_read_pdo_stmt(Z_OBJ(grv), key, "pgsql");
                     }
                     if (EG(exception)) zend_clear_exception();
                     zval_ptr_dtor(&gzv);
@@ -1659,7 +2135,7 @@ static int32_t zt_explain_exec_pdo(
     return plan_id;
 }
 
-static int32_t zt_explain_read_sqlite3_result(zend_object *res_obj, uint64_t shape_hash) {
+static int32_t zt_explain_read_sqlite3_result(zend_object *res_obj, const zt_explain_key_t *key) {
     zend_function *fetch_fn = zt_explain_find_method(res_obj, "SQLite3Result", ZEND_STRL("fetcharray"));
     zend_function *fin_fn = zt_explain_find_method(res_obj, "SQLite3Result", ZEND_STRL("finalize"));
     int32_t plan_id = -1;
@@ -1691,7 +2167,7 @@ static int32_t zt_explain_read_sqlite3_result(zend_object *res_obj, uint64_t sha
                 if (!valid) break;
             }
             if (sc > 0) {
-                plan_id = zt_explain_store_plan(shape_hash, "sqlite", NULL, 0, steps, sc);
+                plan_id = zt_explain_store_plan(key, "sqlite", NULL, 0, steps, sc);
             } else {
                 free(steps);
             }
@@ -1710,7 +2186,7 @@ static int32_t zt_explain_read_sqlite3_result(zend_object *res_obj, uint64_t sha
 
 static int32_t zt_explain_exec_sqlite3(
     zend_object *db_obj,
-    uint64_t shape_hash,
+    const zt_explain_key_t *key,
     const char *sql,
     size_t sql_len,
     bool is_prepared
@@ -1735,7 +2211,7 @@ static int32_t zt_explain_exec_sqlite3(
             ZVAL_UNDEF(&res_zv);
             zend_call_known_function(query_fn, db_obj, db_obj->ce, &res_zv, 1, &sql_zv, NULL);
             if (EG(exception) == NULL && Z_TYPE(res_zv) == IS_OBJECT) {
-                plan_id = zt_explain_read_sqlite3_result(Z_OBJ(res_zv), shape_hash);
+                plan_id = zt_explain_read_sqlite3_result(Z_OBJ(res_zv), key);
             }
             if (EG(exception)) zend_clear_exception();
             zval_ptr_dtor(&res_zv);
@@ -1755,7 +2231,7 @@ static int32_t zt_explain_exec_sqlite3(
                     ZVAL_UNDEF(&res_zv);
                     zend_call_known_function(exec_fn, st_obj, st_obj->ce, &res_zv, 0, NULL, NULL);
                     if (EG(exception) == NULL && Z_TYPE(res_zv) == IS_OBJECT) {
-                        plan_id = zt_explain_read_sqlite3_result(Z_OBJ(res_zv), shape_hash);
+                        plan_id = zt_explain_read_sqlite3_result(Z_OBJ(res_zv), key);
                     }
                     if (EG(exception)) zend_clear_exception();
                     zval_ptr_dtor(&res_zv);
@@ -1777,7 +2253,7 @@ static int32_t zt_explain_exec_sqlite3(
     return plan_id;
 }
 
-static int32_t zt_explain_read_mysqli_result(zend_object *res_obj, uint64_t shape_hash) {
+static int32_t zt_explain_read_mysqli_result(zend_object *res_obj, const zt_explain_key_t *key) {
     zend_function *fetch_fn = zt_explain_find_method(res_obj, "mysqli_result", ZEND_STRL("fetch_row"));
     zend_function *free_fn = zt_explain_find_method(res_obj, "mysqli_result", ZEND_STRL("free"));
     int32_t plan_id = -1;
@@ -1792,7 +2268,7 @@ static int32_t zt_explain_read_mysqli_result(zend_object *res_obj, uint64_t shap
                 size_t slen = 0;
                 char *san = zt_sanitize_explain_json(Z_STRVAL_P(c0), Z_STRLEN_P(c0), "mysql", &slen);
                 if (san) {
-                    plan_id = zt_explain_store_plan(shape_hash, "mysql", san, slen, NULL, 0);
+                    plan_id = zt_explain_store_plan(key, "mysql", san, slen, NULL, 0);
                 }
             }
         }
@@ -1812,7 +2288,7 @@ static int32_t zt_explain_read_mysqli_result(zend_object *res_obj, uint64_t shap
 
 static int32_t zt_explain_exec_mysqli(
     zend_object *conn_obj,
-    uint64_t shape_hash,
+    const zt_explain_key_t *key,
     const char *sql,
     size_t sql_len,
     zval *direct_params,
@@ -1855,7 +2331,7 @@ static int32_t zt_explain_exec_mysqli(
             }
             zend_call_known_function(exec_q, conn_obj, conn_obj->ce, &res_zv, 2, args, NULL);
             if (EG(exception) == NULL && Z_TYPE(res_zv) == IS_OBJECT) {
-                plan_id = zt_explain_read_mysqli_result(Z_OBJ(res_zv), shape_hash);
+                plan_id = zt_explain_read_mysqli_result(Z_OBJ(res_zv), key);
             }
             if (EG(exception)) zend_clear_exception();
             if (own_arr) zval_ptr_dtor(&args[1]);
@@ -1865,7 +2341,7 @@ static int32_t zt_explain_exec_mysqli(
         if (query_fn) {
             zend_call_known_function(query_fn, conn_obj, conn_obj->ce, &res_zv, 1, &sql_zv, NULL);
             if (EG(exception) == NULL && Z_TYPE(res_zv) == IS_OBJECT) {
-                plan_id = zt_explain_read_mysqli_result(Z_OBJ(res_zv), shape_hash);
+                plan_id = zt_explain_read_mysqli_result(Z_OBJ(res_zv), key);
             }
             if (EG(exception)) zend_clear_exception();
         }
@@ -1902,7 +2378,7 @@ static bool zt_explain_pgsql_is_idle(zend_object *conn_obj) {
     return idle;
 }
 
-static int32_t zt_explain_read_pgsql_result(zval *res_zv, uint64_t shape_hash) {
+static int32_t zt_explain_read_pgsql_result(zval *res_zv, const zt_explain_key_t *key) {
     zend_function *fetch_fn = zt_explain_find_func(ZEND_STRL("pg_fetch_result"));
     zend_function *free_fn = zt_explain_find_func(ZEND_STRL("pg_free_result"));
     int32_t plan_id = -1;
@@ -1918,7 +2394,7 @@ static int32_t zt_explain_read_pgsql_result(zval *res_zv, uint64_t shape_hash) {
             size_t slen = 0;
             char *san = zt_sanitize_explain_json(Z_STRVAL(rv), Z_STRLEN(rv), "pgsql", &slen);
             if (san) {
-                plan_id = zt_explain_store_plan(shape_hash, "pgsql", san, slen, NULL, 0);
+                plan_id = zt_explain_store_plan(key, "pgsql", san, slen, NULL, 0);
             }
         }
         if (EG(exception)) zend_clear_exception();
@@ -1937,7 +2413,7 @@ static int32_t zt_explain_read_pgsql_result(zval *res_zv, uint64_t shape_hash) {
 
 static int32_t zt_explain_exec_pgsql(
     zend_object *conn_obj,
-    uint64_t shape_hash,
+    const zt_explain_key_t *key,
     const char *sql,
     size_t sql_len,
     zval *direct_params,
@@ -1982,7 +2458,7 @@ static int32_t zt_explain_exec_pgsql(
             }
             zend_call_known_function(qp_fn, NULL, NULL, &res_zv, 3, args, NULL);
             if (EG(exception) == NULL && Z_TYPE(res_zv) == IS_OBJECT) {
-                plan_id = zt_explain_read_pgsql_result(&res_zv, shape_hash);
+                plan_id = zt_explain_read_pgsql_result(&res_zv, key);
             }
             if (EG(exception)) zend_clear_exception();
             if (own_arr) zval_ptr_dtor(&args[2]);
@@ -1995,7 +2471,7 @@ static int32_t zt_explain_exec_pgsql(
             ZVAL_COPY_VALUE(&args[1], &sql_zv);
             zend_call_known_function(q_fn, NULL, NULL, &res_zv, 2, args, NULL);
             if (EG(exception) == NULL && Z_TYPE(res_zv) == IS_OBJECT) {
-                plan_id = zt_explain_read_pgsql_result(&res_zv, shape_hash);
+                plan_id = zt_explain_read_pgsql_result(&res_zv, key);
             }
             if (EG(exception)) zend_clear_exception();
         }
@@ -2022,7 +2498,7 @@ static int32_t zt_explain_exec_pgsql(
                 free(gsql);
                 zend_call_known_function(q_fn, NULL, NULL, &grv, 2, args, NULL);
                 if (EG(exception) == NULL && Z_TYPE(grv) == IS_OBJECT) {
-                    plan_id = zt_explain_read_pgsql_result(&grv, shape_hash);
+                    plan_id = zt_explain_read_pgsql_result(&grv, key);
                 }
                 if (EG(exception)) zend_clear_exception();
                 zval_ptr_dtor(&args[1]);
@@ -2036,7 +2512,7 @@ static int32_t zt_explain_exec_pgsql(
 /* ---- Deferred Explain Queue & Drain ---- */
 
 static void zt_explain_enqueue(
-    uint64_t shape_hash,
+    const zt_explain_key_t *key,
     zend_object *conn_obj,
     uint32_t conn_handle,
     uint32_t conn_id,
@@ -2049,8 +2525,8 @@ static void zt_explain_enqueue(
     const zt_explain_param_t *saved_params,
     uint32_t saved_param_count
 ) {
-    if (!conn_obj || conn_handle == 0 || conn_id == 0 || ZTG(sql_plan_count) >= ZT_MAX_SQL_PLANS) return;
-    if (zt_explain_find_plan(shape_hash) >= 0 || zt_explain_is_pending(shape_hash)) return;
+    if (!key || !conn_obj || conn_handle == 0 || conn_id == 0 || ZTG(sql_plan_count) >= ZT_MAX_SQL_PLANS) return;
+    if (zt_explain_find_plan(key->exact) >= 0 || zt_explain_is_pending(key->exact)) return;
     if (ZTG(pending_explain_count) >= ZT_MAX_PENDING_EXPLAINS) return;
 
     if (ZTG(pending_explain_count) >= ZTG(pending_explain_cap)) {
@@ -2067,7 +2543,9 @@ static void zt_explain_enqueue(
 
     zt_pending_explain_t *pe = &ZTG(pending_explains)[ZTG(pending_explain_count)++];
     memset(pe, 0, sizeof(*pe));
-    pe->shape_hash = shape_hash;
+    pe->shape_hash = key->exact;
+    pe->disc_hash = key->disc;
+    pe->template_hash = key->tmpl;
     pe->conn_obj = conn_obj;
     pe->conn_handle = conn_handle;
     pe->conn_id = conn_id;
@@ -2125,6 +2603,7 @@ static void zt_explain_drain_conn(zend_object *filter_conn) {
             pe->done = true;
             continue;
         }
+        zt_explain_key_t pkey = { pe->shape_hash, pe->disc_hash, pe->template_hash };
         if (pe->conn_kind == ZT_CONN_PDO) {
             /* Never drain MySQL PDO mid-request (e.g. on commit/rollback) so SHOW WARNINGS stays untouched. */
             if (filter_conn && strcmp(pe->driver, "mysql") == 0) {
@@ -2137,7 +2616,7 @@ static void zt_explain_drain_conn(zend_object *filter_conn) {
                 continue;
             }
             zt_explain_exec_pdo(
-                pe->conn_obj, pe->driver, pe->shape_hash, pe->sql, pe->sql_len,
+                pe->conn_obj, pe->driver, &pkey, pe->sql, pe->sql_len,
                 pe->is_prepared, NULL, pe->params, pe->param_count
             );
             pe->done = true;
@@ -2146,7 +2625,7 @@ static void zt_explain_drain_conn(zend_object *filter_conn) {
                 continue;
             }
             zt_explain_exec_mysqli(
-                pe->conn_obj, pe->shape_hash, pe->sql, pe->sql_len,
+                pe->conn_obj, &pkey, pe->sql, pe->sql_len,
                 NULL, pe->params, pe->param_count
             );
             pe->done = true;
@@ -2155,7 +2634,7 @@ static void zt_explain_drain_conn(zend_object *filter_conn) {
                 continue;
             }
             zt_explain_exec_pgsql(
-                pe->conn_obj, pe->shape_hash, pe->sql, pe->sql_len,
+                pe->conn_obj, &pkey, pe->sql, pe->sql_len,
                 NULL, pe->params, pe->param_count
             );
             pe->done = true;
@@ -2226,6 +2705,8 @@ static void zt_explain_maybe_capture(
                     ZVAL_DEREF(p);
                     if (Z_TYPE_P(p) == IS_ARRAY) {
                         direct_params = p;
+                        /* PDOStatement::execute($params) replaces persistent bound params for subsequent execute() calls. */
+                        zt_stmt_bind_replace_pdo_array(stmt_obj->handle, Z_ARRVAL_P(p));
                     }
                 }
                 if (!direct_params) {
@@ -2361,6 +2842,7 @@ static void zt_explain_maybe_capture(
         must_defer = true;
     }
 
+    zt_strip_utf8_bom(&sql_str, &sql_len);
     size_t trim_len = 0;
     if (!zt_sql_is_safe_to_explain(sql_str, sql_len, eff_driver, &trim_len)) {
         return;
@@ -2393,13 +2875,13 @@ static void zt_explain_maybe_capture(
         }
     }
 
-    uint64_t shape_hash = zt_explain_shape_hash(
+    zt_explain_key_t key = zt_explain_build_key(
         conn_id, eff_driver, sql_str, trim_len, pat_flags,
         direct_params, saved_params, saved_param_count
     );
-    ev->plan_hash = shape_hash;
+    ev->plan_hash = key.exact;
 
-    int32_t existing = zt_explain_find_plan(shape_hash);
+    int32_t existing = zt_explain_find_plan(key.exact);
     if (existing >= 0) {
         ev->plan_id = existing;
         return;
@@ -2407,13 +2889,24 @@ static void zt_explain_maybe_capture(
     if (ZTG(sql_plan_count) >= ZT_MAX_SQL_PLANS) {
         return;
     }
-    if (zt_explain_is_pending(shape_hash)) {
+    if (zt_explain_is_pending(key.exact)) {
+        return;
+    }
+
+    int32_t fallback_plan_id = -1;
+    uint64_t fallback_hash = 0;
+    if (!zt_explain_should_probe(&key, &fallback_plan_id, &fallback_hash)) {
+        if (fallback_plan_id >= 0) {
+            ev->plan_id = fallback_plan_id;
+        } else if (fallback_hash != 0) {
+            ev->plan_hash = fallback_hash;
+        }
         return;
     }
 
     if (must_defer) {
         zt_explain_enqueue(
-            shape_hash, conn_obj, conn_handle, conn_id, conn_kind, eff_driver,
+            &key, conn_obj, conn_handle, conn_id, conn_kind, eff_driver,
             sql_str, trim_len, is_prepared, direct_params, saved_params, saved_param_count
         );
         return;
@@ -2428,40 +2921,40 @@ static void zt_explain_maybe_capture(
         bool unbuf = !in_tx && strcmp(eff_driver, "mysql") == 0 && !zt_explain_pdo_mysql_is_buffered(conn_obj);
         if (in_tx || unbuf) {
             zt_explain_enqueue(
-                shape_hash, conn_obj, conn_handle, conn_id, conn_kind, eff_driver,
+                &key, conn_obj, conn_handle, conn_id, conn_kind, eff_driver,
                 sql_str, trim_len, is_prepared, direct_params, saved_params, saved_param_count
             );
         } else {
             plan_id = zt_explain_exec_pdo(
-                conn_obj, eff_driver, shape_hash, sql_str, trim_len,
+                conn_obj, eff_driver, &key, sql_str, trim_len,
                 is_prepared, direct_params, saved_params, saved_param_count
             );
         }
     } else if (conn_kind == ZT_CONN_SQLITE3) {
-        plan_id = zt_explain_exec_sqlite3(conn_obj, shape_hash, sql_str, trim_len, is_prepared);
+        plan_id = zt_explain_exec_sqlite3(conn_obj, &key, sql_str, trim_len, is_prepared);
     } else if (conn_kind == ZT_CONN_MYSQLI) {
         bool in_tx = ZTG(mysqli_tx_conns)
             && zend_hash_index_exists(ZTG(mysqli_tx_conns), zend_object_to_weakref_key(conn_obj));
         if (in_tx) {
             zt_explain_enqueue(
-                shape_hash, conn_obj, conn_handle, conn_id, conn_kind, "mysql",
+                &key, conn_obj, conn_handle, conn_id, conn_kind, "mysql",
                 sql_str, trim_len, is_prepared, direct_params, saved_params, saved_param_count
             );
         } else {
             plan_id = zt_explain_exec_mysqli(
-                conn_obj, shape_hash, sql_str, trim_len,
+                conn_obj, &key, sql_str, trim_len,
                 direct_params, saved_params, saved_param_count
             );
         }
     } else if (conn_kind == ZT_CONN_PGSQL) {
         if (!zt_explain_pgsql_is_idle(conn_obj)) {
             zt_explain_enqueue(
-                shape_hash, conn_obj, conn_handle, conn_id, conn_kind, "pgsql",
+                &key, conn_obj, conn_handle, conn_id, conn_kind, "pgsql",
                 sql_str, trim_len, is_prepared, direct_params, saved_params, saved_param_count
             );
         } else {
             plan_id = zt_explain_exec_pgsql(
-                conn_obj, shape_hash, sql_str, trim_len,
+                conn_obj, &key, sql_str, trim_len,
                 direct_params, saved_params, saved_param_count
             );
         }
@@ -2519,6 +3012,9 @@ static void zendtop_explain_meta_end(zend_execute_data *ex, zval *retval) {
                 zt_stmt_bind_del(Z_OBJ_HANDLE_P(retval));
             }
         }
+        return;
+    }
+    if (!ZTG(explain_enabled)) {
         return;
     }
     if (scope && strcasecmp(ZSTR_VAL(scope->name), "PDOStatement") == 0) {

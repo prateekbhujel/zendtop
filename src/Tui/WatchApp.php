@@ -250,30 +250,34 @@ final class WatchApp
         }
 
         $selectedPath = ($this->visibleProfiles()[$this->cursor] ?? null)?->sourcePath;
-        $existingIdx = [];
-        foreach ($this->profiles as $idx => $item) {
-            $existingIdx[$item->sourcePath] = $idx;
+        $byPath = [];
+        foreach ($this->profiles as $item) {
+            $byPath[$item->sourcePath] = $item;
         }
 
-        // Apply oldest-of-batch first so prepending newest-first assigns monotonic #seq cleanly.
-        $newEntries = [];
+        // Apply oldest-of-batch first so monotonic #seq advances in capture order.
         foreach (array_reverse($loaded) as $entry) {
-            if (isset($existingIdx[$entry->sourcePath])) {
-                // File was replaced in place: refresh row without mutating any already-pinned baseline.
-                $this->profiles[$existingIdx[$entry->sourcePath]] = $entry;
-                $this->seqByPath[$entry->sourcePath] = ++$this->nextSeq;
-            } else {
-                $this->seqByPath[$entry->sourcePath] = ++$this->nextSeq;
-                $newEntries[] = $entry;
+            // File may be new or replaced in place; keep any pinned baseline snapshot untouched.
+            $byPath[$entry->sourcePath] = $entry;
+            $this->seqByPath[$entry->sourcePath] = ++$this->nextSeq;
+        }
+
+        // Rebuild in the current newest-first window order so an in-place replaced file
+        // moves to its new position instead of staying at the tail and getting evicted first.
+        $reordered = [];
+        foreach ($ordered as $file) {
+            $path = $file['path'];
+            if (isset($byPath[$path])) {
+                $reordered[] = $byPath[$path];
+                unset($byPath[$path]);
             }
         }
-        if ([] !== $newEntries) {
-            array_unshift($this->profiles, ...array_reverse($newEntries));
+        foreach ($byPath as $remaining) {
+            $reordered[] = $remaining;
         }
-
-        if (\count($this->profiles) > self::MAX_ENTRIES) {
-            $this->profiles = \array_slice($this->profiles, 0, self::MAX_ENTRIES);
-        }
+        $this->profiles = \count($reordered) > self::MAX_ENTRIES
+            ? \array_slice($reordered, 0, self::MAX_ENTRIES)
+            : $reordered;
 
         // Drop sequence numbers for rotated/evicted paths so memory stays bounded.
         if ([] !== $this->seqByPath) {
@@ -433,7 +437,7 @@ final class WatchApp
                 $seen[$p->app] = true;
             }
         }
-        $apps = array_keys($seen);
+        $apps = array_map(static fn (int|string $k): string => (string) $k, array_keys($seen));
         sort($apps, \SORT_STRING);
 
         return $apps;
