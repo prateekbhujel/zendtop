@@ -2,6 +2,30 @@
 
 All notable changes to `zendtop` are documented in this file.
 
+## [0.4.4] - 2027-01-01
+
+Adds non-interactive local HTTP route profiling (`zendtop request`), file-scoped `zendtop check` filtering (`--only-under` / `--exclude-file`), opt-in Redis Streams consumer group profiling (`--redis-streams`), and fixes 19 bugs across SQL `EXPLAIN`, Redis batches, `scale`, `diff --json`, worker leak detection, `max_files` rotation, TUI `watch`, and the local Web UI.
+
+### CLI, HTTP route profiling, and Redis Streams
+
+- Added `zendtop request` to profile one local HTTP route non-interactively (starting an ephemeral `php -S`, forwarding method, headers, cookies, and body, saving one `.ztp` profile, and cleaning up automatically) and added `--only-under` / `--exclude-file` filters to `zendtop check`. ([#89](https://github.com/prateekbhujel/zendtop/pull/89))
+- Added opt-in Redis Streams consumer group profiling via `--redis-streams` (`zendtop.redis_streams=1`) covering `XREADGROUP`, `XPENDING`, and `XACK` with blocking timeout (`[WAIT]`) vs error (`[FAIL]`) separation and zero key or payload capture. ([#90](https://github.com/prateekbhujel/zendtop/pull/90))
+- Tightened `.gitattributes` archive exports, refreshed CLI help, docs, favicons, and `CaptureStore` previous-second verification. ([#91](https://github.com/prateekbhujel/zendtop/pull/91))
+
+### SQL EXPLAIN, Redis, and C extension fixes
+
+- Probed distinct parameter and literal plan discriminants per query template with per-template plan deduplication so partial-index scans are caught regardless of execution order, and replaced persisted `PDOStatement` bind snapshots on `execute(array)` calls (active and idle) to match PDO semantics. ([#81](https://github.com/prateekbhujel/zendtop/issues/81), [#101](https://github.com/prateekbhujel/zendtop/issues/101))
+- Stripped leading UTF-8 BOMs from SQL strings across `EXPLAIN`, transaction tracking, query normalization, and diagnostics; emitted per-connection IDs on SQL events so distinct tenant connections do not collapse into duplicate-read or N+1 advice; and tracked SQL-initiated PDO transactions (`BEGIN DEFERRED TRANSACTION`, `COMMIT`, `ROLLBACK`) for HTTP and Redis TX warnings. ([#85](https://github.com/prateekbhujel/zendtop/issues/85), [#92](https://github.com/prateekbhujel/zendtop/issues/92), [#102](https://github.com/prateekbhujel/zendtop/issues/102))
+- Kept outer `phpredis` pipelines alive across nested `multi()`/`exec()` blocks with full outer latency attribution, detected failed commands inside `pipeline()`/`multi()` replies without false positives on cache misses, observed `Redis::keys()` / `Redis::getKeys()` as `KEYS`, and switched capture filenames to microsecond timestamps with `mtime`-based `max_files` pruning that keeps the newly written profile. ([#82](https://github.com/prateekbhujel/zendtop/issues/82), [#96](https://github.com/prateekbhujel/zendtop/issues/96), [#98](https://github.com/prateekbhujel/zendtop/issues/98), [#99](https://github.com/prateekbhujel/zendtop/issues/99))
+
+### Scale, diff, leaks, watch, and Web UI fixes
+
+- Checked HTTP and Redis hotspots under `scale --no-quadratic`, tightened rate-growth thresholds so close sample sizes (such as `10,15,20`) classify exact `O(N^2)` accurately, included `before.dropped`, `after.dropped`, and `partial_capture` in `diff --json`, and routed the `--html` write notice to `STDERR` when `--json` is set. ([#83](https://github.com/prateekbhujel/zendtop/issues/83), [#84](https://github.com/prateekbhujel/zendtop/issues/84), [#87](https://github.com/prateekbhujel/zendtop/issues/87), [#93](https://github.com/prateekbhujel/zendtop/issues/93))
+- Used settled post-GC heap floors and monotonic suffix detection in `WorkerLeakAnalyzer` so an early transient payload spike does not hide a sustained worker leak. ([#100](https://github.com/prateekbhujel/zendtop/issues/100))
+- Fixed `WatchApp` numeric app filter cycling and refreshed-file ordering so updated files are not evicted at the 200-entry cap; resolved relative watch directories against caller cwd in `WebUiProcess`, surfaced `[XDUP]` badges in Web UI Recent Requests and report I/O warnings, and guarded the `p` keyboard shortcut off baseline and compare views. ([#86](https://github.com/prateekbhujel/zendtop/issues/86), [#88](https://github.com/prateekbhujel/zendtop/issues/88), [#94](https://github.com/prateekbhujel/zendtop/issues/94), [#95](https://github.com/prateekbhujel/zendtop/issues/95), [#97](https://github.com/prateekbhujel/zendtop/issues/97))
+
+[Full diff](https://github.com/prateekbhujel/zendtop/compare/v0.4.3...v0.4.4)
+
 ## [0.4.3] - 2026-12-30
 
 Adds agent-friendly CLI views and structured JSON output, separates execution time from PHP file compilation, detects cross-callsite duplicate SQL reads (`[XDUP]`), unifies the docs, Web UI, HTML reports, terminal TUI, and logos around the new crimson ink design, and fixes runtime, TTY, watch, and SQL `EXPLAIN` bugs across Linux, macOS, and Windows.
