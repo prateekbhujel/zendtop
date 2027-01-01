@@ -23,7 +23,7 @@
 </p>
 
 <p align="center">
-  <img src="demo/zendtop-demo.gif" alt="zendtop v0.4.3 catching a Laravel 13 correlated subquery with automatic SQL EXPLAIN, local Web UI, flamegraph, diff, and CI gate" width="840">
+  <img src="demo/zendtop-demo.gif" alt="zendtop v0.4.4 catching a Laravel 13 correlated subquery with automatic SQL EXPLAIN, local Web UI, flamegraph, diff, and CI gate" width="840">
 </p>
 
 `zendtop` records PHP function calls, 1ms line-level hotspots, SQL queries with automatic read-only `EXPLAIN` plans (SQLite, MySQL, PostgreSQL), native `phpredis` operations, outgoing HTTP requests, and long-lived worker memory retention. Inspect profiles in the interactive terminal UI or local browser UI, or fail CI on regressions.

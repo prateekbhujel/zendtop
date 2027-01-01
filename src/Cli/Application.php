@@ -24,7 +24,7 @@ use ZendTop\Web\WebUiProcess;
 
 class Application
 {
-    public const VERSION = '0.4.3';
+    public const VERSION = '0.4.4';
 
     // An explicit CLI capture should also work with a worker's php.ini.
     public const CAPTURE_SETTINGS = ['zendtop.worker=0', 'zendtop.sample_rate=1', 'zendtop.min_wall_ms=0'];
