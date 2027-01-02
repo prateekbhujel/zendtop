@@ -1066,4 +1066,117 @@ PHP);
             self::terminateProcess($proc);
         }
     }
+
+    public function testFailedPdoExecuteWithArrayStillUpdatesPersistedExplainParams(): void
+    {
+        $dir = $this->tmpDir().'/stmt_lock_retry';
+        mkdir($dir, 0700, true);
+        $script = $dir.'/retry.php';
+        file_put_contents($script, <<<'PHP'
+<?php
+$f = $argv[1].'/retry.sqlite';
+$db = new PDO("sqlite:$f");
+$db->setAttribute(PDO::ATTR_TIMEOUT, 0);
+$writer = new PDO("sqlite:$f");
+$db->exec("CREATE TABLE products(sku TEXT COLLATE NOCASE);
+CREATE INDEX by_sku ON products(sku);
+INSERT INTO products VALUES ('A123'), ('A233'), ('B123')");
+$st = $db->prepare('SELECT sku FROM products WHERE sku LIKE ?');
+for ($i = 1; $i <= 4; $i++) {
+    if ($i === 2) {
+        $writer->exec('BEGIN EXCLUSIVE');
+    }
+    zendtop_start("job{$i}");
+    try {
+        if ($i === 1) {
+            $st->execute(['A%']);
+        } elseif ($i === 3) {
+            $st->execute();
+        } else {
+            $st->execute(['%123']);
+        }
+        $st->fetchAll(PDO::FETCH_COLUMN);
+    } catch (PDOException) {
+    }
+    zendtop_stop($argv[1]."/j{$i}.ztp");
+    if ($i === 2) {
+        $writer->exec('ROLLBACK');
+    }
+}
+// Also verify idle failed execute(['A%']) updates persisted params for subsequent execute().
+$writer->exec('BEGIN EXCLUSIVE');
+try {
+    $st->execute(['A%']);
+} catch (PDOException) {
+}
+$writer->exec('ROLLBACK');
+zendtop_start('job5');
+$st->execute();
+$st->fetchAll(PDO::FETCH_COLUMN);
+zendtop_stop($argv[1].'/j5.ztp');
+PHP);
+
+        [$rc, , $err] = self::runShell([
+            PHP_BINARY, '-d', 'extension="'.self::extPath().'"',
+            '-d', 'zendtop.worker=1', '-d', 'zendtop.explain=1',
+            '-d', 'zendtop.output_dir="'.$dir.'"',
+            $script, $dir,
+        ]);
+        $this->assertSame(0, $rc, $err);
+
+        foreach ([1 => 0, 3 => 1, 4 => 1, 5 => 0] as $job => $expectedRc) {
+            [$chkRc, $chkOut] = self::runShell([PHP_BINARY, self::binPath(), 'check', "{$dir}/j{$job}.ztp", '--no-full-scans']);
+            $this->assertSame($expectedRc, $chkRc, "j{$job}: {$chkOut}");
+        }
+    }
+
+    public function testSqliteSavepointAndReleaseTrackPdoTransactionsAndExplainDeferral(): void
+    {
+        $port = self::allocateFreePort();
+        $srvScript = $this->tmpDir().'/sp_http_srv.php';
+        file_put_contents($srvScript, "<?php echo 'ok';\n");
+        $nullDev = self::nullDevice();
+        $proc = proc_open(
+            [PHP_BINARY, '-S', "127.0.0.1:{$port}", $srvScript],
+            [0 => ['file', $nullDev, 'r'], 1 => ['file', $nullDev, 'w'], 2 => ['file', $nullDev, 'w']],
+            $pipes,
+        );
+
+        try {
+            $this->assertTrue(self::waitForPort($port));
+            $script = $this->tmpDir().'/sp_tx.php';
+            $out = $this->tmpDir().'/sp_tx.ztp';
+            file_put_contents($script, <<<PHP
+<?php
+\$pdo = new PDO('sqlite::memory:');
+\$pdo->exec('CREATE TABLE orders (id INTEGER PRIMARY KEY, sku TEXT)');
+\$pdo->exec('SAVEPOINT ship');
+\$pdo->exec("INSERT INTO orders VALUES (1, 'A')");
+\$pdo->exec('SAVEPOINT inner_sp');
+\$pdo->exec('RELEASE inner_sp');
+// Outer savepoint is still open.
+file_get_contents('http://127.0.0.1:{$port}/inside');
+\$pdo->query('SELECT * FROM orders WHERE sku = "A"')->fetchAll();
+\$pdo->exec('RELEASE ship');
+// Outer savepoint is now committed and closed.
+file_get_contents('http://127.0.0.1:{$port}/outside');
+PHP);
+            [$rc, , $err] = self::runShell([
+                PHP_BINARY, '-d', 'extension="'.self::extPath().'"', '-d', 'zendtop.explain=1', '-d', 'zendtop.output="'.$out.'"', $script,
+            ]);
+            $this->assertSame(0, $rc, $err);
+
+            $prof = ProfileLoader::loadFile($out);
+            $this->assertCount(2, $prof->httpEvents);
+            $this->assertTrue($prof->httpEvents[0]->inPdoTx);
+            $this->assertFalse($prof->httpEvents[1]->inPdoTx);
+
+            // Deferred EXPLAIN inside SAVEPOINT drained cleanly upon outermost RELEASE.
+            [$chkRc, $chkOut] = self::runShell([PHP_BINARY, self::binPath(), 'check', $out, '--no-full-scans']);
+            $this->assertSame(1, $chkRc, $chkOut);
+            $this->assertStringContainsString('[SCAN] full table scan on orders', $chkOut);
+        } finally {
+            self::terminateProcess($proc);
+        }
+    }
 }

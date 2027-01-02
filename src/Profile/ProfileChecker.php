@@ -151,7 +151,7 @@ final class ProfileChecker
             }
             if ($compare) {
                 $baseGroups = self::loopsFromGroups($sql ? $filteredSqlGroups['baseline'] : $filteredHttpGroups['baseline'], $sql);
-                $new = self::newLoops($groups, $baseGroups);
+                $new = self::newLoops($groups, $baseGroups, $target, $baseline);
                 $checks[] = self::loopCheck($name.' delta', \count($new), $partial || self::incomplete($baseline, $sql), true);
                 if (empty($rules[$absolute])) {
                     $groups = $new;
@@ -764,6 +764,15 @@ final class ProfileChecker
             if ([] === $fileCandidates) {
                 return false;
             }
+            $fileInCwd = false;
+            foreach ($fileCandidates as $cand) {
+                foreach ($cwdCandidates as $cw) {
+                    if ($startsWith($cand, $cw.'/')) {
+                        $fileInCwd = true;
+                        break 2;
+                    }
+                }
+            }
             $matchedDir = false;
             foreach ($onlyUnder as $rawDir) {
                 $dir = rtrim(self::normalizePath(trim($rawDir)), '/');
@@ -807,7 +816,9 @@ final class ProfileChecker
                             }
                         }
                     }
-                    continue;
+                    if ($fileInCwd) {
+                        continue;
+                    }
                 }
 
                 $allowsVendor = str_contains(strtolower($rel), 'vendor');
@@ -963,17 +974,20 @@ final class ProfileChecker
      * @param array<int, SqlGroup|HttpGroup> $baseline
      * @return array<int, SqlGroup|HttpGroup>
      */
-    private static function newLoops(array $target, array $baseline): array
+    private static function newLoops(array $target, array $baseline, Profile $targetProfile, Profile $baselineProfile): array
     {
+        $targetRoot = self::inferProfileRoot($targetProfile);
+        $baselineRoot = self::inferProfileRoot($baselineProfile);
+
         // Match exact lines first. Each remaining baseline site can explain one line move.
         $lines = $remaining = [];
         foreach ($baseline as $group) {
-            $key = self::origin($group);
+            $key = self::origin($group, $baselineRoot);
             $lines[$key][$group->line] = ($lines[$key][$group->line] ?? 0) + 1;
             $remaining[$key] = ($remaining[$key] ?? 0) + 1;
         }
         foreach ($target as $i => $group) {
-            $key = self::origin($group);
+            $key = self::origin($group, $targetRoot);
             if (($lines[$key][$group->line] ?? 0) > 0) {
                 --$lines[$key][$group->line];
                 --$remaining[$key];
@@ -981,7 +995,7 @@ final class ProfileChecker
             }
         }
         foreach ($target as $i => $group) {
-            $key = self::origin($group);
+            $key = self::origin($group, $targetRoot);
             if (($remaining[$key] ?? 0) > 0) {
                 --$remaining[$key];
                 unset($target[$i]);
@@ -991,14 +1005,145 @@ final class ProfileChecker
         return $target;
     }
 
-    private static function origin(SqlGroup|HttpGroup $group): string
+    private static function origin(SqlGroup|HttpGroup $group, ?string $profileRoot = null): string
     {
         $pattern = $group instanceof SqlGroup ? $group->driver."\0".$group->normalizedSql : $group->normalizedUrl;
         $caller = $group->displayCaller();
         // PHP 8.4+ embeds the declaration line in a closure name.
         $caller = preg_replace('/:\d+(?=\})/', '', $caller) ?? $caller;
-        $file = basename(str_replace('\\', '/', $group->file));
+        $file = self::originFile($group->file, $profileRoot);
 
         return $pattern."\0".$caller."\0".$file;
+    }
+
+    private static function inferProfileRoot(Profile $profile): ?string
+    {
+        $entry = null;
+        if ('' !== $profile->script) {
+            $norm = self::normalizePath($profile->script);
+            if (self::isAbsolutePath($norm)) {
+                $entry = $norm;
+            }
+        }
+        if (null === $entry) {
+            foreach ($profile->funcs as $fn) {
+                if ('' !== $fn->file && ('{main}' === $fn->name || str_starts_with($fn->name, '{main:'))) {
+                    $norm = self::normalizePath($fn->file);
+                    if (self::isAbsolutePath($norm)) {
+                        $entry = $norm;
+                        break;
+                    }
+                }
+            }
+        }
+        if (null === $entry) {
+            return null;
+        }
+
+        $root = self::parentDir($entry);
+        if (null === $root) {
+            return null;
+        }
+
+        if (\in_array(strtolower(basename($root)), ['public', 'web', 'www', 'htdocs', 'bin', 'scripts'], true)) {
+            $parent = self::parentDir($root);
+            if (null !== $parent && self::profileHasFilesUnderParent($profile, $parent, $root)) {
+                $root = $parent;
+            }
+        }
+
+        return $root;
+    }
+
+    private static function parentDir(string $normPath): ?string
+    {
+        $trimmed = rtrim($normPath, '/');
+        $pos = strrpos($trimmed, '/');
+        if (false === $pos || 0 === $pos) {
+            return null;
+        }
+        $parent = substr($trimmed, 0, $pos);
+        if ('' === $parent || 1 === preg_match('/^[A-Za-z]:$/', $parent)) {
+            return null;
+        }
+
+        return $parent;
+    }
+
+    private static function profileHasFilesUnderParent(Profile $profile, string $parent, string $childDir): bool
+    {
+        $parentPrefix = $parent.'/';
+        $childPrefix = $childDir.'/';
+        $ci = 1 === preg_match('/^[A-Za-z]:\//', $parentPrefix);
+        $starts = static fn (string $path, string $prefix): bool => $ci
+            ? str_starts_with(strtolower($path), strtolower($prefix))
+            : str_starts_with($path, $prefix);
+
+        foreach ($profile->sqlEvents as $ev) {
+            $p = self::normalizePath($ev->file);
+            if ('' !== $p && $starts($p, $parentPrefix) && !$starts($p, $childPrefix)) {
+                return true;
+            }
+        }
+        foreach ($profile->httpEvents as $ev) {
+            $p = self::normalizePath($ev->file);
+            if ('' !== $p && $starts($p, $parentPrefix) && !$starts($p, $childPrefix)) {
+                return true;
+            }
+        }
+        foreach ($profile->funcs as $fn) {
+            $p = self::normalizePath($fn->file);
+            if ('' !== $p && $starts($p, $parentPrefix) && !$starts($p, $childPrefix)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static function originFile(string $rawFile, ?string $profileRoot): string
+    {
+        $norm = self::normalizePath(trim($rawFile));
+        if ('' === $norm) {
+            return '';
+        }
+        if (!self::isAbsolutePath($norm)) {
+            return ltrim(preg_replace('#^(?:\./)+#', '', $norm) ?? $norm, '/');
+        }
+        if (null !== $profileRoot) {
+            $prefix = rtrim($profileRoot, '/').'/';
+            $ci = 1 === preg_match('/^[A-Za-z]:\//', $prefix);
+            if ($ci ? str_starts_with(strtolower($norm), strtolower($prefix)) : str_starts_with($norm, $prefix)) {
+                return substr($norm, \strlen($prefix));
+            }
+        }
+
+        $segments = array_values(array_filter(explode('/', $norm), static fn (string $s): bool => '' !== $s));
+        if ([] !== $segments && 1 === preg_match('/^[A-Za-z]:$/', $segments[0])) {
+            array_shift($segments);
+        }
+        $count = \count($segments);
+        if ($count <= 2) {
+            return implode('/', $segments);
+        }
+
+        static $anchors = [
+            'packages' => true,
+            'modules' => true,
+            'bundles' => true,
+            'app' => true,
+            'src' => true,
+            'lib' => true,
+            'tests' => true,
+            'public' => true,
+            'vendor' => true,
+        ];
+        for ($i = 0; $i < $count - 1; $i++) {
+            if (isset($anchors[strtolower($segments[$i])])) {
+                return implode('/', \array_slice($segments, $i));
+            }
+        }
+
+        return implode('/', \array_slice($segments, -2));
     }
 }

@@ -2705,8 +2705,6 @@ static void zt_explain_maybe_capture(
                     ZVAL_DEREF(p);
                     if (Z_TYPE_P(p) == IS_ARRAY) {
                         direct_params = p;
-                        /* PDOStatement::execute($params) replaces persistent bound params for subsequent execute() calls. */
-                        zt_stmt_bind_replace_pdo_array(stmt_obj->handle, Z_ARRVAL_P(p));
                     }
                 }
                 if (!direct_params) {

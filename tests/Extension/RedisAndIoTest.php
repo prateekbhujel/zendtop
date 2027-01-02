@@ -990,4 +990,255 @@ PHP);
             self::terminateProcess($proc);
         }
     }
+
+    public function testRedisLargePipelinesDirectFailuresQueueCommandsStringTimeoutAndAbortedWatchMulti(): void
+    {
+        if (!\extension_loaded('redis')) {
+            $this->markTestSkipped('phpredis extension not installed');
+        }
+
+        $mockServer = $this->tmpDir().'/mock_redis_v045.php';
+        $port = self::allocateFreePort();
+        file_put_contents($mockServer, <<<PHP
+<?php
+\$srv = stream_socket_server("tcp://127.0.0.1:{$port}", \$errno, \$errstr);
+if (!\$srv) exit(1);
+\$readResp = static function (\$conn): ?array {
+    \$line = fgets(\$conn);
+    if (false === \$line) return null;
+    \$line = rtrim(\$line, "\\r\\n");
+    if ('' === \$line || '*' !== \$line[0]) return null;
+    \$n = (int) substr(\$line, 1);
+    \$args = [];
+    for (\$i = 0; \$i < \$n; \$i++) {
+        \$lenLine = fgets(\$conn);
+        if (false === \$lenLine) return null;
+        \$len = (int) substr(\$lenLine, 1);
+        \$data = '';
+        while (strlen(\$data) < \$len + 2) {
+            \$chunk = fread(\$conn, (\$len + 2) - strlen(\$data));
+            if (false === \$chunk || '' === \$chunk) return null;
+            \$data .= \$chunk;
+        }
+        \$args[] = substr(\$data, 0, \$len);
+    }
+    return \$args;
+};
+\$bulk = static fn (string \$s): string => '\$'.strlen(\$s)."\\r\\n".\$s."\\r\\n";
+\$store = [];
+\$inMulti = false;
+\$abortNextMulti = false;
+\$queue = [];
+\$execOne = static function (array \$cmd) use (&\$store, &\$abortNextMulti, \$bulk): string {
+    \$op = strtoupper(\$cmd[0] ?? '');
+    if ('SET' === \$op) {
+        \$store[\$cmd[1] ?? ''] = \$cmd[2] ?? '';
+        return "+OK\\r\\n";
+    }
+    if ('GET' === \$op) {
+        \$k = \$cmd[1] ?? '';
+        return array_key_exists(\$k, \$store) ? \$bulk(\$store[\$k]) : "\$-1\\r\\n";
+    }
+    if ('INCR' === \$op) {
+        \$k = \$cmd[1] ?? '';
+        \$v = \$store[\$k] ?? '0';
+        if (!preg_match('/^-?\\d+\$/', \$v)) {
+            return "-ERR value is not an integer or out of range\\r\\n";
+        }
+        \$n = (int) \$v + 1;
+        \$store[\$k] = (string) \$n;
+        return ":\$n\\r\\n";
+    }
+    if ('INCRBY' === \$op) {
+        \$k = \$cmd[1] ?? '';
+        \$n = (int) (\$store[\$k] ?? 0) + (int) (\$cmd[2] ?? 0);
+        \$store[\$k] = (string) \$n;
+        return ":\$n\\r\\n";
+    }
+    if ('ZPOPMIN' === \$op) {
+        return "*2\\r\\n".\$bulk('order').\$bulk('1');
+    }
+    if ('BZPOPMIN' === \$op) {
+        usleep(25_000);
+        return "*0\\r\\n";
+    }
+    if ('BLMOVE' === \$op) {
+        usleep(25_000);
+        return "\$-1\\r\\n";
+    }
+    if ('BLPOP' === \$op) {
+        usleep(25_000);
+        return "*-1\\r\\n";
+    }
+    if ('XREADGROUP' === \$op) {
+        usleep(15_000);
+        return "*-1\\r\\n";
+    }
+    if ('WATCH' === \$op) {
+        \$abortNextMulti = ('conflict' === (\$cmd[1] ?? ''));
+        return "+OK\\r\\n";
+    }
+    return "+OK\\r\\n";
+};
+while (\$conn = @stream_socket_accept(\$srv, 4)) {
+    while (null !== (\$cmd = \$readResp(\$conn))) {
+        \$op = strtoupper(\$cmd[0] ?? '');
+        if ('MULTI' === \$op) {
+            \$inMulti = true;
+            \$queue = [];
+            fwrite(\$conn, "+OK\\r\\n");
+        } elseif ('EXEC' === \$op) {
+            \$inMulti = false;
+            if (\$abortNextMulti) {
+                \$abortNextMulti = false;
+                \$queue = [];
+                fwrite(\$conn, "*-1\\r\\n");
+            } else {
+                \$out = '*'.count(\$queue)."\\r\\n";
+                foreach (\$queue as \$q) {
+                    \$out .= \$execOne(\$q);
+                }
+                \$queue = [];
+                fwrite(\$conn, \$out);
+            }
+        } elseif (\$inMulti) {
+            \$queue[] = \$cmd;
+            fwrite(\$conn, "+QUEUED\\r\\n");
+        } else {
+            fwrite(\$conn, \$execOne(\$cmd));
+        }
+    }
+    fclose(\$conn);
+}
+PHP);
+
+        $nullDev = self::nullDevice();
+        $proc = proc_open([PHP_BINARY, $mockServer], [0 => ['file', $nullDev, 'r'], 1 => ['file', $nullDev, 'w'], 2 => ['file', $nullDev, 'w']], $pipes);
+
+        try {
+            $this->assertTrue(self::waitForPort($port));
+            $client = $this->tmpDir().'/redis_v045_client.php';
+            $out = $this->tmpDir().'/redis_v045_client.ztp';
+            file_put_contents($client, <<<PHP
+<?php
+\$pdo = new PDO('sqlite::memory:');
+\$pdo->exec('CREATE TABLE orders (id INTEGER PRIMARY KEY)');
+\$r = new Redis();
+\$r->connect('127.0.0.1', {$port}, 2.0);
+\$r->set('hello_key', 'hello');
+
+// #110: two direct failing INCR calls must both be failed; subsequent GET miss stays ok.
+\$r->incr('hello_key');
+\$r->incr('hello_key');
+\$r->get('missing_key');
+
+// #107: pipelines exceeding 64 commands ending with failing INCR (with unchanged stale error) must be failed.
+foreach ([65, 100] as \$n) {
+    \$r->pipeline();
+    for (\$j = 1; \$j < \$n; \$j++) {
+        \$r->get('hello_key');
+    }
+    \$r->incr('hello_key');
+    \$r->exec();
+}
+
+// #114: zPopMin at the start of a pipeline must keep slot alignment intact for both good and bad batches.
+\$r->pipeline();
+\$r->zPopMin('queue');
+\$r->get('missing_key');
+\$r->incr('good_counter');
+\$r->exec();
+
+\$r->pipeline();
+\$r->zPopMin('queue');
+\$r->incr('hello_key');
+\$r->exec();
+
+// #115: bzPopMin, blMove, blPop are all captured without false failures on timeout.
+\$r->bzPopMin(['q'], 1);
+\$r->blMove('q', 'q-res', 'LEFT', 'RIGHT', 1);
+\$r->blPop(['q'], 1);
+
+// #109: numeric string block timeout from env marks XREADGROUP as timedOut (WAIT).
+\$r->xReadGroup('g', 'c', ['stream' => '>'], 1, '25');
+
+// #117: WATCH conflict inside pipeline()->multi() returning [[]] marks failed; clean [[5]] stays ok.
+\$r->watch('conflict');
+\$r->pipeline();
+\$r->multi()->incrBy('conflict', 5);
+\$res = \$r->exec();
+if (\$res === \$r) {
+    \$r->exec();
+}
+
+\$r->watch('clean');
+\$r->pipeline();
+\$r->multi()->incrBy('clean', 5);
+\$res = \$r->exec();
+if (\$res === \$r) {
+    \$r->exec();
+}
+
+// #116: SQLite SAVEPOINT marks Redis calls with tx_driver=pdo until outermost RELEASE.
+\$pdo->exec('SAVEPOINT ship');
+\$pdo->exec('INSERT INTO orders DEFAULT VALUES');
+\$r->get('inside_sp');
+\$pdo->exec('RELEASE ship');
+\$r->get('outside_sp');
+PHP);
+
+            [$rc, $stdout, $err] = self::runShell([
+                PHP_BINARY, '-d', 'extension="'.self::extPath().'"',
+                '-d', 'zendtop.redis_streams=1',
+                '-d', 'zendtop.output="'.$out.'"',
+                $client,
+            ]);
+            $this->assertSame(0, $rc, $err."\n".$stdout);
+
+            $prof = ProfileLoader::loadFile($out);
+
+            // #110: first 2 direct INCR failed, following GET miss not failed.
+            $directIncrs = array_values(array_filter($prof->redisEvents, static fn ($e): bool => 'direct' === $e->mode && 'INCR' === $e->cmd));
+            $this->assertCount(2, $directIncrs);
+            $this->assertTrue($directIncrs[0]->failed);
+            $this->assertTrue($directIncrs[1]->failed);
+
+            $directGets = array_values(array_filter($prof->redisEvents, static fn ($e): bool => 'direct' === $e->mode && 'GET' === $e->cmd));
+            $this->assertCount(3, $directGets);
+            $this->assertFalse($directGets[0]->failed);
+
+            // #116: SAVEPOINT tx_driver tracking.
+            $this->assertSame('pdo', $directGets[1]->txDriver);
+            $this->assertSame('', $directGets[2]->txDriver);
+
+            // #107, #114, #117: 6 pipelines in order.
+            $pipes = array_values(array_filter($prof->redisEvents, static fn ($e): bool => 'PIPELINE' === $e->cmd));
+            $this->assertCount(6, $pipes);
+            $this->assertSame(65, $pipes[0]->cmds);
+            $this->assertTrue($pipes[0]->failed);
+            $this->assertSame(100, $pipes[1]->cmds);
+            $this->assertTrue($pipes[1]->failed);
+            $this->assertSame(3, $pipes[2]->cmds);
+            $this->assertFalse($pipes[2]->failed);
+            $this->assertSame(2, $pipes[3]->cmds);
+            $this->assertTrue($pipes[3]->failed);
+            $this->assertTrue($pipes[4]->failed);
+            $this->assertFalse($pipes[5]->failed);
+
+            // #115: queue commands captured without false failure.
+            foreach (['BZPOPMIN', 'BLMOVE', 'BLPOP'] as $qCmd) {
+                $matched = array_values(array_filter($prof->redisEvents, static fn ($e): bool => $qCmd === $e->cmd));
+                $this->assertCount(1, $matched, "Missing {$qCmd}");
+                $this->assertFalse($matched[0]->failed, "{$qCmd} falsely flagged failed");
+            }
+
+            // #109: XREADGROUP with string block timeout marked timedOut.
+            $xrg = array_values(array_filter($prof->redisEvents, static fn ($e): bool => 'XREADGROUP' === $e->cmd));
+            $this->assertCount(1, $xrg);
+            $this->assertTrue($xrg[0]->timedOut);
+            $this->assertFalse($xrg[0]->failed);
+        } finally {
+            self::terminateProcess($proc);
+        }
+    }
 }

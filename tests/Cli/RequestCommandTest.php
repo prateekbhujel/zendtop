@@ -164,4 +164,75 @@ PHP);
         ]);
         $this->assertSame(2, $missingCode);
     }
+
+    public function testRequestFailsWhenSlowRouteExceedsTimeout(): void
+    {
+        $slow = $this->tmpDir().'/slow_route.php';
+        file_put_contents($slow, '<?php usleep(900000); echo "ok";');
+
+        [$code, $stdout, $stderr] = self::runShell([
+            PHP_BINARY, self::binPath(), 'request',
+            '--timeout=0.2',
+            '--json',
+            '/orders',
+            $slow,
+        ]);
+
+        $this->assertSame(1, $code, $stdout."\n".$stderr);
+        $this->assertStringContainsString('timed out', $stderr);
+    }
+
+    public function testRequestAndServerStopLeaveNoOrphanedWorkers(): void
+    {
+        $doc = $this->tmpDir().'/workers-app';
+        mkdir($doc.'/public', 0777, true);
+        file_put_contents($doc.'/public/index.php', '<?php echo "ok";');
+        $port = self::allocateFreePort();
+
+        [$rc1, $out1, $err1] = self::runShell(
+            [PHP_BINARY, self::binPath(), 'request', '--port='.$port, '--json', '/workers'],
+            ['PHP_CLI_SERVER_WORKERS' => '2'],
+            $doc,
+        );
+        $this->assertSame(0, $rc1, $err1."\n".$out1);
+
+        // Immediately reusing the same port proves no worker was left listening.
+        [$rc2, $out2, $err2] = self::runShell(
+            [PHP_BINARY, self::binPath(), 'request', '--port='.$port, '--json', '/workers'],
+            ['PHP_CLI_SERVER_WORKERS' => '2'],
+            $doc,
+        );
+        $this->assertSame(0, $rc2, $err2."\n".$out2);
+
+        if ('Windows' !== \PHP_OS_FAMILY) {
+            $srvPort = self::allocateFreePort();
+            $nullDev = self::nullDevice();
+            $env = array_merge(getenv(), ['PHP_CLI_SERVER_WORKERS' => '2']);
+            $proc = proc_open(
+                [PHP_BINARY, '-S', "127.0.0.1:{$srvPort}", '-t', $doc.'/public'],
+                [0 => ['file', $nullDev, 'r'], 1 => ['file', $nullDev, 'w'], 2 => ['file', $nullDev, 'w']],
+                $pipes,
+                $doc,
+                $env,
+            );
+            $this->assertTrue(\is_resource($proc));
+            $this->assertTrue(self::waitForPort($srvPort));
+
+            \ZendTop\Cli\Application::stopServerProcess($proc);
+
+            // Re-binding the exact same port proves forked PHP_CLI_SERVER_WORKERS children were stopped too.
+            $bound = false;
+            $deadline = microtime(true) + 2.0;
+            while (microtime(true) < $deadline) {
+                $probe = @stream_socket_server("tcp://127.0.0.1:{$srvPort}", $errno, $errstr);
+                if (\is_resource($probe)) {
+                    fclose($probe);
+                    $bound = true;
+                    break;
+                }
+                usleep(25_000);
+            }
+            $this->assertTrue($bound, "Port {$srvPort} remained bound after Application::stopServerProcess().");
+        }
+    }
 }

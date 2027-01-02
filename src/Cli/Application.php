@@ -971,21 +971,7 @@ class Application
                 $webUi->stop();
             }
             if (\is_resource($proc)) {
-                $st = proc_get_status($proc);
-                $pid = (int) ($st['pid'] ?? 0);
-                @proc_terminate($proc);
-                if ('Windows' === \PHP_OS_FAMILY && $pid > 0) {
-                    @exec('taskkill /F /T /PID '.$pid.' >NUL 2>&1');
-                } elseif ($pid > 0) {
-                    $killDeadline = microtime(true) + 1.0;
-                    while (microtime(true) < $killDeadline && proc_get_status($proc)['running']) {
-                        usleep(20_000);
-                    }
-                    if (proc_get_status($proc)['running']) {
-                        @proc_terminate($proc, 9);
-                    }
-                }
-                @proc_close($proc);
+                self::stopServerProcess($proc);
             }
             foreach (scandir($watchDir) ?: [] as $entry) {
                 if ('.' === $entry || '..' === $entry) {
@@ -995,6 +981,160 @@ class Application
             }
             @rmdir($watchDir);
         }
+    }
+
+    /**
+     * Stops a proc_open server process and any child worker processes it forked.
+     *
+     * @param resource $proc
+     */
+    public static function stopServerProcess($proc): void
+    {
+        $st = proc_get_status($proc);
+        $pid = (int) ($st['pid'] ?? 0);
+        if ('Windows' === \PHP_OS_FAMILY) {
+            @proc_terminate($proc);
+            if ($pid > 0) {
+                @exec('taskkill /F /T /PID '.$pid.' >NUL 2>&1');
+            }
+            @proc_close($proc);
+
+            return;
+        }
+
+        // Snapshot descendants before terminating the parent so forked workers reparented to PID 1 are still cleaned up.
+        $descendants = $pid > 0 ? self::findDescendantPids($pid) : [];
+        @proc_terminate($proc);
+        self::signalPids($descendants, 15);
+
+        if ($pid > 0) {
+            $killDeadline = microtime(true) + 1.0;
+            while (microtime(true) < $killDeadline && (proc_get_status($proc)['running'] || self::anyPidAlive($descendants))) {
+                usleep(20_000);
+            }
+            if (proc_get_status($proc)['running']) {
+                $descendants = array_values(array_unique(array_merge($descendants, self::findDescendantPids($pid))));
+                @proc_terminate($proc, 9);
+            }
+            self::signalPids($descendants, 9);
+        }
+        @proc_close($proc);
+    }
+
+    /**
+     * @return list<int>
+     */
+    private static function findDescendantPids(int $rootPid): array
+    {
+        if ($rootPid <= 0) {
+            return [];
+        }
+
+        /** @var array<int, list<int>> $childrenByParent */
+        $childrenByParent = [];
+        if (is_dir('/proc')) {
+            foreach (@scandir('/proc') ?: [] as $entry) {
+                if (!ctype_digit($entry)) {
+                    continue;
+                }
+                $childPid = (int) $entry;
+                $status = @file_get_contents("/proc/{$entry}/status");
+                if (!\is_string($status)) {
+                    continue;
+                }
+                if (1 === preg_match('/^PPid:\s*(\d+)/m', $status, $m)) {
+                    $childrenByParent[(int) $m[1]][] = $childPid;
+                }
+            }
+        } else {
+            $lines = [];
+            @exec('ps -ax -o pid=,ppid= 2>/dev/null', $lines);
+            foreach ($lines as $line) {
+                if (1 === preg_match('/^\s*(\d+)\s+(\d+)\s*$/', $line, $m)) {
+                    $childrenByParent[(int) $m[2]][] = (int) $m[1];
+                }
+            }
+        }
+
+        $found = [];
+        $seen = [$rootPid => true];
+        $queue = [$rootPid];
+        while ([] !== $queue) {
+            $parent = array_shift($queue);
+            foreach ($childrenByParent[$parent] ?? [] as $child) {
+                if (isset($seen[$child]) || $child <= 0) {
+                    continue;
+                }
+                $seen[$child] = true;
+                $found[] = $child;
+                $queue[] = $child;
+            }
+        }
+
+        return $found;
+    }
+
+    /**
+     * @param list<int> $pids
+     */
+    private static function signalPids(array $pids, int $signal): void
+    {
+        $valid = [];
+        foreach ($pids as $pid) {
+            if ($pid > 0) {
+                $valid[] = $pid;
+            }
+        }
+        if ([] === $valid) {
+            return;
+        }
+        if (\function_exists('posix_kill')) {
+            foreach ($valid as $pid) {
+                @posix_kill($pid, $signal);
+            }
+
+            return;
+        }
+        $sigFlag = 9 === $signal ? '-KILL' : '-TERM';
+        @exec('kill '.$sigFlag.' '.implode(' ', $valid).' 2>/dev/null');
+    }
+
+    /**
+     * @param list<int> $pids
+     */
+    private static function anyPidAlive(array $pids): bool
+    {
+        if ([] === $pids) {
+            return false;
+        }
+        if (\function_exists('posix_kill')) {
+            foreach ($pids as $pid) {
+                if ($pid > 0 && @posix_kill($pid, 0)) {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+        foreach ($pids as $pid) {
+            if ($pid <= 0) {
+                continue;
+            }
+            if (is_dir('/proc')) {
+                if (is_dir("/proc/{$pid}")) {
+                    return true;
+                }
+                continue;
+            }
+            $out = [];
+            $rc = 1;
+            @exec('kill -0 '.$pid.' 2>/dev/null', $out, $rc);
+            if (0 === $rc) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**
