@@ -2838,7 +2838,7 @@ static uint8_t zt_open_tx_flags(void) {
         ZEND_HASH_FOREACH_NUM_KEY_VAL(ZTG(pdo_tx_conns), key, zv) {
             zend_object *obj = zend_weakref_key_to_object(key);
             pdo_dbh_t *dbh = php_pdo_dbh_fetch_inner(obj);
-            bool sql_tx = (zv && Z_TYPE_P(zv) == IS_LONG && Z_LVAL_P(zv) == 2);
+            bool sql_tx = (zv && Z_TYPE_P(zv) == IS_LONG && Z_LVAL_P(zv) >= 2);
             /* Match PDO::inTransaction() after an implicit rollback or commit; for
              * SQL-initiated transactions on drivers without in_transaction(), keep tracked. */
             bool in_tx = false;
@@ -4891,38 +4891,61 @@ static void zt_track_sql_tx(zend_execute_data *ex, zval *retval, zt_sql_kind kin
         if (conn) {
             if (action > 0) {
                 bool should_track = true;
+                bool driver_checked = false;
 #ifdef ZT_HAVE_PDO_HEADERS
                 if (action == 2) {
                     pdo_dbh_t *dbh = php_pdo_dbh_fetch_inner(conn);
                     if (dbh && dbh->methods && dbh->methods->in_transaction) {
                         should_track = dbh->methods->in_transaction(dbh);
+                        driver_checked = true;
                     }
                 }
 #endif
+                if (action == 2 && !driver_checked) {
+                    should_track = (strcmp(zt_sql_driver(ex, kind), "sqlite") == 0);
+                }
                 if (should_track) {
                     if (!ZTG(pdo_tx_conns)) {
                         ZTG(pdo_tx_conns) = zend_new_array(4);
                     }
-                    if (!zend_hash_index_exists(ZTG(pdo_tx_conns), zend_object_to_weakref_key(conn))) {
+                    zend_ulong wkey = zend_object_to_weakref_key(conn);
+                    zval *cur = zend_hash_index_find(ZTG(pdo_tx_conns), wkey);
+                    if (!cur) {
                         zval flag;
-                        ZVAL_LONG(&flag, 2); /* SQL-initiated transaction (e.g. BEGIN DEFERRED TRANSACTION / SAVEPOINT) */
+                        /* 2 = SQL BEGIN, 101+ = SQL SAVEPOINT nesting depth (when driver lacks in_transaction). */
+                        ZVAL_LONG(&flag, (action == 2 && !driver_checked) ? 101 : 2);
                         zend_weakrefs_hash_add(ZTG(pdo_tx_conns), conn, &flag);
+                    } else if (action == 2 && !driver_checked && Z_TYPE_P(cur) == IS_LONG && Z_LVAL_P(cur) >= 101) {
+                        Z_LVAL_P(cur)++;
                     }
                 }
             } else {
                 bool still_in_tx = false;
+                bool driver_checked = false;
 #ifdef ZT_HAVE_PDO_HEADERS
                 if (action == -2) {
                     pdo_dbh_t *dbh = php_pdo_dbh_fetch_inner(conn);
-                    if (dbh) {
-                        if (dbh->methods && dbh->methods->in_transaction) {
-                            still_in_tx = dbh->methods->in_transaction(dbh);
-                        } else {
-                            still_in_tx = (bool)dbh->in_txn;
-                        }
+                    if (dbh && dbh->methods && dbh->methods->in_transaction) {
+                        still_in_tx = dbh->methods->in_transaction(dbh);
+                        driver_checked = true;
                     }
                 }
 #endif
+                if (action == -2 && !driver_checked) {
+                    zval *cur = ZTG(pdo_tx_conns)
+                        ? zend_hash_index_find(ZTG(pdo_tx_conns), zend_object_to_weakref_key(conn))
+                        : NULL;
+                    if (!cur) {
+                        return;
+                    }
+                    if (Z_TYPE_P(cur) == IS_LONG && Z_LVAL_P(cur) >= 101) {
+                        Z_LVAL_P(cur)--;
+                        still_in_tx = (Z_LVAL_P(cur) >= 101);
+                    } else {
+                        /* Opened by PDO::beginTransaction() or SQL BEGIN: RELEASE never closes the outer tx. */
+                        still_in_tx = true;
+                    }
+                }
                 if (!still_in_tx) {
                     if (ZTG(pdo_tx_conns)) {
                         zend_weakrefs_hash_del(ZTG(pdo_tx_conns), conn);
