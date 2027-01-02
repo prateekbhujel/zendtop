@@ -763,4 +763,93 @@ PHP);
         $this->assertSame(2, $badCfgRc);
         $this->assertStringContainsString('at least one budget rule', $badCfgErr);
     }
+
+    public function testOnlyUnderMatchesForeignCheckoutsEvenWhenLocalFolderExists(): void
+    {
+        $root = $this->tmpDir().'/ci-checkouts';
+        mkdir($root.'/base/app', 0777, true);
+        mkdir($root.'/branch/app', 0777, true);
+        mkdir($root.'/ci/app', 0777, true);
+
+        file_put_contents($root.'/base/app/orders.php', '<?php $db = new PDO("sqlite::memory:"); $db->query("SELECT 1");');
+        file_put_contents($root.'/branch/app/orders.php', '<?php $db = new PDO("sqlite::memory:"); $db->query("SELECT 1"); $db->query("SELECT 2");');
+
+        $before = $root.'/before.ztp';
+        $after = $root.'/after.ztp';
+        [$r1, , $e1] = self::runShell([PHP_BINARY, self::binPath(), 'run', '--summary', '-o', $before, '--', PHP_BINARY, 'app/orders.php'], cwd: $root.'/base');
+        [$r2, , $e2] = self::runShell([PHP_BINARY, self::binPath(), 'run', '--summary', '-o', $after, '--', PHP_BINARY, 'app/orders.php'], cwd: $root.'/branch');
+        $this->assertSame(0, $r1, $e1);
+        $this->assertSame(0, $r2, $e2);
+
+        // From a fresh directory that happens to contain an app/ folder.
+        [$rcCi, $outCi] = self::runShell([
+            PHP_BINARY, self::binPath(), 'check', $before, $after, '--max-sql-delta=0', '--only-under=app',
+        ], cwd: $root.'/ci');
+        $this->assertSame(1, $rcCi, $outCi);
+        $this->assertStringContainsString('1 -> 2 (+1)', $outCi);
+
+        // From the base checkout itself (where base files are inside cwd, branch files are outside cwd).
+        [$rcBase, $outBase] = self::runShell([
+            PHP_BINARY, self::binPath(), 'check', $before, $after, '--max-sql-delta=0', '--only-under=app',
+        ], cwd: $root.'/base');
+        $this->assertSame(1, $rcBase, $outBase);
+        $this->assertStringContainsString('1 -> 2 (+1)', $outBase);
+
+        // Foreign vendor paths containing /app/ must still stay excluded.
+        $this->assertFalse(ProfileChecker::matchesFileFilter($root.'/branch/vendor/pkg/app/Helper.php', [], ['app'], $root.'/ci'));
+        // Local files inside cwd but outside cwd/app must still stay excluded.
+        $this->assertFalse(ProfileChecker::matchesFileFilter($root.'/ci/other/app/Fake.php', [], ['app'], $root.'/ci'));
+    }
+
+    public function testLoopIdentityDistinguishesSameBasenameAcrossDirectories(): void
+    {
+        $sqlSite = static fn (string $file, int $line): array => array_map(
+            static fn (int $i): array => [
+                'sql' => "SELECT * FROM products WHERE id = {$i}",
+                'driver' => 'sqlite',
+                'caller' => '{main:web.php}',
+                'file' => $file,
+                'line' => $line,
+            ],
+            range(1, 5),
+        );
+        $httpSite = static fn (string $file, int $line): array => array_map(
+            static fn (int $i): array => [
+                'url' => "http://127.0.0.1:8000/products/{$i}",
+                'caller' => '{main:web.php}',
+                'file' => $file,
+                'line' => $line,
+            ],
+            range(1, 4),
+        );
+
+        // Moving a loop from orders/web.php to billing/web.php must be flagged as a new loop.
+        $before = $this->capture(
+            'orders_before',
+            $sqlSite('/runner/a/orders/web.php', 3),
+            $httpSite('/runner/a/orders/web.php', 4),
+            ['script' => '/runner/a/public/index.php'],
+        );
+        $movedToBilling = $this->capture(
+            'billing_after',
+            $sqlSite('/runner/a/billing/web.php', 3),
+            $httpSite('/runner/a/billing/web.php', 4),
+            ['script' => '/runner/a/public/index.php'],
+        );
+        $sameModuleDifferentCheckout = $this->capture(
+            'orders_other_checkout',
+            $sqlSite('C:\\work\\orders\\web.php', 12),
+            $httpSite('C:\\work\\orders\\web.php', 14),
+            ['script' => 'C:\\work\\public\\index.php'],
+        );
+
+        $check = [PHP_BINARY, self::binPath(), 'check', '--no-new-n1', '--no-new-http-loops', $before];
+        [$failRc, $failOut] = self::runShell([...$check, $movedToBilling]);
+        $this->assertSame(1, $failRc, $failOut);
+        $this->assertStringContainsString('[FAIL] SQL N+1 delta', $failOut);
+        $this->assertStringContainsString('[FAIL] HTTP loops delta', $failOut);
+
+        [$passRc, $passOut] = self::runShell([...$check, $sameModuleDifferentCheckout]);
+        $this->assertSame(0, $passRc, $passOut);
+    }
 }

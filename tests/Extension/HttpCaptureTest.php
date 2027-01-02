@@ -735,4 +735,204 @@ PHP);
             self::terminateProcess($srv);
         }
     }
+
+    public function testCurlCapturesStringableUriAndSchemelessUrlsWithoutExtraToString(): void
+    {
+        if (!\function_exists('curl_init')) {
+            $this->markTestSkipped('cURL not loaded');
+        }
+
+        $srvFile = $this->tmpDir().'/uri_srv.php';
+        file_put_contents($srvFile, '<?php echo "ok";');
+        $port = self::allocateFreePort();
+        $nullDev = self::nullDevice();
+        $srv = proc_open(
+            [PHP_BINARY, '-S', "127.0.0.1:{$port}", $srvFile],
+            [0 => ['file', $nullDev, 'r'], 1 => ['file', $nullDev, 'w'], 2 => ['file', $nullDev, 'w']],
+            $pipes,
+        );
+
+        try {
+            $this->assertTrue(self::waitForPort($port));
+            $client = $this->tmpDir().'/uri_client.php';
+            $out = $this->tmpDir().'/uri_client.ztp';
+            file_put_contents($client, <<<PHP
+<?php
+final class TestUri implements Stringable {
+    public int \$calls = 0;
+    public function __construct(private string \$url) {}
+    public function __toString(): string {
+        \$this->calls++;
+        return \$this->url;
+    }
+}
+\$uri = new TestUri("http://user:topsecret@127.0.0.1:{$port}/orders?token=abc");
+for (\$i = 0; \$i < 3; \$i++) {
+    \$ch = curl_init();
+    curl_setopt_array(\$ch, [
+        CURLOPT_URL => \$uri,
+        CURLOPT_RETURNTRANSFER => true,
+    ]);
+    curl_exec(\$ch);
+}
+echo "CALLS={\$uri->calls}\\n";
+
+// Schemeless host:port/path URL defaults to http:// in libcurl.
+\$plain = curl_init("127.0.0.1:{$port}/plain?secret=1");
+curl_setopt(\$plain, CURLOPT_RETURNTRANSFER, true);
+curl_exec(\$plain);
+
+// Stringable and schemeless URLs inside curl_multi (even after unsetting handles).
+\$mh = curl_multi_init();
+\$m1 = curl_init();
+curl_setopt(\$m1, CURLOPT_URL, new TestUri("http://127.0.0.1:{$port}/multi-uri?pw=1"));
+curl_setopt(\$m1, CURLOPT_RETURNTRANSFER, true);
+\$m2 = curl_init("127.0.0.1:{$port}/multi-plain?pw=2");
+curl_setopt(\$m2, CURLOPT_RETURNTRANSFER, true);
+curl_multi_add_handle(\$mh, \$m1);
+curl_multi_add_handle(\$mh, \$m2);
+unset(\$m1, \$m2);
+do {
+    curl_multi_exec(\$mh, \$active);
+    if (\$active) {
+        curl_multi_select(\$mh, 0.05);
+    }
+} while (\$active);
+curl_multi_close(\$mh);
+PHP);
+
+            [$rc, $stdout, $err] = self::runShell([
+                PHP_BINARY, '-d', 'extension="'.self::extPath().'"', '-d', 'zendtop.output="'.$out.'"', $client,
+            ]);
+            $this->assertSame(0, $rc, $err."\n".$stdout);
+            $this->assertStringContainsString('CALLS=3', $stdout);
+
+            $raw = (string) file_get_contents($out);
+            $this->assertStringNotContainsString('topsecret', $raw);
+            $this->assertStringNotContainsString('token=abc', $raw);
+            $this->assertStringNotContainsString('secret=1', $raw);
+            $this->assertStringNotContainsString('pw=', $raw);
+
+            $prof = ProfileLoader::loadFile($out);
+            $this->assertSame(6, $prof->totalHttp);
+            $this->assertSame(0, $prof->httpDropped);
+            $urls = array_map(static fn (HttpEvent $e): string => $e->url, $prof->httpEvents);
+            $this->assertContains("http://127.0.0.1:{$port}/orders", $urls);
+            $this->assertContains("http://127.0.0.1:{$port}/plain", $urls);
+            $this->assertContains("http://127.0.0.1:{$port}/multi-uri", $urls);
+            $this->assertContains("http://127.0.0.1:{$port}/multi-plain", $urls);
+        } finally {
+            self::terminateProcess($srv);
+        }
+    }
+
+    public function testCurlMultiClosePreservesPerHandleTimingsWithFastAndTimedOutTransfers(): void
+    {
+        if (!\function_exists('curl_multi_init')) {
+            $this->markTestSkipped('cURL not loaded');
+        }
+
+        $port = self::allocateFreePort();
+        $srvFile = $this->tmpDir().'/multi_close_srv.php';
+        file_put_contents($srvFile, <<<PHP
+<?php
+\$srv = stream_socket_server("tcp://127.0.0.1:{$port}", \$errno, \$errstr);
+if (!\$srv) exit(1);
+stream_set_blocking(\$srv, false);
+\$clients = [];
+\$deadline = hrtime(true) + 15_000_000_000;
+while (hrtime(true) < \$deadline) {
+    \$read = [\$srv];
+    foreach (\$clients as \$id => \$c) {
+        if (!\$c['ready']) \$read[] = \$c['sock'];
+    }
+    \$w = \$e = null;
+    @stream_select(\$read, \$w, \$e, 0, 5000);
+    if (in_array(\$srv, \$read, true)) {
+        while (\$conn = @stream_socket_accept(\$srv, 0)) {
+            stream_set_blocking(\$conn, false);
+            \$clients[(int) \$conn] = ['sock' => \$conn, 'buf' => '', 'ready' => false, 'sendAt' => 0];
+        }
+    }
+    \$now = hrtime(true);
+    foreach (\$clients as \$id => &\$c) {
+        if (!\$c['ready'] && in_array(\$c['sock'], \$read, true)) {
+            \$chunk = fread(\$c['sock'], 4096);
+            if (\$chunk === '' || \$chunk === false) {
+                if (feof(\$c['sock'])) {
+                    fclose(\$c['sock']);
+                    unset(\$clients[\$id]);
+                    continue;
+                }
+            } else {
+                \$c['buf'] .= \$chunk;
+                if (str_contains(\$c['buf'], "\\r\\n\\r\\n")) {
+                    \$delayMs = str_contains(\$c['buf'], 'GET /slow') ? 220 : 1;
+                    \$c['ready'] = true;
+                    \$c['sendAt'] = \$now + \$delayMs * 1_000_000;
+                }
+            }
+        }
+        if (\$c['ready'] && \$now >= \$c['sendAt']) {
+            @fwrite(\$c['sock'], "HTTP/1.1 200 OK\\r\\nContent-Length: 2\\r\\nConnection: close\\r\\n\\r\\nOK");
+            fclose(\$c['sock']);
+            unset(\$clients[\$id]);
+        }
+    }
+    unset(\$c);
+}
+PHP);
+
+        $nullDev = self::nullDevice();
+        $srv = proc_open(
+            [PHP_BINARY, $srvFile],
+            [0 => ['file', $nullDev, 'r'], 1 => ['file', $nullDev, 'w'], 2 => ['file', $nullDev, 'w']],
+            $pipes,
+        );
+
+        try {
+            $this->assertTrue(self::waitForPort($port));
+            $client = $this->tmpDir().'/multi_close_client.php';
+            $out = $this->tmpDir().'/multi_close_client.ztp';
+            file_put_contents($client, <<<PHP
+<?php
+\$mh = curl_multi_init();
+foreach (['fast', 'slow'] as \$path) {
+    \$ch = curl_init("http://127.0.0.1:{$port}/{\$path}");
+    curl_setopt(\$ch, CURLOPT_RETURNTRANSFER, true);
+    curl_setopt(\$ch, CURLOPT_TIMEOUT_MS, 150);
+    curl_multi_add_handle(\$mh, \$ch);
+}
+unset(\$ch);
+do {
+    curl_multi_exec(\$mh, \$active);
+    if (\$active) {
+        curl_multi_select(\$mh, 0.05);
+    }
+} while (\$active);
+curl_multi_close(\$mh);
+PHP);
+
+            [$rc, , $err] = self::runShell([
+                PHP_BINARY, '-d', 'extension="'.self::extPath().'"', '-d', 'zendtop.output="'.$out.'"', $client,
+            ]);
+            $this->assertSame(0, $rc, $err);
+
+            $prof = ProfileLoader::loadFile($out);
+            $this->assertCount(2, $prof->httpEvents);
+            $byPath = [];
+            foreach ($prof->httpEvents as $ev) {
+                if (str_ends_with($ev->url, '/fast')) {
+                    $byPath['fast'] = $ev->ns;
+                } elseif (str_ends_with($ev->url, '/slow')) {
+                    $byPath['slow'] = $ev->ns;
+                }
+            }
+            $this->assertTrue(isset($byPath['fast'], $byPath['slow']));
+            $this->assertLessThan(60_000_000, $byPath['fast']);
+            $this->assertGreaterThan(100_000_000, $byPath['slow']);
+        } finally {
+            self::terminateProcess($srv);
+        }
+    }
 }

@@ -440,7 +440,7 @@ TEXT;
             }
 
             $env = getenv();
-            unset($env['ZENDTOP_OUT'], $env['ZENDTOP_TRIGGER'], $env['ZENDTOP_INTERNALS'], $env['ZENDTOP_ALL_INTERNALS'], $env['ZENDTOP_SAMPLE_MS'], $env['ZENDTOP_SAMPLE_ONLY'], $env['ZENDTOP_EXPLAIN'], $env['ZENDTOP_REDIS_STREAMS']);
+            unset($env['ZENDTOP_OUT'], $env['ZENDTOP_TRIGGER'], $env['ZENDTOP_INTERNALS'], $env['ZENDTOP_ALL_INTERNALS'], $env['ZENDTOP_SAMPLE_MS'], $env['ZENDTOP_SAMPLE_ONLY'], $env['ZENDTOP_EXPLAIN'], $env['ZENDTOP_REDIS_STREAMS'], $env['PHP_CLI_SERVER_WORKERS']);
             $env['ZENDTOP_OUT_DIR'] = $watchDir;
             if ($allInternals) {
                 $env['ZENDTOP_ALL_INTERNALS'] = '1';
@@ -699,9 +699,24 @@ TEXT;
         }
 
         try {
-            $sec = (int) floor($timeout);
-            $usec = (int) round(($timeout - $sec) * 1_000_000);
-            stream_set_timeout($sock, $sec, $usec);
+            $deadline = microtime(true) + $timeout;
+            $applyRemainingTimeout = static function ($stream) use ($deadline): bool {
+                $remaining = $deadline - microtime(true);
+                if ($remaining <= 0.0) {
+                    return false;
+                }
+                $sec = (int) floor($remaining);
+                $usec = (int) round(($remaining - $sec) * 1_000_000);
+                if ($usec >= 1_000_000) {
+                    ++$sec;
+                    $usec = 0;
+                } elseif ($sec <= 0 && $usec <= 0) {
+                    $usec = 1;
+                }
+                stream_set_timeout($stream, $sec, $usec);
+
+                return true;
+            };
 
             $hasHost = false;
             $hasConnection = false;
@@ -758,29 +773,53 @@ TEXT;
             $written = 0;
             $total = \strlen($rawReq);
             while ($written < $total) {
+                if (!$applyRemainingTimeout($sock)) {
+                    return ['status' => 0, 'error' => "HTTP request {$method} {$path} timed out after {$timeout}s."];
+                }
                 $n = @fwrite($sock, substr($rawReq, $written));
                 if (false === $n || 0 === $n) {
+                    $meta = stream_get_meta_data($sock);
+                    if (!empty($meta['timed_out']) || microtime(true) >= $deadline) {
+                        return ['status' => 0, 'error' => "HTTP request {$method} {$path} timed out after {$timeout}s."];
+                    }
+
                     return ['status' => 0, 'error' => "Failed writing HTTP request for {$method} {$path}."];
                 }
                 $written += $n;
             }
 
             $headBuf = '';
+            $receivedAny = false;
             while (!feof($sock)) {
-                $chunk = @fread($sock, 8192);
-                if (false === $chunk) {
-                    break;
+                if (!$applyRemainingTimeout($sock)) {
+                    return ['status' => 0, 'error' => "HTTP request {$method} {$path} timed out after {$timeout}s."];
                 }
-                if ('' === $chunk) {
+                $chunk = @fread($sock, 8192);
+                if (false === $chunk || '' === $chunk) {
                     $meta = stream_get_meta_data($sock);
-                    if (!empty($meta['timed_out'])) {
+                    if (!empty($meta['timed_out']) || microtime(true) >= $deadline) {
                         return ['status' => 0, 'error' => "HTTP request {$method} {$path} timed out after {$timeout}s."];
+                    }
+                    if (false === $chunk) {
+                        if (!$receivedAny) {
+                            return ['status' => 0, 'error' => "HTTP request {$method} {$path} failed while reading response."];
+                        }
+                        break;
                     }
                     continue;
                 }
+                $receivedAny = true;
                 if (\strlen($headBuf) < 4096) {
                     $headBuf .= substr($chunk, 0, 4096 - \strlen($headBuf));
                 }
+            }
+
+            if (!$receivedAny) {
+                if (microtime(true) >= $deadline) {
+                    return ['status' => 0, 'error' => "HTTP request {$method} {$path} timed out after {$timeout}s."];
+                }
+
+                return ['status' => 0, 'error' => "HTTP request {$method} {$path} closed without a response."];
             }
 
             $status = 0;
@@ -797,20 +836,6 @@ TEXT;
     /** @param resource $proc */
     private static function stopServer($proc): void
     {
-        $st = proc_get_status($proc);
-        $pid = (int) ($st['pid'] ?? 0);
-        @proc_terminate($proc);
-        if ('Windows' === \PHP_OS_FAMILY && $pid > 0) {
-            @exec('taskkill /F /T /PID '.$pid.' >NUL 2>&1');
-        } elseif ($pid > 0) {
-            $killDeadline = microtime(true) + 1.0;
-            while (microtime(true) < $killDeadline && proc_get_status($proc)['running']) {
-                usleep(20_000);
-            }
-            if (proc_get_status($proc)['running']) {
-                @proc_terminate($proc, 9);
-            }
-        }
-        @proc_close($proc);
+        Application::stopServerProcess($proc);
     }
 }
